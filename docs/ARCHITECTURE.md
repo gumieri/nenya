@@ -1,5 +1,12 @@
 # Architecture
 
+Companion documents: [CONFIGURATION.md](CONFIGURATION.md) (every
+operator surface), [SECURITY.md](SECURITY.md) (deployment security),
+[ADAPTERS.md](ADAPTERS.md), and the data-flow threat model
+[THREAT_MODEL.md](THREAT_MODEL.md) (STRIDE + LINDDUN over the
+gateway's channels, with each mitigation mapped to its shipping
+phase).
+
 ## Package Dependency DAG
 
 ```
