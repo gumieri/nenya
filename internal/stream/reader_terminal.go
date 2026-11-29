@@ -437,7 +437,7 @@ func (r *SSETransformingReader) transformSSEData(line []byte) []byte {
 	// EOF-side drains (handleScannerDone's Anthropic clean end,
 	// finishStreamFrames at [DONE]) remain as safety nets for streams that
 	// never delivered the raw terminal; a drained guard's Flush is a no-op.
-	preTerminal := r.drainHeldAtRawTerminal(parsed)
+	preTerminal := r.composePreTerminal(parsed)
 
 	var result []byte
 	if r.transformer == nil {
@@ -452,6 +452,22 @@ func (r *SSETransformingReader) transformSSEData(line []byte) []byte {
 		return r.prependHeldFlush(preTerminal, nil)
 	}
 	return r.prependHeldFlush(preTerminal, result)
+}
+
+// composePreTerminal builds the frames that must precede the terminal
+// chunk: the flushed tool-call argument tails first (C030 — the args
+// delta precedes the call's completion frame), then the egress guard's
+// held text tail (NENYA-205 — the drain precedes the stream terminal).
+func (r *SSETransformingReader) composePreTerminal(parsed map[string]interface{}) []byte {
+	preTerminal := r.drainHeldAtRawTerminal(parsed)
+	argsPre := r.drainArgsRestoreTails()
+	if argsPre == nil {
+		return preTerminal
+	}
+	if preTerminal == nil {
+		return argsPre
+	}
+	return append(argsPre, preTerminal...)
 }
 
 // drainHeldAtRawTerminal drains the exfil guard's held tail when the RAW
@@ -639,6 +655,16 @@ func (r *SSETransformingReader) finishStreamFrames(upstreamLine, line []byte) []
 	synthLine, synthOK := r.synthesizeTerminalFinish()
 	tailFrame := r.transformerTailFrame()
 	r.notifySSEObserver(upstreamLine, nil, "done")
+	// NENYA-357/C030 safety net: keys whose completion marker never
+	// arrived (an OpenAI stream ending [DONE] without a finish_reason
+	// chunk) flush here, ahead of [DONE], mirroring the assembler's own
+	// scanner-done flush.
+	r.flushHeldArgsRestoreTails()
+	argsTail := r.drainArgsRestoreTails()
+	if argsTail != nil {
+		heldLine = append(argsTail, heldLine...)
+		heldOK = heldOK || true
+	}
 	if !heldOK && !synthOK && tailFrame == nil {
 		return line
 	}

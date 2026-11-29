@@ -213,6 +213,18 @@ type SSETransformingReader struct {
 	packageAdvisory      *PackageAdvisory
 	exfilGuard           *ExfilGuard
 	invisibleGuard       *InvisibleGuard
+	// argsRestore (NENYA-357/C030): the streamed tool-call argument
+	// pseudonym restorer (nil = disabled) plus the wire shape the stage
+	// saw first (openai|anthropic|responses) — the shape the synthesized
+	// tail frames blend into.
+	argsRestore      *ArgsRestorer
+	argsRestoreShape string
+	// argsRestoreTails holds flushed held tails awaiting their synthesized
+	// frames at the terminal composition (key -> tail).
+	argsRestoreTails map[string]string
+	// argsRestoreSynthPass gates the stage while a synthesized tail frame
+	// re-enters the pipeline (see applyArgsRestoreStage).
+	argsRestoreSynthPass bool
 	// dropPrivateEvents (NENYA-174): when set, SSE frames whose parsed
 	// event type names a provider-private/telemetry channel are suppressed
 	// before any downstream surface.
@@ -506,6 +518,13 @@ func isPrivateSSEType(parsed map[string]interface{}) bool {
 // protection.
 func (r *SSETransformingReader) SetOnUsage(cb UsageCallback) {
 	r.onUsage = cb
+}
+
+// SetArgsRestorer arms the streamed tool-call argument pseudonym restorer
+// (NENYA-357/C030). Called from the reader setup, before the stream is
+// read.
+func (r *SSETransformingReader) SetArgsRestorer(ar *ArgsRestorer) {
+	r.argsRestore = ar
 }
 
 // SetStreamFilter sets a stream filter for content filtering.

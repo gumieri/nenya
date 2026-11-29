@@ -54,3 +54,46 @@ func TestRestoreResponseTextsNoop(t *testing.T) {
 		t.Fatalf("absent pseudonyms restored %d occurrences, want 0", n)
 	}
 }
+
+// NENYA-357/C030: Anthropic tool_use INPUT objects restore through the
+// dedicated walk (the shared walkResponseText deliberately excludes them)
+// — a model-produced input echoing pseudonyms must reach the executing
+// client restored.
+func TestRestoreAnthropicToolUseInput(t *testing.T) {
+	body := map[string]interface{}{
+		"content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "Calling lookup."},
+			map[string]interface{}{
+				"type": "tool_use",
+				"id":   "toolu_1",
+				"name": "lookup",
+				"input": map[string]interface{}{
+					"user":  "PER-5827eb0510d6",
+					"org":   "ORG-51bc27ec6bd3",
+					"flags": []interface{}{"x", "PER-5827eb0510d6"},
+					"meta":  map[string]interface{}{"note": "for PER-5827eb0510d6"},
+					"count": 7,
+				},
+			},
+		},
+	}
+	mapping := map[string]string{"PER-5827eb0510d6": "Maria Silva", "ORG-51bc27ec6bd3": "Acme Corp"}
+	n := restoreResponseTexts(body, mapping)
+	if n != 4 {
+		t.Fatalf("restored %d occurrences, want 4", n)
+	}
+	block := body["content"].([]interface{})[1].(map[string]interface{})
+	input := block["input"].(map[string]interface{})
+	if input["user"] != "Maria Silva" || input["org"] != "Acme Corp" {
+		t.Fatalf("tool_use input not restored: %v", input)
+	}
+	if fl := input["flags"].([]interface{}); fl[1] != "Maria Silva" {
+		t.Fatalf("nested array value not restored: %v", fl)
+	}
+	if meta := input["meta"].(map[string]interface{}); meta["note"] != "for Maria Silva" {
+		t.Fatalf("nested object value not restored: %v", meta)
+	}
+	if input["count"] != 7 {
+		t.Fatalf("non-string value mutated: %v", input["count"])
+	}
+}

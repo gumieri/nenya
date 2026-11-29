@@ -763,6 +763,13 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 	if guard := pseudonymRestoreGuardFor(gw, o.agentName); guard != nil {
 		transformingReader.SetExfilGuard(guard)
 	}
+	// NENYA-357/C030: the streamed tool-call argument restorer — the wire
+	// carries restored argument bytes so the executing client never sees
+	// pseudonym values (the egress guard's text-path restore does not
+	// reach argument deltas).
+	if len(gw.PseudonymRestoreMap) > 0 {
+		transformingReader.SetArgsRestorer(stream.NewArgsRestorer(gw.PseudonymRestoreMap))
+	}
 	// NENYA-366: the package-hallucination advisory (observe-only,
 	// opt-in) — install instructions in model output are surfaced.
 	if gw.Config.Governance.EffectivePackageAdvisoryEnabled() {

@@ -427,10 +427,33 @@ extracted or evaluated, no egress detections counted — the guard exists
 purely to keep whitespace-free runs whole across deltas. Buffered bodies
 restore through a walk that runs first among the response defenses (after
 invisible-text normalization, before exfil/canary — the screens evaluate
-what ships). The tool-args channel builds its own guard instance without
-the restore: response tool arguments pass through with pseudonyms (C030's
-scope), and rewriting model-produced arguments in flight would
-desynchronize the client's tool execution.
+what ships).
+
+**Streamed tool-call arguments (C030).** Argument deltas carry the
+pseudonyms the model echoes into tool calls; the executing client must
+never see them. `ArgsRestorer` (internal/stream/args_restore.go) rewrites
+argument-delta fields in place through a per-call-key hold-back whose hold
+engages ONLY while the merged fragment stream ends with a proper prefix of
+some mapping key — clean frames hold nothing and never re-encode. The
+held raw tail flushes at the call's completion marker (Anthropic
+content_block_stop, Responses output_item.done, OpenAI finish_reason —
+plus a [DONE]-side safety net for streams that end without any completion
+marker) as a synthesized args-delta frame in the stream's own wire shape,
+composed ahead of the completion. Buffered bodies restore tool-call
+arguments through the body walk (OpenAI arguments via the shared walk,
+Anthropic tool_use input via a dedicated recursive visitor). Boundaries:
+request-side client-supplied history arguments are NOT patched; the MCP
+loop's buffered-SSE replay restores text but not argument frames (the
+loop's tool calls execute gateway-side, so client-executable arguments do
+not occur on that route — revisit if the loop ever relays
+client-executable calls); JSON-escaped echoes don't match (cosmetic);
+a stream aborted mid-call loses its held tail (≤23 bytes); a hostile
+upstream emitting an early completion marker flushes that key's held tail
+early (the same bounded accepted class as NENYA-205's spoofed-terminal
+drain — ≤23 bytes orphaned as an unmatched suffix). Declared values are
+validated free of quotes, backslashes, and control characters: the
+canonical term splices into JSON-encoded tool-call arguments on restore,
+and a JSON-special value would corrupt them.
 
 **Accounting.** `nenya_pseudonym_terms_patched_total` (request-side
 substitutions) and `nenya_pseudonym_restored_total` (response-side

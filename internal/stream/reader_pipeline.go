@@ -74,11 +74,17 @@ func (r *SSETransformingReader) applyEgressGuards(parsed map[string]interface{})
 		out = guarded
 		mutated = mutated || changed
 	}
-	if r.canaryWatcher != nil && !r.canaryWatcher.IsBlocked() {
-		out = applyCanaryWatcher(out, r.canaryWatcher)
-		if r.canaryWatcher.IsBlocked() {
-			return nil, false, true
-		}
+	// NENYA-357/C030: the streamed tool-call argument restorer runs after
+	// the text guards — argument deltas are NOT text-guard surfaces (the
+	// assembler observes them separately); the restorer rewrites the
+	// argument fields in place. Completion markers flush the key's held
+	// tail into argsRestoreTails, which the terminal composition drains
+	// as synthesized args-delta frames ahead of the completion chunk.
+	argsChanged := r.applyArgsRestoreStage(out)
+	mutated = mutated || argsChanged
+	out, canaryBlocked := r.applyCanaryStage(out)
+	if canaryBlocked {
+		return nil, false, true
 	}
 	// NENYA-366: the package-hallucination advisory observes LAST — it
 	// never mutates or blocks, so its position cannot affect the other
@@ -164,6 +170,44 @@ func applyInvisibleStripStage(parsed map[string]interface{}, guard *InvisibleGua
 // applyCanaryWatcher scans every model-text surface of one SSE chunk for
 // the request canary (AUD-04: including Gemini-native parts). A block
 // verdict nils the chunk so the reader raises ErrCanaryDetected.
+// applyArgsRestoreStage runs the streamed tool-call argument restorer
+// over one parsed chunk (NENYA-357/C030): argument-delta fields rewrite in
+// place, the wire shape is recorded on first sight, and completion
+// markers flush the key's held tail into argsRestoreTails for the
+// terminal composition. Returns whether any field changed.
+// SYNTH-PASS GUARD: the synthesized tail frames re-enter this pipeline
+// through transformSSEData; their content is already-restored text and
+// must not re-hold (it would re-stash its own tail forever).
+func (r *SSETransformingReader) applyArgsRestoreStage(parsed map[string]interface{}) bool {
+	if r.argsRestore == nil || r.argsRestoreSynthPass {
+		return false
+	}
+	argsChanged, completedKeys := argsRestoreChunk(r.argsRestore, parsed)
+	if r.argsRestoreShape == "" {
+		r.argsRestoreShape = argsShapeOf(parsed)
+	}
+	for _, key := range completedKeys {
+		if tail, ok := r.argsRestore.FlushKey(key); ok && tail != "" {
+			if r.argsRestoreTails == nil {
+				r.argsRestoreTails = make(map[string]string)
+			}
+			r.argsRestoreTails[key] = tail
+		}
+	}
+	return argsChanged
+}
+
+// applyCanaryStage runs the canary tripwire over one parsed chunk (a nil
+// watcher or an already-blocked watcher passes through). Returns the
+// chunk and whether the canary blocked it.
+func (r *SSETransformingReader) applyCanaryStage(parsed map[string]interface{}) (map[string]interface{}, bool) {
+	if r.canaryWatcher == nil || r.canaryWatcher.IsBlocked() {
+		return parsed, false
+	}
+	out := applyCanaryWatcher(parsed, r.canaryWatcher)
+	return out, r.canaryWatcher.IsBlocked()
+}
+
 func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) map[string]interface{} {
 	blocked, _ := forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
 		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {

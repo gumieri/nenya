@@ -32,5 +32,67 @@ func restoreResponseTexts(responseMap map[string]interface{}, mapping map[string
 		restored += n
 		return replacer.Replace(text)
 	})
+	// Anthropic tool_use INPUT objects are deliberately excluded from the
+	// shared walkResponseText (the egress guards treat them as structured
+	// tool output, not model prose) — the restore walk visits them
+	// separately: a model-produced tool_use input echoing pseudonyms must
+	// reach the executing client restored, or the tool runs on pseudonym
+	// values (NENYA-357/C030).
+	restored += restoreAnthropicToolUseInputs(responseMap, replacer, mapping)
+	return restored
+}
+
+// restoreAnthropicToolUseInputs restores pseudonyms in string values of
+// Anthropic content[] tool_use input objects (recursively through nested
+// objects and arrays). Returns the number of restorations.
+func restoreAnthropicToolUseInputs(responseMap map[string]interface{}, replacer *strings.Replacer, mapping map[string]string) int {
+	blocks, ok := responseMap["content"].([]interface{})
+	if !ok {
+		return 0
+	}
+	restored := 0
+	var walkValue func(v interface{}) interface{}
+	walkValue = func(v interface{}) interface{} {
+		switch t := v.(type) {
+		case string:
+			n := 0
+			for pseudo := range mapping {
+				n += strings.Count(t, pseudo)
+			}
+			if n == 0 {
+				return v
+			}
+			restored += n
+			return replacer.Replace(t)
+		case []interface{}:
+			for i, e := range t {
+				t[i] = walkValue(e)
+			}
+			return t
+		case map[string]interface{}:
+			for k, e := range t {
+				t[k] = walkValue(e)
+			}
+			return t
+		default:
+			return v
+		}
+	}
+	for _, b := range blocks {
+		block, ok := b.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if t, _ := block["type"].(string); t != "tool_use" {
+			continue
+		}
+		input, _ := block["input"].(map[string]interface{})
+		if input == nil {
+			continue
+		}
+		for k, v := range input {
+			input[k] = walkValue(v)
+		}
+	}
 	return restored
 }

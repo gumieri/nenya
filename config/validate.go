@@ -2069,6 +2069,9 @@ func validatePseudonymConfig(cfg *Config) []string {
 		if strings.TrimSpace(t.Value) == "" {
 			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].value: must not be blank", i))
 		}
+		if strings.ContainsAny(t.Value, "\"\\") || strings.ContainsFunc(t.Value, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].value: must not contain quotes, backslashes, or control characters (the canonical term splices into JSON-encoded tool-call arguments on restore — a JSON-special value would corrupt them)", i))
+		}
 		if t.Kind != "" && !pseudonymKinds[strings.ToLower(t.Kind)] {
 			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].kind: %q is not a declared kind (company, person, domain, identifier, custom)", i, t.Kind))
 		}
