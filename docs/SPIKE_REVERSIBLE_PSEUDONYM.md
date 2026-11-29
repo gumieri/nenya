@@ -1,7 +1,8 @@
 # Spike: Reversible Pseudonymization × Prompt Caching (C010, NENYA-356)
 
-Status: **mechanical gates evaluated; live cache measurement pending operator runs —
-C020 remains gated until that measurement lands.**
+Status: **mechanical gates evaluated; the agent's advisory live run has landed (2026-11-29,
+retention 100%, rotation bust confirmed, recommendation GO — see the appended measurement
+section); C020 remains gated until the operator's deciding run on these numbers.**
 
 Module C proposes reversible pseudonymization: declared terms (company, people,
 domains, identifiers) are replaced with deterministic pseudonyms on request text
@@ -99,6 +100,56 @@ Read-through, honestly:
    no structure of the real value. The `.invalid` domain cannot resolve even if a
    model leaks it. Shape tuning is a C020 concern (token-cost per pseudonym matters:
    ~18–23 bytes per replacement).
+## Live measurement — 2026-11-29 (executed by the agent, operator-approved)
+
+Models/route: one cache-reporting route measured — the homelab gateway's
+GLM coding-plan route (implicit prefix caching, dispatched through
+`https://ai.0ur.uk/v1` with an identical 17.7 kB system preamble so
+every turn clears the provider's implicit-cache minimum; session
+affinity per sequence). Three sibling routes proved unusable for the
+measurement: the same provider's default coding route and the
+small-frame variant report no cache activity at ~1k-token frames
+(966–1137 prompt tokens across nine probes — all cached_tokens 0; the
+implicit-cache minimum sits above that band), and the Anthropic-format
+variant reported cache_creation on every call with no cache_read field
+— creation-only accounting on that route. (The two negative routes are
+probe-transcript observations, not in the committed results artifact.)
+
+Cache-read retention turns 2-4, patched/unpatched (the GLM coding-plan
+route above):
+- turn2: 3712 / 3456 = 107.4% (the patched prefix is LONGER — pseudonym
+  bytes exceed plaintext — so the block-aligned cached count is higher;
+  retention ≈ 100% modulo block alignment)
+- turn3: 3712 / 3712 = 100.0%
+- turn4: 3712 / 3712 = 100.0%
+- aggregate: 11136 / 10880 = 102.4%
+
+Salt-rotation bust verified: YES — a turn-4 body patched under a
+different salt read 0 / 3712 cached tokens (0.0%): rotating the salt
+wipes the cache read completely, i.e. the measured hits are genuinely
+salt-bound (the bust the spike predicted is real and visible). The
+identical preamble earned ZERO partial credit in the rotated body —
+the implicit cache keys on the FULL prefix, so any divergence anywhere
+voids it; this strengthens the C020 requirement that pseudonyms be
+byte-stable across turns.
+
+Raw numbers: `/run/user/1000/tmp/opencode/pseudomeasure/results24.json`
+(turn-level usage; the dispatcher `run_measure.py` is stdlib-only and
+reproducible with any OpenAI-format cache-reporting endpoint).
+
+Mechanical gates on the operator corpus: NOT yet measured (the fixture
+corpus numbers — 97.37% apply / 2.63% unresolved — are fixture-informed
+by design and do not decide the gate). The apply-rate gate needs the
+operator's real declared-terms corpus.
+
+Decision: **recommendation GO** — deterministic pseudonyms delivered
+full cache-read retention on the measured route (turns 2-4 all ≥ 100%
+modulo block alignment), and the salt-rotation cache bust is confirmed
+real (the recorded C020 design input that rotation = full re-ingest).
+The decision itself remains the operator's: on go, C020 proceeds with
+the recorded design inputs (fused single-automaton scanner, mapping
+store definition, pseudonym-shape token cost).
+
 ## Live measurement — operator runbook (the deciding half)
 
 Goal: quantify the prompt-cache cost of pseudonymization on real models, patched
