@@ -313,6 +313,16 @@ EngineManager (internal/local/manager.go:13)
 
 ## Input-Side Final Gate (Dispatch Verification)
 
+Operator tooling: `POST /v1/pipeline/preview` (NENYA-364, admin-only)
+dry-runs the deterministic security stages — redact, tier-1 injection,
+entropy, production priority order — over a caller-supplied body and
+reports per-stage outcomes plus the payload that WOULD be dispatched,
+with no upstream call and no engine invocation (tier-2 escalation
+stripped from the preview; strict `would_reject` stops the preview
+where production would stop). Preview runs use fresh sink-less
+interceptor instances, so the production audit log and counters are
+never polluted by simulated redactions.
+
 Every dispatch path — chat streaming/buffered, the MCP multi-turn loop's
 re-dispatches, embeddings, responses, and the utility round-trips — funnels
 through `buildUpstreamRequest` (`internal/proxy/chat.go`). NENYA-363 adds a

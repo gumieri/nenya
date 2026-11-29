@@ -730,6 +730,26 @@ Agent knobs (`agents.<name>.mcp`):
 
 Loop correctness: a model calling an MCP tool that was NOT injected in that session gets a structured `[unavailable tool: <name>]` error result inside the tool loop — never a silent drop, never an upstream dispatch on a guessed name. Outcomes: `nenya_mcp_tool_search_total{outcome}` (`selected`, `selected_full_catalog`, `noninjected_call_refused`, plus a defensive `other` bucket for unrecognized values). `tool_search_floor` entries are exact tool names (glob metacharacters are rejected at load, since the floor matches by equality).
 
+### Pipeline preview endpoint (/v1/pipeline/preview, NENYA-364)
+
+`POST /v1/pipeline/preview` — admin-only (`api_keys.roles` must contain
+`admin`; the primary token qualifies), no upstream call, no engine call.
+The body is a chat-completions-shaped JSON object (≤ 1 MiB); the response
+reports each deterministic security stage (`redact` → `injection`
+tier-1 → `entropy`, production priority order) as
+`modified`/`skipped`/`would_reject`, plus the payload that WOULD be
+dispatched and `"upstream_dispatched": false`. Purpose: an operator
+red-teams the pipeline — see exactly what redaction/injection gating
+does to a payload before real traffic. The preview never invokes the
+engine chain (bouncer/TF-IDF/tier-2 escalation are excluded by design —
+the deterministic verdict is what it reports, and a strict
+`would_reject` stops the preview at that stage, mirroring production).
+Simulated redactions run on fresh sink-less interceptor instances: the
+production audit log and `nenya_pipeline_redactions_total` are never
+polluted (`nenya_pipeline_preview_total{outcome}` counts the preview
+itself; non-admin attempts also count
+`nenya_auth_denials_total{reason="admin_required"}`).
+
 ### Built-in providers
 
 | Name           | URL                                                                        | Auth Style      |
