@@ -106,6 +106,9 @@ type Metrics struct {
 	// pipelinePreviewEvents counts pipeline preview outcomes
 	// (ok|denied|error) — NENYA-364.
 	pipelinePreviewEvents sync.Map
+	// framePolicyEvents counts request-frame policy verdicts
+	// (mode×result) — NENYA-365.
+	framePolicyEvents sync.Map
 	// exfilEvents counts canary tripwire detections by egress channel.
 	exfilEvents   sync.Map
 	panics        atomic.Uint64
@@ -714,6 +717,16 @@ func (m *Metrics) RecordPipelinePreview(outcome string) {
 		return
 	}
 	e := getOrCreateEntry(&m.pipelinePreviewEvents, map[string]string{"outcome": outcome})
+	e.value.Add(1)
+}
+
+// RecordFramePolicy records one request-frame policy verdict — the
+// mode and the action taken (strip|block) — NENYA-365. Nil-safe.
+func (m *Metrics) RecordFramePolicy(action string) {
+	if m == nil || action == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.framePolicyEvents, map[string]string{"action": action})
 	e.value.Add(1)
 }
 
@@ -2187,6 +2200,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Dispatch verification verdicts by action (log|redact|block) — one per verification pass with at least one match.", &m.dispatchVerifyEvents)
 	m.writeCounterMap(w, "nenya_pipeline_preview_total",
 		"Pipeline preview outcomes (ok|denied|error).", &m.pipelinePreviewEvents)
+	m.writeCounterMap(w, "nenya_request_frame_policy_total",
+		"Request-frame policy actions (strip|block) — audit mode changes nothing.", &m.framePolicyEvents)
 	m.writeExfilEvents(w)
 	m.writePipelineMetrics(w)
 	m.writeCounterMap(w, "nenya_ratelimit_rejected_total",

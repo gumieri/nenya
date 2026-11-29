@@ -323,6 +323,15 @@ where production would stop). Preview runs use fresh sink-less
 interceptor instances, so the production audit log and counters are
 never polluted by simulated redactions.
 
+The request-frame field policy (`governance.request_frame`,
+NENYA-365) governs the frame itself: top-level fields no format path
+consumes and operator-denied known fields (e.g. `metadata`) are
+audited (default), stripped before the conversion, or refused with a
+terminal 400 — see the CONFIGURATION row. The policy runs before any
+gateway injection or conversion reads the frame; the block sentinel
+bypasses the transform-failure fallback so the original body is never
+dispatched anyway.
+
 Every dispatch path — chat streaming/buffered, the MCP multi-turn loop's
 re-dispatches, embeddings, responses, and the utility round-trips — funnels
 through `buildUpstreamRequest` (`internal/proxy/chat.go`). NENYA-363 adds a

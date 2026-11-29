@@ -1247,6 +1247,7 @@ type GovernanceConfig struct {
 	InvisibleText   *InvisibleTextConfig  `json:"invisible_text,omitempty"`
 	RedactionAudit  *RedactionAuditConfig `json:"redaction_audit,omitempty"`
 	DispatchVerify  *DispatchVerifyConfig `json:"dispatch_verify,omitempty"`
+	RequestFrame    *RequestFrameConfig   `json:"request_frame,omitempty"`
 	RatelimitMaxRPM *int                  `json:"ratelimit_max_rpm,omitempty"`
 	RatelimitMaxTPM *int                  `json:"ratelimit_max_tpm,omitempty"`
 	// MaxConcurrentRequests is the global fallback cap on in-flight requests
@@ -2362,6 +2363,35 @@ type DispatchVerifyConfig struct {
 	Action string `json:"action,omitempty"`
 }
 
+// RequestFrameConfig configures the request-frame field policy
+// (NENYA-365): what happens to top-level request fields that no format
+// path consumes (unknown fields) and to operator-forbidden known
+// fields. Default "audit" — the NENYA-186 behavior (unknown fields
+// counted and logged, body untouched).
+type RequestFrameConfig struct {
+	// Mode: "audit" (default — report unknown fields, change nothing),
+	// "strip" (delete violating fields before the format conversion), or
+	// "block" (refuse the dispatch with a 400 naming the offending
+	// fields).
+	Mode string `json:"mode,omitempty"`
+	// Allow lists top-level field names that are exempt from the
+	// unknown-field policy (operator-known passthrough fields). Never
+	// stripped or blocked.
+	Allow []string `json:"allow,omitempty"`
+	// Deny lists top-level field names that are stripped in strip mode
+	// and refused in block mode REGARDLESS of whether a format path
+	// consumes them (e.g. "metadata" — the client-supplied
+	// metadata.user_id identity channel).
+	Deny []string `json:"deny,omitempty"`
+}
+
+// Request-frame policy modes.
+const (
+	RequestFrameModeAudit = "audit"
+	RequestFrameModeStrip = "strip"
+	RequestFrameModeBlock = "block"
+)
+
 // Dispatch verification actions.
 const (
 	DispatchActionLog    = "log"
@@ -2438,6 +2468,48 @@ func (g *GovernanceConfig) EffectiveDispatchVerifyAction() string {
 		return DispatchActionLog
 	}
 	return strings.ToLower(g.DispatchVerify.Action)
+}
+
+// EffectiveRequestFrameMode reports the configured frame-policy mode
+// normalized to lowercase (nil-safe; default "audit" — the NENYA-186
+// behavior).
+func (g *GovernanceConfig) EffectiveRequestFrameMode() string {
+	if g == nil || g.RequestFrame == nil || g.RequestFrame.Mode == "" {
+		return RequestFrameModeAudit
+	}
+	return strings.ToLower(g.RequestFrame.Mode)
+}
+
+// EffectiveRequestFrameAllow reports the unknown-field allowlist
+// (nil-safe; may be empty).
+func (g *GovernanceConfig) EffectiveRequestFrameAllow() map[string]struct{} {
+	if g == nil || g.RequestFrame == nil {
+		return nil
+	}
+	if len(g.RequestFrame.Allow) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(g.RequestFrame.Allow))
+	for _, f := range g.RequestFrame.Allow {
+		out[f] = struct{}{}
+	}
+	return out
+}
+
+// EffectiveRequestFrameDeny reports the denied-field set (nil-safe; may
+// be empty).
+func (g *GovernanceConfig) EffectiveRequestFrameDeny() map[string]struct{} {
+	if g == nil || g.RequestFrame == nil {
+		return nil
+	}
+	if len(g.RequestFrame.Deny) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(g.RequestFrame.Deny))
+	for _, f := range g.RequestFrame.Deny {
+		out[f] = struct{}{}
+	}
+	return out
 }
 
 // EffectiveMaxArgBytes reports the configured argument size cap

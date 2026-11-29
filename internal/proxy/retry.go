@@ -307,6 +307,11 @@ func (rl *retryLoop) handleResumeAction(action upstreamAction) actionOutcome {
 			"the request body was refused by the dispatch verification pass")
 		return actionOutcome{handled: true}
 	}
+	if action.SkipReason == "frame_blocked" {
+		writeStructuredError(rl.w, http.StatusBadRequest, infra.ErrorKindInvalidRequest,
+			"the request frame was refused by the configured field policy")
+		return actionOutcome{handled: true}
+	}
 	rl.lastFailReason = failReasonDispatch
 	if action.SkipReason == "provider_budget" {
 		rl.providerBudgetSkipped = true
@@ -1217,7 +1222,7 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 		Metrics:   gw.Metrics,
 		Telemetry: unknownFieldsAudited,
 	}
-	transformedBody, _, err := routing.TransformRequestForUpstream(transformDeps, routing.TransformParams{
+	transformedBody, _, transformErr := routing.TransformRequestForUpstream(transformDeps, routing.TransformParams{
 		ProviderName:    target.Provider,
 		Model:           target.Model,
 		MaxOutput:       target.MaxOutput,
@@ -1225,8 +1230,15 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 		Format:          target.Format,
 		ReasoningEffort: target.ReasoningEffort,
 	}, payload)
-	if err != nil {
-		ctxLogger.Warn("failed to transform request, using original payload", "err", err)
+	if transformErr != nil {
+		// NENYA-365: a request-frame policy block is terminal — the frame
+		// is what is refused, failover cannot help, and the generic
+		// transform fallback (marshal the ORIGINAL payload) must not
+		// defeat the policy by dispatching it anyway.
+		if errors.Is(transformErr, routing.ErrFramePolicyViolation) {
+			return upstreamAction{Kind: actionContinue, SkipReason: "frame_blocked", Release: release}
+		}
+		ctxLogger.Warn("failed to transform request, using original payload", "err", transformErr)
 		transformedBody, _ = json.Marshal(payload)
 	}
 

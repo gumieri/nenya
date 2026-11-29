@@ -154,6 +154,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateInvisibleTextConfig(cfg)...)
 	errors = append(errors, validateRedactionAuditConfig(cfg)...)
 	errors = append(errors, validateDispatchVerifyConfig(cfg)...)
+	errors = append(errors, validateRequestFrameConfig(cfg)...)
 	errors = append(errors, validateCanaryConfig(cfg)...)
 	errors = append(errors, validateMCPGuardConfig(cfg)...)
 	errors = append(errors, validateModelRegistryErrors(logger)...)
@@ -2053,6 +2054,44 @@ func validateDispatchVerifyConfig(cfg *Config) []string {
 	if strings.ToLower(g.Action) == DispatchActionRedact {
 		if strings.ContainsAny(cfg.Bouncer.RedactionLabel, "\"\\") {
 			errs = append(errs, "governance.dispatch_verify.action=redact: bouncer.redaction_label must not contain quotes or backslashes (the label is spliced into marshaled JSON)")
+		}
+	}
+	return errs
+}
+
+// frameProtectedFields are the fields a chat request cannot dispatch
+// without: denying them is a validation error, not a misconfiguration
+// the operator can mean.
+var frameProtectedFields = map[string]struct{}{
+	"model":    {},
+	"messages": {},
+}
+
+// validateRequestFrameConfig checks the request-frame field policy
+// (NENYA-365): the mode vocabulary is closed, a field cannot be both
+// allowed and denied, and the two fields every dispatch requires
+// (model, messages) cannot be denied.
+func validateRequestFrameConfig(cfg *Config) []string {
+	g := cfg.Governance.RequestFrame
+	if g == nil {
+		return nil
+	}
+	var errs []string
+	switch strings.ToLower(g.Mode) {
+	case "", RequestFrameModeAudit, RequestFrameModeStrip, RequestFrameModeBlock:
+	default:
+		errs = append(errs, fmt.Sprintf("governance.request_frame.mode: invalid value %q, must be empty, \"audit\", \"strip\", or \"block\"", g.Mode))
+	}
+	allow := map[string]bool{}
+	for _, f := range g.Allow {
+		allow[f] = true
+	}
+	for _, f := range g.Deny {
+		if allow[f] {
+			errs = append(errs, fmt.Sprintf("governance.request_frame: field %q is both allowed and denied", f))
+		}
+		if _, protected := frameProtectedFields[f]; protected {
+			errs = append(errs, fmt.Sprintf("governance.request_frame.deny: %q cannot be denied (every dispatch requires it)", f))
 		}
 	}
 	return errs
