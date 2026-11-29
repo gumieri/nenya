@@ -150,6 +150,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateTelemetryExposure(cfg, logger)...)
 	errors = append(errors, validateNetworkPolicy(cfg)...)
 	errors = append(errors, validateExfilGuardConfig(cfg)...)
+	errors = append(errors, validatePseudonymConfig(cfg)...)
 	errors = append(errors, validateToolEgressConfig(cfg)...)
 	errors = append(errors, validateInvisibleTextConfig(cfg)...)
 	errors = append(errors, validateRedactionAuditConfig(cfg)...)
@@ -2031,6 +2032,51 @@ func validateRedactionAuditConfig(cfg *Config) []string {
 	var errs []string
 	if g.EffectiveEnabled() && strings.TrimSpace(g.Path) == "" {
 		errs = append(errs, "governance.redaction_audit.path: must be set when enabled")
+	}
+	return errs
+}
+
+// pseudonymMinSaltChars is the minimum salt length when pseudonymization
+// is enabled: the salt is the pseudonym space's key material (with it,
+// pseudonyms map back to every declared value), so a too-short value is
+// brute-forceable term-guessing protection.
+const pseudonymMinSaltChars = 16
+
+// pseudonymKinds is the closed kind vocabulary the pseudonym renderer
+// knows (mirrors internal/pseudonym's Kind constants; config cannot import
+// internal packages — it is the shared foundation they all sit right of).
+var pseudonymKinds = map[string]bool{
+	"company":    true,
+	"person":     true,
+	"domain":     true,
+	"identifier": true,
+	"custom":     true,
+}
+
+// validatePseudonymConfig checks the pseudonymization config (NENYA-357):
+// enabling requires declared terms, a stable salt of usable length, and
+// kinds the pseudonym renderer knows.
+func validatePseudonymConfig(cfg *Config) []string {
+	g := cfg.Governance.Pseudonym
+	if g == nil || !g.EffectiveEnabled() {
+		return nil
+	}
+	var errs []string
+	if len(g.Terms) == 0 {
+		errs = append(errs, "governance.pseudonym.terms: must declare at least one term when enabled")
+	}
+	for i, t := range g.Terms {
+		if strings.TrimSpace(t.Value) == "" {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].value: must not be blank", i))
+		}
+		if t.Kind != "" && !pseudonymKinds[strings.ToLower(t.Kind)] {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].kind: %q is not a declared kind (company, person, domain, identifier, custom)", i, t.Kind))
+		}
+	}
+	if strings.TrimSpace(g.Salt) == "" {
+		errs = append(errs, "governance.pseudonym.salt: must be set when enabled (it scopes the pseudonym space; rotation re-keys every pseudonym)")
+	} else if len(g.Salt) < pseudonymMinSaltChars {
+		errs = append(errs, fmt.Sprintf("governance.pseudonym.salt: must be at least %d characters when enabled (it is key material — treat it like a credential)", pseudonymMinSaltChars))
 	}
 	return errs
 }

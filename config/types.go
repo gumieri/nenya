@@ -180,6 +180,51 @@ const (
 	CanaryActionBlock = "block"
 )
 
+// PseudonymTermConfig declares one term for reversible pseudonymization:
+// the exact value to protect and its kind (the kind shapes the pseudonym
+// prefix — ORG-, PER-, DOM- (.invalid), SEC-, TERM-).
+type PseudonymTermConfig struct {
+	// Value is the exact declared text to protect. Matching is
+	// case-insensitive; restorations render this declared casing.
+	Value string `json:"value"`
+	// Kind classifies the term: "company", "person", "domain",
+	// "identifier", or "custom" (validated at the config boundary).
+	Kind string `json:"kind,omitempty"`
+}
+
+// PseudonymConfig configures reversible declared-term pseudonymization
+// (NENYA-357, default off): declared terms are replaced with deterministic
+// pseudonyms in request message text before dispatch and restored on
+// response text, so the model never sees the real values while the
+// conversation stays coherent. The salt scopes the pseudonym space: the
+// same salt re-derives byte-identical pseudonyms across restarts (restore
+// continuity needs no persistent store — the mapping is derived, never
+// stored), and rotating the salt re-keys every pseudonym (and, measured in
+// the C010 spike, busts the upstream prompt cache completely).
+type PseudonymConfig struct {
+	// Enabled turns pseudonymization on.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Terms is the declared-term set. At least one term is required when
+	// enabled.
+	Terms []PseudonymTermConfig `json:"terms,omitempty"`
+	// Salt scopes the pseudonym space. Required when enabled (at least 16
+	// characters): it is key material — with it, pseudonyms map back to
+	// every declared value — so treat it like a credential and keep it
+	// stable across restarts.
+	Salt string `json:"salt,omitempty"`
+}
+
+// EffectivePseudonymEnabled reports whether pseudonymization is on
+// (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectivePseudonymEnabled() bool {
+	return g.Pseudonym != nil && g.Pseudonym.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the pseudonym section is on (nil-safe).
+func (p *PseudonymConfig) EffectiveEnabled() bool {
+	return p != nil && p.Enabled != nil && *p.Enabled
+}
+
 // ExfilGuardConfig configures deterministic output-side egress control:
 // URL policy applied to model-produced markdown links/images and bare
 // URLs on the response path (default off).
@@ -1209,7 +1254,11 @@ type GovernanceConfig struct {
 	// agents.<name>.spotlight.
 	Spotlight  *SpotlightConfig  `json:"spotlight,omitempty"`
 	ExfilGuard *ExfilGuardConfig `json:"exfil_guard,omitempty"`
-	Canary     *CanaryConfig     `json:"canary,omitempty"`
+	// Pseudonym configures reversible declared-term pseudonymization
+	// (NENYA-357, default disabled): request text is patched before
+	// dispatch, response text restored. See PseudonymConfig.
+	Pseudonym *PseudonymConfig `json:"pseudonym,omitempty"`
+	Canary    *CanaryConfig    `json:"canary,omitempty"`
 	// Judgments configures advisory typed-judgment sites. Contracts
 	// (system prompt, verdict enum) are code-owned; each entry selects
 	// the engine and tunes budgets. Entries without consumers are

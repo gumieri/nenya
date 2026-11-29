@@ -5,6 +5,7 @@ import (
 
 	"net/http"
 
+	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/pipeline"
@@ -43,6 +44,28 @@ func exfilGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuar
 // canaryScanHits aggregates a buffered canary scan.
 type canaryScanHits struct {
 	hit bool
+}
+
+// pseudonymRestoreGuardFor builds the TEXT-path egress guard for a request
+// (NENYA-357): the effective exfil guard with the derived restore armed
+// when both features are on; a hold-only guard (URL policy disabled, log
+// action) with restore when pseudonymization is on but exfil is off; the
+// plain exfil guard when pseudonymization is off. The tool-args channel
+// builds its own instance via exfilGuardFor and must NOT carry the
+// restore: response tool arguments pass through with pseudonyms (their
+// restore is a later phase's scope), and rewriting model-produced
+// arguments in flight would desynchronize the client's tool execution.
+func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuard {
+	if len(gw.PseudonymRestoreMap) == 0 {
+		return exfilGuardFor(gw, agentName)
+	}
+	guard := exfilGuardFor(gw, agentName)
+	if guard == nil {
+		guard = stream.NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, gw.Metrics)
+		guard.DisableURLPolicy()
+	}
+	guard.SetPseudonymRestore(gw.PseudonymRestoreMap)
+	return guard
 }
 
 // inspectCanaryTexts scans every model-produced text surface of a

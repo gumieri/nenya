@@ -10,10 +10,10 @@ phase).
 ## Package Dependency DAG
 
 ```
-netutil, jsonschema, tracing, audit, config -> tiktoken, security, version, util -> infra -> auth -> pipeline -> stream -> resilience -> billing -> mcp -> adapter -> discovery -> providers -> routing -> local -> gateway -> mcpproxy -> proxy
+netutil, jsonschema, tracing, audit, config, pseudonym -> tiktoken, security, version, util -> infra -> auth -> pipeline -> stream -> resilience -> billing -> mcp -> adapter -> discovery -> providers -> routing -> local -> gateway -> mcpproxy -> proxy
 ```
 
-Each layer may only import from layers to its left — enforced by `TestDocsDAGMatchesImportOrder` against the runtime import graph (`internal/gateway/docs_dag_test.go`), so this map cannot drift silently. `netutil` (outbound transport policy helpers) and root `config` are the shared foundations; `util` imports root `config`, so it sits right of it. Leaf dependencies (`netutil`, `jsonschema`, `tracing`, `tiktoken`, `security`, `version`) are stdlib-only. `jsonschema` sanitizes tool schemas for cross-provider transport (NENYA-172). `tracing` provides OTel-lite request tracing (W3C traceparent propagation + stage spans exported as slog records). `audit` (NENYA-362) is stdlib-only too — the tamper-evident redaction audit log, wired only from the entrypoint, which owns the file path and lifecycle (boot open, reload reuse via the carried gateway field, shutdown close). The `local` package manages Ollama model lifecycles; `auth` (RBAC, account pools, key usage) sits right of `infra`; `billing` builds on `resilience` backoff/retry state. `mcpproxy` (package path `internal/proxy/mcp`, DAG token `mcpproxy`) hosts the MCP subsystem extracted from `proxy` — tool injection, the multi-turn tool loop, the buffered dispatch core, the tool-result vision gate, usage recording — talking to the proxy through the `mcpproxy.Host` seam. Packages outside the runtime DAG by design: `testutil` (test-only helpers), `ssefixtures` (deterministic SSE/chat fixture corpus for the hot-path benchmarks, 5a8943f0), and `pseudonym` (the C010 reversible-pseudonymization spike package — deliberately unwired: no runtime package imports it, only the `cmd/pseudonym-spike` harness; it gains a DAG slot when the pseudonymizer is wired into the pipeline, C020). The release-contract drift guards that enforce this document's claims live in `internal/gateway` (DAG coverage + import order, `.goreleaser.yml`/`install.sh`/`CONTRACT.md` §7 alignment) and `config` (public-surface JSON tags); the dist-artifact verifier was removed with the releasecontract package (NENYA-334).
+Each layer may only import from layers to its left — enforced by `TestDocsDAGMatchesImportOrder` against the runtime import graph (`internal/gateway/docs_dag_test.go`), so this map cannot drift silently. `netutil` (outbound transport policy helpers) and root `config` are the shared foundations; `util` imports root `config`, so it sits right of it. Leaf dependencies (`netutil`, `jsonschema`, `tracing`, `tiktoken`, `security`, `version`) are stdlib-only. `jsonschema` sanitizes tool schemas for cross-provider transport (NENYA-172). `tracing` provides OTel-lite request tracing (W3C traceparent propagation + stage spans exported as slog records). `audit` (NENYA-362) is stdlib-only too — the tamper-evident redaction audit log, wired only from the entrypoint, which owns the file path and lifecycle (boot open, reload reuse via the carried gateway field, shutdown close). The `local` package manages Ollama model lifecycles; `auth` (RBAC, account pools, key usage) sits right of `infra`; `billing` builds on `resilience` backoff/retry state. `mcpproxy` (package path `internal/proxy/mcp`, DAG token `mcpproxy`) hosts the MCP subsystem extracted from `proxy` — tool injection, the multi-turn tool loop, the buffered dispatch core, the tool-result vision gate, usage recording — talking to the proxy through the `mcpproxy.Host` seam. Packages outside the runtime DAG by design: `testutil` (test-only helpers) and `ssefixtures` (deterministic SSE/chat fixture corpus for the hot-path benchmarks, 5a8943f0). `pseudonym` — the C010 reversible-pseudonymization package — left the out-of-DAG list in C020 (NENYA-357): it is now a stdlib-only leaf (leftmost layer, like `netutil`/`config`), wired into the pipeline (request-side interceptor, priority 11), the gateway (derived restore map), and the proxy (response-path restore through the egress guard's hold-back engine). The release-contract drift guards that enforce this document's claims live in `internal/gateway` (DAG coverage + import order, `.goreleaser.yml`/`install.sh`/`CONTRACT.md` §7 alignment) and `config` (public-surface JSON tags); the dist-artifact verifier was removed with the releasecontract package (NENYA-334).
 
 ## Package Overview
 
@@ -377,6 +377,80 @@ counts and pattern indices). The chat loop logs the VERIFIED body at Debug
 level, not the pre-verification one. MCP-loop SkipReason mapping boundary:
 the buffered loop treats the block as a skip and ends at exhaustion (the
 chat loop's terminal 403 is the documented primary behavior).
+
+## Reversible Declared-Term Pseudonymization (NENYA-357)
+
+`governance.pseudonym` (default OFF) wires the C010 spike package into the
+runtime: declared terms (`terms[].value`, `terms[].kind`) are replaced with
+deterministic pseudonyms in request message text before dispatch and
+restored to the declared terms on response text — the model reasons over
+`ORG-<hex12>`/`PER-<hex12>`/`DOM-<hex12>.invalid` shapes and never sees the
+real values.
+
+**Request side.** `PseudonymInterceptor` (priority 11 — after Tier-0
+redaction, before spotlighting; strict: an operational failure aborts 503
+rather than forwarding real values) patches message body text with ONE
+fused regex pass — the C010 design input: a single automaton whose
+alternation order (all exact alternatives longest-first, then all
+inflected variants longest-first) reproduces the spike's two-pass merge
+precedence exactly under RE2's leftmost-first semantics (a possessive of a
+declared term patches the term and keeps `'s` natural; term+suffix
+distinct words are counted unresolved and left verbatim; overlapping terms
+prefer the longer declaration). The interceptor patches tool-role content
+too and joins the MCP loop's deterministic rescan subset, so appended tool
+results get the same scrub; tool-call ARGUMENTS are untouched (restore
+there is C030). Patching is idempotent within a salt, so a conversation's
+patched history is byte-stable across turns.
+
+**The mapping store is derived, not stored** — the C010 design input's
+answer: pseudonyms are pure functions of (salt, kind, lowercase term), so
+`pseudonym.DeriveMapping` precomputes the full pseudonym → declared-term
+map from the configuration alone. Nothing persists: a restart with the
+same salt reconstructs identical pseudonyms (restore continuity for free),
+and the mapping is never logged, exported, or written — it shares the
+salt's sensitivity and lifetime. Rotating the salt re-keys every pseudonym
+and — measured in the C010 live run (0/3712 cached tokens) — wipes the
+upstream prompt cache completely: rotation is a planned full re-ingest,
+not an incidental cost. Patched prefixes cache exactly like plaintext
+(100% cache-read retention turns 2–4, same run): the byte-stability that
+makes rotation expensive is the same property that makes steady-state
+caching free.
+
+**Response side.** The derived map arms the egress guard's hold-back
+engine (`ExfilGuard.SetPseudonymRestore`): restore composes FIRST in
+`FilterContent` — on the merged fresh, where a pseudonym split across
+deltas is whole — so the window, URL policy, hold, and splice all evaluate
+the text the client will receive, and the held tail restores at Flush.
+With exfil disabled but pseudonymization on, the guard is built in
+hold-only mode (`DisableURLPolicy`, log action): no URL targets are
+extracted or evaluated, no egress detections counted — the guard exists
+purely to keep whitespace-free runs whole across deltas. Buffered bodies
+restore through a walk that runs first among the response defenses (after
+invisible-text normalization, before exfil/canary — the screens evaluate
+what ships). The tool-args channel builds its own guard instance without
+the restore: response tool arguments pass through with pseudonyms (C030's
+scope), and rewriting model-produced arguments in flight would
+desynchronize the client's tool execution.
+
+**Accounting.** `nenya_pseudonym_terms_patched_total` (request-side
+substitutions) and `nenya_pseudonym_restored_total` (response-side
+restorations). Case-variant occurrences restore to the DECLARED casing (a
+recorded fidelity loss); a pseudonym spanning a force-floor split of a
+>4096-rune whitespace-free run slips through un-restored — cosmetic (the
+shape reaches the client, never a real value). The salt is key material:
+validation requires ≥16 characters when enabled, and operators treat it
+like a credential.
+
+**Route scope.** Pseudonymization runs where the interceptor chain runs:
+the chat funnel (`/v1/chat/completions`, `/v1/messages`) and the MCP
+loop's re-dispatches. `/v1/responses` (passthrough pipeline — no
+interceptor chain) and the raw passthroughs (`/v1/embeddings`, `/proxy/*`,
+`/v1/audio/*`, `/v1/images/*`, `/v1/files`, `/v1/moderations`,
+`/v1/rerank`, `/v1/a2a`, `/v1/batches`) forward declared terms RAW
+upstream while the feature is enabled — operators scope declared terms to
+chat-routed traffic or accept the passthrough exposure explicitly (the
+CONFIGURATION row documents the boundary alongside the sibling
+`tool_egress` knob).
 
 ## Output-Side Defenses (Stream Path)
 

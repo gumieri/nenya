@@ -28,11 +28,10 @@ import (
 // the whole table, merged in one linear pass — no per-position or
 // per-match rescans.
 type Patcher struct {
-	table     *Table
-	salt      []byte
-	mapping   *Mapping
-	exactRe   *regexp.Regexp
-	inflectRe *regexp.Regexp
+	table   *Table
+	salt    []byte
+	mapping *Mapping
+	exactRe *regexp.Regexp
 	// canonicalByLower resolves a matched span (lowercased) to the
 	// table's canonical value.
 	canonicalByLower map[string]string
@@ -49,14 +48,25 @@ func NewPatcher(table *Table, salt []byte) *Patcher {
 		salt:             salt,
 		canonicalByLower: make(map[string]string, len(table.terms)),
 	}
-	p.exactRe, p.inflectRe = compileTableRes(table.terms, p.canonicalByLower)
+	p.exactRe, _ = compileTableRes(table.terms, p.canonicalByLower)
 	return p
 }
 
-// compileTableRes builds the combined alternation matchers and fills the
-// lowercase-term resolution map. Longest-first alternation ordering (the
-// table's order) makes RE2 prefer the longest term at a shared start.
+// compileTableRes builds the FUSED single-automaton matcher (the C020
+// design input): ONE regex pass over the text instead of the spike's two
+// passes plus merge. Ordering reproduces the two-pass merge's precedence
+// exactly — ALL exact alternatives first (longest-first), then all
+// inflected variants (longest-first) — under RE2's leftmost-first
+// semantics: the earliest start wins, at a shared start an exact span
+// displaces any inflected one (a possessive of a declared term patches
+// the term and keeps 's natural), and overlapping terms prefer the longer
+// declaration. The second return value is nil: the fused matcher replaced
+// the separate inflected pass.
 func compileTableRes(terms []Term, resolve map[string]string) (*regexp.Regexp, *regexp.Regexp) {
+	if len(terms) == 0 {
+		// An empty table matches nothing; Patch guards on nil matchers.
+		return nil, nil
+	}
 	exact := make([]string, 0, len(terms))
 	inflected := make([]string, 0, len(terms))
 	for _, t := range terms {
@@ -65,12 +75,9 @@ func compileTableRes(terms []Term, resolve map[string]string) (*regexp.Regexp, *
 		inflected = append(inflected, `\b`+quoted+`(?:'s|'S|s|es)\b`)
 		resolve[strings.ToLower(t.Value)] = t.Value
 	}
-	if len(exact) == 0 {
-		// An empty table matches nothing; Patch guards on nil matchers.
-		return nil, nil
-	}
-	return regexp.MustCompile(`(?i)(?:` + strings.Join(exact, "|") + `)`),
-		regexp.MustCompile(`(?i)(?:` + strings.Join(inflected, "|") + `)`)
+	alts := append(append([]string{}, exact...), inflected...)
+	fused := regexp.MustCompile(`(?i)(?:` + strings.Join(alts, "|") + `)`)
+	return fused, nil
 }
 
 // PatchResult carries one patch run's output and accounting.
@@ -152,39 +159,23 @@ type acceptedSpan struct {
 	inflected  bool
 }
 
-// mergeSpans runs the two matcher passes and resolves them into the
-// accepted-span stream: earliest start wins, an exact span displaces an
-// inflected one at the same start, spans swallowed by an accepted span
-// drop. Patch and CanonicalText both consume THIS stream — the expected
-// post-restore rendering can never drift from what was actually patched.
+// mergeSpans runs the FUSED single matcher pass and resolves the accepted-
+// span stream. Exact-vs-inflected classification compares the matched span
+// against the resolution table: a span whose lowercased text IS a declared
+// term patched (exact); anything else is a term+suffix run counted
+// unresolved and rendered verbatim. Patch and CanonicalText both consume
+// THIS stream — the expected post-restore rendering can never drift from
+// what was actually patched.
 func (p *Patcher) mergeSpans(text string) []acceptedSpan {
 	if p.exactRe == nil {
 		// Empty table: nothing is declared, nothing matches.
 		return nil
 	}
-	eSpans := p.exactRe.FindAllStringIndex(text, -1)
-	iSpans := p.inflectRe.FindAllStringIndex(text, -1)
-	spans := make([]acceptedSpan, 0, len(eSpans)+len(iSpans))
-	ei, ii := 0, 0
-	for ei < len(eSpans) || ii < len(iSpans) {
-		var start, end int
-		inflected := false
-		if ii >= len(iSpans) || (ei < len(eSpans) && eSpans[ei][0] <= iSpans[ii][0]) {
-			start, end = eSpans[ei][0], eSpans[ei][1]
-			ei++
-		} else {
-			start, end = iSpans[ii][0], iSpans[ii][1]
-			inflected = true
-			ii++
-		}
-		if len(spans) > 0 && start < spans[len(spans)-1].end {
-			// Swallowed by an already-accepted span (the possessive case:
-			// the exact term was accepted, its suffix span starts inside;
-			// or an interior-word alias inside an accepted inflected
-			// span).
-			continue
-		}
-		spans = append(spans, acceptedSpan{start: start, end: end, inflected: inflected})
+	locs := p.exactRe.FindAllStringIndex(text, -1)
+	spans := make([]acceptedSpan, 0, len(locs))
+	for _, loc := range locs {
+		_, exact := p.canonicalByLower[strings.ToLower(text[loc[0]:loc[1]])]
+		spans = append(spans, acceptedSpan{start: loc[0], end: loc[1], inflected: !exact})
 	}
 	return spans
 }
@@ -192,7 +183,7 @@ func (p *Patcher) mergeSpans(text string) []acceptedSpan {
 // Patch replaces every declared-term occurrence in text. Idempotent within
 // a salt (the same text always yields the same output), so patching a
 // conversation's turns keeps the patched prefix stable. Linear in the text
-// length: two engine passes merged once (mergeSpans).
+// length: one fused matcher pass (mergeSpans), the C020 design input.
 func (p *Patcher) Patch(text string) PatchResult {
 	if p.mapping == nil {
 		p.mapping = &Mapping{salt: string(p.salt), byPseudonym: map[string]string{}}
@@ -294,4 +285,23 @@ func (p *Patcher) tableTerm(term string) *Term {
 		}
 	}
 	return nil
+}
+
+// DeriveMapping precomputes the full pseudonym -> canonical-term map for a
+// table and salt WITHOUT any patch run. Pseudonyms are pure functions of
+// (salt, kind, lowercase term), so the response path's restorer is DERIVED
+// from the declared-term configuration alone — the C020 mapping-store
+// answer: the mapping is never persisted, never logged, never exported; it
+// shares the salt's sensitivity and its lifetime (a rotated salt derives a
+// disjoint pseudonym space, the measured full-re-ingest property), and a
+// restart with the same salt reconstructs byte-identical pseudonyms for
+// restore continuity. The result covers every pseudonym a patch run over
+// the same (table, salt) can produce.
+func DeriveMapping(table *Table, salt []byte) *Mapping {
+	byPseudonym := make(map[string]string, len(table.terms))
+	p := &Patcher{table: table, salt: salt, canonicalByLower: map[string]string{}}
+	for _, t := range table.terms {
+		byPseudonym[p.PseudonymFor(t.Value)] = t.Value
+	}
+	return &Mapping{salt: string(salt), byPseudonym: byPseudonym}
 }

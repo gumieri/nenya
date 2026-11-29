@@ -760,7 +760,7 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 			gw.Config.Governance.EffectiveInvisibleTextSet() == config.InvisibleSetExtended,
 			gw.Metrics))
 	}
-	if guard := exfilGuardFor(gw, o.agentName); guard != nil {
+	if guard := pseudonymRestoreGuardFor(gw, o.agentName); guard != nil {
 		transformingReader.SetExfilGuard(guard)
 	}
 	// NENYA-366: the package-hallucination advisory (observe-only,

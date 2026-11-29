@@ -484,6 +484,13 @@ func buildInterceptorChain(gw *gateway.NenyaGateway, cfg *config.Config, logger 
 		chain.Register(pipeline.NewEntropyInterceptor(gw.EntropyFilter, cfg.Bouncer.RedactionLabel, gw.Metrics))
 	}
 
+	// NENYA-357: reversible declared-term pseudonymization (priority 11 —
+	// after redaction, before spotlighting) when the governance section is
+	// enabled; the gateway carries the derived table/salt/restore map.
+	if gw.PseudonymTable != nil {
+		chain.Register(pipeline.NewPseudonymInterceptor(gw.PseudonymTable, gw.PseudonymSalt, gw.Metrics))
+	}
+
 	escalationDeps := &pipeline.InjectionEscalationDeps{
 		ClientFor:    gw.ClientFor,
 		InjectAPIKey: gatewayAPIKeyInjector(gw),

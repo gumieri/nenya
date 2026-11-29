@@ -36,7 +36,10 @@ type RestoreResult struct {
 // The replacement is a single pass over all pseudonyms at once
 // (strings.NewReplacer), so no canonical term that happens to embed
 // another pseudonym's spelling is double-replaced and the occurrence
-// count is order-free.
+// count is order-free. The RUNTIME response path does not call this —
+// it composes strings.Replacer over the DERIVED map directly (the egress
+// guard's restorePseudonyms, internal/stream/exfil.go); keep the two
+// semantics-equivalent when changing either.
 func (r *Restorer) Restore(text string) RestoreResult {
 	if r == nil || r.mapping == nil || len(r.mapping.byPseudonym) == 0 {
 		return RestoreResult{Text: text, Restored: 0}

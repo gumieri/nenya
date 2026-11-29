@@ -64,7 +64,11 @@ type Table struct {
 
 // NewTable builds a table from the declared terms. Duplicate values
 // (case-insensitive) keep their first occurrence; the result is sorted
-// longest-first. An empty table is valid and patches nothing.
+// longest-first. Kind spellings are normalized to lowercase (the config
+// boundary accepts any casing; the pseudonym renderer's kind switch is
+// lowercase — an unnormalized "Company" would silently render TERM-
+// instead of ORG-, pinned by TestKindCasingNormalized). An empty table is
+// valid and patches nothing.
 func NewTable(terms []Term) *Table {
 	seen := make(map[string]bool, len(terms))
 	kept := make([]Term, 0, len(terms))
@@ -74,6 +78,7 @@ func NewTable(terms []Term) *Table {
 			continue
 		}
 		seen[key] = true
+		t.Kind = Kind(strings.ToLower(string(t.Kind)))
 		kept = append(kept, t)
 	}
 	// Longest-first: an overlapping shorter term must never split a

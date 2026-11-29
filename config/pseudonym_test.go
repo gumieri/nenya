@@ -1,0 +1,88 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+// NENYA-357 pins: the pseudonymization config surface. Enabling requires
+// operator-declared terms and a stable salt (the salt scopes the pseudonym
+// space; a rotated salt re-keys every pseudonym and — measured in the C010
+// spike — busts the upstream prompt cache completely), and every declared
+// kind must be one the pseudonym renderer knows.
+func TestValidatePseudonymConfig(t *testing.T) {
+	on := true
+	off := false
+	base := func() *PseudonymConfig {
+		return &PseudonymConfig{
+			Enabled: &on,
+			Terms:   []PseudonymTermConfig{{Value: "Acme Corp", Kind: "company"}},
+			Salt:    "stable-salt-0123456789abcdef",
+		}
+	}
+	tests := []struct {
+		name    string
+		cfg     func() *PseudonymConfig
+		wantErr string
+	}{
+		{"nil section is valid", func() *PseudonymConfig { return nil }, ""},
+		{"disabled with nothing else is valid", func() *PseudonymConfig {
+			return &PseudonymConfig{Enabled: &off}
+		}, ""},
+		{"valid enabled section", base, ""},
+		{"enabled without terms rejected", func() *PseudonymConfig {
+			c := base()
+			c.Terms = nil
+			return c
+		}, "governance.pseudonym.terms: must declare at least one term when enabled"},
+		{"enabled with blank term rejected", func() *PseudonymConfig {
+			c := base()
+			c.Terms[0].Value = "   "
+			return c
+		}, "governance.pseudonym.terms[0].value: must not be blank"},
+		{"enabled with unknown kind rejected", func() *PseudonymConfig {
+			c := base()
+			c.Terms[0].Kind = "spaceship"
+			return c
+		}, `governance.pseudonym.terms[0].kind: "spaceship" is not a declared kind`},
+		{"enabled without salt rejected", func() *PseudonymConfig {
+			c := base()
+			c.Salt = ""
+			return c
+		}, "governance.pseudonym.salt: must be set when enabled"},
+		{"enabled with short salt rejected", func() *PseudonymConfig {
+			c := base()
+			c.Salt = "short"
+			return c
+		}, "governance.pseudonym.salt: must be at least"},
+		{"enabled with blank salt rejected", func() *PseudonymConfig {
+			c := base()
+			c.Salt = "   "
+			return c
+		}, "governance.pseudonym.salt: must be set when enabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Governance: GovernanceConfig{Pseudonym: tt.cfg()}}
+			errs := validatePseudonymConfig(cfg)
+			if tt.wantErr == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0], tt.wantErr) {
+				t.Fatalf("errs = %v, want one containing %q", errs, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The default is OFF with no state: pseudonymization must never touch a
+// payload the operator did not opt in.
+func TestEffectivePseudonymDefaults(t *testing.T) {
+	var g GovernanceConfig
+	if g.EffectivePseudonymEnabled() {
+		t.Fatal("default must be OFF")
+	}
+}

@@ -1540,6 +1540,13 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 			gw.Metrics)
 		stripInvisibleTexts(guard, responseMap)
 	}
+	// NENYA-357: the buffered pseudonym restore — see
+	// restoreResponseTexts for the ordering contract.
+	if len(gw.PseudonymRestoreMap) > 0 {
+		if n := restoreResponseTexts(responseMap, gw.PseudonymRestoreMap); n > 0 {
+			gw.Metrics.RecordPseudonymRestored(n)
+		}
+	}
 	if guard := exfilGuardFor(gw, agentName); guard != nil {
 		hits := inspectResponseTexts(guard, responseMap)
 		guardFired = hits.fired

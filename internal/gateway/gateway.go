@@ -24,6 +24,7 @@ import (
 	"github.com/nenya/internal/local"
 	"github.com/nenya/internal/mcp"
 	"github.com/nenya/internal/pipeline"
+	"github.com/nenya/internal/pseudonym"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/security"
 	"github.com/nenya/internal/tiktoken"
@@ -83,6 +84,17 @@ type NenyaGateway struct {
 	SecretPatterns     []*regexp.Regexp
 	BlockedPatterns    []*regexp.Regexp
 	EntropyFilter      *pipeline.EntropyFilter
+	// PseudonymTable/PseudonymSalt/PseudonymRestoreMap carry the
+	// reversible pseudonymization state (NENYA-357); all nil/empty when
+	// governance.pseudonym is disabled. The table and salt feed the
+	// request-side interceptor; the restore map is DERIVED from them (the
+	// pseudonym -> canonical-term map the response path arms the egress
+	// guard's hold-back with) — the mapping is never persisted, never
+	// logged, and shares the salt's lifetime (a rotated salt derives a
+	// disjoint pseudonym space).
+	PseudonymTable      *pseudonym.Table
+	PseudonymSalt       []byte
+	PseudonymRestoreMap map[string]string
 	// RedactionAudit receives structure-only redaction events for the
 	// tamper-evident audit log (NENYA-362); nil when disabled. The
 	// concrete writer is opened once by the process entrypoint and
@@ -258,9 +270,11 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	secretPatterns, blockedPatterns := compilePatterns(cfg, logger)
 	secretPatterns = append(secretPatterns, compileSecretValuePatterns(secrets, logger)...)
 	entropyFilter := createEntropyFilter(cfg, logger)
+	pseudonymTable, pseudonymSalt, pseudonymRestoreMap := buildPseudonymState(cfg)
 
 	gw := buildGateway(cfg, secrets, secureClient, ollamaClient, providers,
-		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics)
+		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
+		pseudonymTable, pseudonymSalt, pseudonymRestoreMap)
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -609,7 +623,26 @@ func createEntropyFilter(cfg config.Config, logger *slog.Logger) *pipeline.Entro
 	return entropyFilter
 }
 
-func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics) *NenyaGateway {
+// buildPseudonymState derives the reversible-pseudonymization state from
+// the config (NENYA-357): nil/empty when disabled (the default), else the
+// declared-term table, the salt, and the DERIVED restore map (the C020
+// mapping-store answer — the mapping is a pure function of the salt and
+// the table, never persisted anywhere).
+func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[string]string) {
+	p := cfg.Governance.Pseudonym
+	if !cfg.Governance.EffectivePseudonymEnabled() || p == nil {
+		return nil, nil, nil
+	}
+	terms := make([]pseudonym.Term, 0, len(p.Terms))
+	for _, t := range p.Terms {
+		terms = append(terms, pseudonym.Term{Value: t.Value, Kind: pseudonym.Kind(t.Kind)})
+	}
+	table := pseudonym.NewTable(terms)
+	salt := []byte(p.Salt)
+	return table, salt, pseudonym.DeriveMapping(table, salt).Entries()
+}
+
+func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string) *NenyaGateway {
 	var rpm, tpm int
 	if cfg.Governance.RatelimitMaxRPM != nil {
 		rpm = *cfg.Governance.RatelimitMaxRPM
@@ -631,41 +664,44 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	}
 
 	gw := &NenyaGateway{
-		Config:             cfg,
-		Client:             secureClient,
-		OllamaClient:       ollamaClient,
-		Secrets:            secrets,
-		Providers:          providers,
-		RateLimiter:        infra.NewRateLimiter(rpm, tpm),
-		ConcurrencyLimiter: infra.NewConcurrencyLimiter(),
-		KeyUsage:           auth.NewKeyUsageTracker(nil),
-		SecretPatterns:     secretPatterns,
-		BlockedPatterns:    blockedPatterns,
-		EntropyFilter:      entropyFilter,
-		Stats:              infra.NewUsageTracker(),
-		Metrics:            nil,
-		Logger:             logger,
-		AgentState:         nil,
-		ThoughtSigCache:    infra.NewThoughtSignatureCache(1000, 30*time.Minute),
-		WindowSummaries:    pipeline.NewSummaryCache(windowSummaryCacheSize(cfg)),
-		WindowHeads:        pipeline.NewWindowHeadCache(windowSummaryCacheSize(cfg)),
-		TfidfSelections:    pipeline.NewTfidfSelectionCache(pipeline.DefaultTfidfSelectionCacheSize),
-		ResponseCache:      newResponseCache(cfg, logger, metrics, ollamaClient),
-		Embedder:           nil,
-		MCPClients:         mcpClients,
-		MCPToolIndex:       mcp.NewToolRegistry(),
-		mcpUnavailable:     mcpUnavailable,
-		ModelCatalog:       mergedCatalog,
-		HealthRegistry:     healthRegistry,
-		LatencyTracker:     infra.NewLatencyTracker(),
-		CacheState:         infra.NewCacheStateTracker(),
-		CostTracker:        infra.NewCostTracker(),
-		Calibration:        newCalibrationTracker(&cfg),
-		BillingTracker:     billing.NewBillingTracker(logger, metrics),
-		QuotaFetcher:       billing.NewQuotaFetcher(logger, secureClient),
-		SecureMem:          sm,
-		ClientTokenRef:     clientTokenRef,
-		ProviderKeyTokens:  providerKeyTokens,
+		Config:              cfg,
+		Client:              secureClient,
+		OllamaClient:        ollamaClient,
+		Secrets:             secrets,
+		Providers:           providers,
+		RateLimiter:         infra.NewRateLimiter(rpm, tpm),
+		ConcurrencyLimiter:  infra.NewConcurrencyLimiter(),
+		KeyUsage:            auth.NewKeyUsageTracker(nil),
+		SecretPatterns:      secretPatterns,
+		BlockedPatterns:     blockedPatterns,
+		EntropyFilter:       entropyFilter,
+		PseudonymTable:      pseudonymTable,
+		PseudonymSalt:       pseudonymSalt,
+		PseudonymRestoreMap: pseudonymRestoreMap,
+		Stats:               infra.NewUsageTracker(),
+		Metrics:             nil,
+		Logger:              logger,
+		AgentState:          nil,
+		ThoughtSigCache:     infra.NewThoughtSignatureCache(1000, 30*time.Minute),
+		WindowSummaries:     pipeline.NewSummaryCache(windowSummaryCacheSize(cfg)),
+		WindowHeads:         pipeline.NewWindowHeadCache(windowSummaryCacheSize(cfg)),
+		TfidfSelections:     pipeline.NewTfidfSelectionCache(pipeline.DefaultTfidfSelectionCacheSize),
+		ResponseCache:       newResponseCache(cfg, logger, metrics, ollamaClient),
+		Embedder:            nil,
+		MCPClients:          mcpClients,
+		MCPToolIndex:        mcp.NewToolRegistry(),
+		mcpUnavailable:      mcpUnavailable,
+		ModelCatalog:        mergedCatalog,
+		HealthRegistry:      healthRegistry,
+		LatencyTracker:      infra.NewLatencyTracker(),
+		CacheState:          infra.NewCacheStateTracker(),
+		CostTracker:         infra.NewCostTracker(),
+		Calibration:         newCalibrationTracker(&cfg),
+		BillingTracker:      billing.NewBillingTracker(logger, metrics),
+		QuotaFetcher:        billing.NewQuotaFetcher(logger, secureClient),
+		SecureMem:           sm,
+		ClientTokenRef:      clientTokenRef,
+		ProviderKeyTokens:   providerKeyTokens,
 	}
 	gw.AgentState = routing.NewAgentStateWithConfig(logger, metrics, &cfg.Governance, cfg.Agents)
 	gw.SessionRouter = gw.AgentState.SessionRouter

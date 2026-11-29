@@ -108,6 +108,79 @@ func TestInflectedVariantUnresolved(t *testing.T) {
 	}
 }
 
+// TestInflectedSpanEarlierThanExact pins the cross-type leftmost case the
+// fused automaton depends on: an INFLECTED match starting EARLIER than any
+// exact match is accepted unresolved at its own start, and a later exact
+// occurrence still patches. (The old two-pass merge ordered spans by start
+// across both matchers; the fused alternation must reproduce that.)
+func TestInflectedSpanEarlierThanExact(t *testing.T) {
+	table := NewTable([]Term{
+		{Value: "Acme", Kind: KindCompany},
+		{Value: "Acme Corp", Kind: KindCompany},
+	})
+	p := NewPatcher(table, []byte("salt-epoch-1"))
+	patched := p.Patch("Acmes serve Acme Corp.")
+	// "Acmes" is term+suffix (unresolved, left verbatim); "Acme Corp" is
+	// the exact declaration further right (patched).
+	if patched.Stats.Unresolved != 1 || patched.Stats.Patched != 1 {
+		t.Fatalf("accounting wrong: %+v", patched.Stats)
+	}
+	if !strings.Contains(patched.Text, "Acmes serve") {
+		t.Fatalf("inflected span at the earlier start was altered: %s", patched.Text)
+	}
+	org := p.PseudonymFor("Acme Corp")
+	if !strings.Contains(patched.Text, org+".") {
+		t.Fatalf("later exact occurrence not patched: %s", patched.Text)
+	}
+}
+
+// TestExactDisplacesInflectedAcrossTerms pins the classification-collision
+// case: a declared term whose spelling IS another declared term plus an
+// inflection suffix ("acmes" = "acme"+"s"). The fused alternation lists
+// ALL exact alternatives before ALL inflected ones, so the exact
+// declaration wins and classifies as exact — never as an unresolved
+// inflection of the shorter term.
+func TestExactDisplacesInflectedAcrossTerms(t *testing.T) {
+	table := NewTable([]Term{
+		{Value: "acmes", Kind: KindCompany},
+		{Value: "acme", Kind: KindCompany},
+	})
+	p := NewPatcher(table, []byte("salt-epoch-1"))
+	patched := p.Patch("Acmes ships acmes and acme.")
+	if patched.Stats.Unresolved != 0 {
+		t.Fatalf("a declared exact spelling counted unresolved: %+v", patched.Stats)
+	}
+	// "Acmes" (leading capital) patches as the declared "acmes" with a
+	// recorded case variant; both "acmes"-spelled occurrences render the
+	// SAME pseudonym (case-insensitive keys), and "acme" renders its own.
+	if patched.Stats.Patched != 3 || patched.Stats.Exact != 2 || patched.Stats.CaseVariants != 1 {
+		t.Fatalf("accounting wrong: %+v", patched.Stats)
+	}
+	acmes := p.PseudonymFor("acmes")
+	acme := p.PseudonymFor("acme")
+	if !strings.Contains(patched.Text, acmes+" ships "+acmes+" and "+acme+".") {
+		t.Fatalf("distinct declarations must render distinct pseudonyms: %s", patched.Text)
+	}
+}
+
+// TestKindCasingNormalized pins the kind normalization: the config boundary
+// accepts any casing, and the renderer's kind switch is lowercase — a
+// "Company" declaration must render ORG- (not TERM-) and a "Domain"
+// declaration must carry the .invalid suffix.
+func TestKindCasingNormalized(t *testing.T) {
+	table := NewTable([]Term{
+		{Value: "Acme Corp", Kind: "Company"},
+		{Value: "acme.com", Kind: "DOMAIN"},
+	})
+	p := NewPatcher(table, []byte("salt-epoch-1"))
+	if org := p.PseudonymFor("Acme Corp"); !strings.HasPrefix(org, "ORG-") {
+		t.Fatalf("mixed-case kind rendered %q, want ORG- prefix", org)
+	}
+	if dom := p.PseudonymFor("acme.com"); !strings.HasPrefix(dom, "DOM-") || !strings.HasSuffix(dom, ".invalid") {
+		t.Fatalf("mixed-case kind rendered %q, want DOM-…invalid", dom)
+	}
+}
+
 // TestWordBoundaryNoPartialMatch pins that matching never splits a single
 // token: "AcmeCorp" (one word) is not an "Acme" hit. A two-word phrase is
 // fair game — the first word of "Acme Corporation" is a real occurrence

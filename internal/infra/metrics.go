@@ -38,6 +38,11 @@ type Metrics struct {
 
 	redactions  atomic.Uint64
 	compactions atomic.Uint64
+	// pseudonymTermsPatched/Restored count the reversible pseudonymizer's
+	// accounting (NENYA-357): declared-term substitutions on request text
+	// and pseudonym restorations on response text.
+	pseudonymTermsPatched atomic.Uint64
+	pseudonymRestored     atomic.Uint64
 	// tfidfRescues counts content blocks rescued by the advisory TF-IDF
 	// rerank judgment (strengthen-only keeps).
 	tfidfRescues atomic.Uint64
@@ -630,6 +635,33 @@ func (m *Metrics) RecordSummaryGateFallback(action string) {
 func (m *Metrics) writeRedactions(w io.Writer) {
 	m.writeCounterAtomic(w, "nenya_pipeline_redactions_total",
 		"Total secret redactions applied by the Tier-0 filter.", m.redactions.Load())
+}
+
+// RecordPseudonymTermsPatched records n declared-term substitutions the
+// pseudonym interceptor applied to request text (NENYA-357). Nil-safe;
+// non-positive n is ignored.
+func (m *Metrics) RecordPseudonymTermsPatched(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.pseudonymTermsPatched.Add(uint64(n))
+}
+
+// RecordPseudonymRestored records n pseudonym restorations applied to
+// response text (NENYA-357). Nil-safe; non-positive n is ignored.
+func (m *Metrics) RecordPseudonymRestored(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.pseudonymRestored.Add(uint64(n))
+}
+
+// writePseudonym emits the pseudonymizer counter family (NENYA-357).
+func (m *Metrics) writePseudonym(w io.Writer) {
+	m.writeCounterAtomic(w, "nenya_pseudonym_terms_patched_total",
+		"Declared-term substitutions applied to request text by the pseudonymizer.", m.pseudonymTermsPatched.Load())
+	m.writeCounterAtomic(w, "nenya_pseudonym_restored_total",
+		"Pseudonyms restored to declared terms on response text.", m.pseudonymRestored.Load())
 }
 
 // writeExfilEvents emits the canary tripwire counter.
@@ -2217,6 +2249,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 
 	m.writeHandlerPanics(w)
 	m.writeRedactions(w)
+	m.writePseudonym(w)
 	m.writeInjectionMetrics(w)
 	m.writeJudgments(w)
 	m.writeSpotlighted(w)
