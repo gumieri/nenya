@@ -210,6 +210,7 @@ type SSETransformingReader struct {
 	ttftIncludeReasoning bool
 	observer             SSEObserver
 	streamFilter         *StreamFilter
+	packageAdvisory      *PackageAdvisory
 	exfilGuard           *ExfilGuard
 	invisibleGuard       *InvisibleGuard
 	// dropPrivateEvents (NENYA-174): when set, SSE frames whose parsed
@@ -523,6 +524,12 @@ func (r *SSETransformingReader) SetToolArgsAssembler(a *ToolCallAssembler) {
 // SetExfilGuard sets the output egress guard for URL policy enforcement.
 func (r *SSETransformingReader) SetExfilGuard(g *ExfilGuard) {
 	r.exfilGuard = g
+}
+
+// SetPackageAdvisory sets the NENYA-366 advisory watcher (observe-only:
+// install instructions in model output are surfaced, never mutated).
+func (r *SSETransformingReader) SetPackageAdvisory(a *PackageAdvisory) {
+	r.packageAdvisory = a
 }
 
 // SetInvisibleGuard sets the outbound invisible-text guard (NENYA-351).

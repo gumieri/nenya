@@ -109,6 +109,9 @@ type Metrics struct {
 	// framePolicyEvents counts request-frame policy verdicts
 	// (mode×result) — NENYA-365.
 	framePolicyEvents sync.Map
+	// packageAdvisoryEvents counts advised package sightings by
+	// ecosystem — NENYA-366.
+	packageAdvisoryEvents sync.Map
 	// exfilEvents counts canary tripwire detections by egress channel.
 	exfilEvents   sync.Map
 	panics        atomic.Uint64
@@ -720,6 +723,22 @@ func (m *Metrics) RecordPipelinePreview(outcome string) {
 	e.value.Add(1)
 }
 
+// writePrivacyWaveCounters emits the privacy-wave counter families
+// (NENYA-351/362/363/364/365/366) — extracted so WritePrometheus stays
+// under the statement gate.
+func (m *Metrics) writePrivacyWaveCounters(w io.Writer) {
+	m.writeCounterMap(w, "nenya_redaction_audit_entries_total",
+		"Redaction audit entries by outcome (written|failed).", &m.redactionAuditEvents)
+	m.writeCounterMap(w, "nenya_dispatch_verify_total",
+		"Dispatch verification verdicts by action (log|redact|block) — one per verification pass with at least one match.", &m.dispatchVerifyEvents)
+	m.writeCounterMap(w, "nenya_pipeline_preview_total",
+		"Pipeline preview outcomes (ok|denied|error).", &m.pipelinePreviewEvents)
+	m.writeCounterMap(w, "nenya_request_frame_policy_total",
+		"Request-frame policy actions (strip|block) — audit mode changes nothing.", &m.framePolicyEvents)
+	m.writeCounterMap(w, "nenya_package_advisory_total",
+		"Advised package-install sightings by ecosystem (hallucination-risk surface).", &m.packageAdvisoryEvents)
+}
+
 // RecordFramePolicy records one request-frame policy verdict — the
 // mode and the action taken (strip|block) — NENYA-365. Nil-safe.
 func (m *Metrics) RecordFramePolicy(action string) {
@@ -727,6 +746,16 @@ func (m *Metrics) RecordFramePolicy(action string) {
 		return
 	}
 	e := getOrCreateEntry(&m.framePolicyEvents, map[string]string{"action": action})
+	e.value.Add(1)
+}
+
+// RecordPackageAdvisory records one advised package sighting by
+// ecosystem — NENYA-366. Nil-safe.
+func (m *Metrics) RecordPackageAdvisory(ecosystem string) {
+	if m == nil || ecosystem == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.packageAdvisoryEvents, map[string]string{"ecosystem": ecosystem})
 	e.value.Add(1)
 }
 
@@ -2194,14 +2223,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	m.writeExfilDetections(w)
 	m.writeToolEgress(w)
 	m.writeInvisibleText(w)
-	m.writeCounterMap(w, "nenya_redaction_audit_entries_total",
-		"Redaction audit entries by outcome (written|failed).", &m.redactionAuditEvents)
-	m.writeCounterMap(w, "nenya_dispatch_verify_total",
-		"Dispatch verification verdicts by action (log|redact|block) — one per verification pass with at least one match.", &m.dispatchVerifyEvents)
-	m.writeCounterMap(w, "nenya_pipeline_preview_total",
-		"Pipeline preview outcomes (ok|denied|error).", &m.pipelinePreviewEvents)
-	m.writeCounterMap(w, "nenya_request_frame_policy_total",
-		"Request-frame policy actions (strip|block) — audit mode changes nothing.", &m.framePolicyEvents)
+	m.writePrivacyWaveCounters(w)
 	m.writeExfilEvents(w)
 	m.writePipelineMetrics(w)
 	m.writeCounterMap(w, "nenya_ratelimit_rejected_total",

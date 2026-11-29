@@ -1244,12 +1244,13 @@ type GovernanceConfig struct {
 	// set) are counted (log, default) or stripped (strip) before the
 	// downstream consumer sees them. Default OFF — an output-mutating
 	// guard is operator opt-in.
-	InvisibleText   *InvisibleTextConfig  `json:"invisible_text,omitempty"`
-	RedactionAudit  *RedactionAuditConfig `json:"redaction_audit,omitempty"`
-	DispatchVerify  *DispatchVerifyConfig `json:"dispatch_verify,omitempty"`
-	RequestFrame    *RequestFrameConfig   `json:"request_frame,omitempty"`
-	RatelimitMaxRPM *int                  `json:"ratelimit_max_rpm,omitempty"`
-	RatelimitMaxTPM *int                  `json:"ratelimit_max_tpm,omitempty"`
+	InvisibleText   *InvisibleTextConfig   `json:"invisible_text,omitempty"`
+	RedactionAudit  *RedactionAuditConfig  `json:"redaction_audit,omitempty"`
+	DispatchVerify  *DispatchVerifyConfig  `json:"dispatch_verify,omitempty"`
+	RequestFrame    *RequestFrameConfig    `json:"request_frame,omitempty"`
+	PackageAdvisory *PackageAdvisoryConfig `json:"package_advisory,omitempty"`
+	RatelimitMaxRPM *int                   `json:"ratelimit_max_rpm,omitempty"`
+	RatelimitMaxTPM *int                   `json:"ratelimit_max_tpm,omitempty"`
 	// MaxConcurrentRequests is the global fallback cap on in-flight requests
 	// per provider+model when the provider config does not set its own limit
 	// (0 or omitted = unlimited).
@@ -2392,6 +2393,15 @@ const (
 	RequestFrameModeBlock = "block"
 )
 
+// PackageAdvisoryConfig configures the package-hallucination advisory
+// (NENYA-366): install instructions in MODEL OUTPUT are surfaced
+// (metric + capped Warn) so operators can gate them downstream.
+// Default OFF.
+type PackageAdvisoryConfig struct {
+	// Enabled master-switches the advisory. Default OFF.
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
 // Dispatch verification actions.
 const (
 	DispatchActionLog    = "log"
@@ -2510,6 +2520,18 @@ func (g *GovernanceConfig) EffectiveRequestFrameDeny() map[string]struct{} {
 		out[f] = struct{}{}
 	}
 	return out
+}
+
+// EffectivePackageAdvisoryEnabled reports whether the
+// package-hallucination advisory is on (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectivePackageAdvisoryEnabled() bool {
+	return g.PackageAdvisory != nil && g.PackageAdvisory.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the advisory is on (nil-safe;
+// default OFF).
+func (c *PackageAdvisoryConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
 }
 
 // EffectiveMaxArgBytes reports the configured argument size cap

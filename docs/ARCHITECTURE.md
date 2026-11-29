@@ -332,6 +332,19 @@ gateway injection or conversion reads the frame; the block sentinel
 bypasses the transform-failure fallback so the original body is never
 dispatched anyway.
 
+The package-hallucination advisory (`governance.package_advisory`,
+NENYA-366, default OFF) observes model output on both the streamed
+(chunk-wise, with a carried 256-rune tail window so a command split
+across chunks still matches) and buffered paths, surfacing
+install-command package references — pip/npm/yarn/pnpm/cargo/gem/go/
+dotnet/composer — as `nenya_package_advisory_total{ecosystem}` plus a
+capped per-request Warn. It is observe-only: output is never mutated,
+nothing is blocked, and — the honest boundary — the gateway cannot
+verify a package's existence offline; the advisory makes the
+slopsquatting risk surface visible for downstream verification. Scope
+boundary: model TEXT surfaces only — the tool-call execution channel
+is unobserved (documented).
+
 Every dispatch path — chat streaming/buffered, the MCP multi-turn loop's
 re-dispatches, embeddings, responses, and the utility round-trips — funnels
 through `buildUpstreamRequest` (`internal/proxy/chat.go`). NENYA-363 adds a

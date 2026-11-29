@@ -80,6 +80,15 @@ func (r *SSETransformingReader) applyEgressGuards(parsed map[string]interface{})
 			return nil, false, true
 		}
 	}
+	// NENYA-366: the package-hallucination advisory observes LAST — it
+	// never mutates or blocks, so its position cannot affect the other
+	// guards' outcomes; every model-text surface is observed.
+	if r.packageAdvisory != nil {
+		forEachFilterableTextPart(out, func(content string) (string, FilterAction) {
+			r.packageAdvisory.ObserveText(content)
+			return content, ActionPass
+		})
+	}
 	return out, mutated, false
 }
 

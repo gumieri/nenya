@@ -763,6 +763,11 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 	if guard := exfilGuardFor(gw, o.agentName); guard != nil {
 		transformingReader.SetExfilGuard(guard)
 	}
+	// NENYA-366: the package-hallucination advisory (observe-only,
+	// opt-in) — install instructions in model output are surfaced.
+	if gw.Config.Governance.EffectivePackageAdvisoryEnabled() {
+		transformingReader.SetPackageAdvisory(packageAdvisoryFor(gw, o.agentName))
+	}
 	if o.canary.Token != "" {
 		transformingReader.SetCanaryWatcher(stream.NewCanaryWatcher(o.canary.Token, o.canary.Action, "stream", gw.Metrics, gw.Logger.With("agent", o.agentName)))
 	}

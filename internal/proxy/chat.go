@@ -1552,6 +1552,15 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 			return true
 		}
 	}
+	// NENYA-366: the package-hallucination advisory (observe-only,
+	// opt-in) over the buffered body.
+	if gw.Config.Governance.EffectivePackageAdvisoryEnabled() {
+		advisory := packageAdvisoryFor(gw, agentName)
+		walkResponseText(responseMap, func(text string) string {
+			advisory.ObserveText(text)
+			return text // advisory: never mutates
+		})
+	}
 	canaryHit, terminal := p.bufferedCanaryScan(gw, w, r, target, agentName, responseMap, egress.Canary)
 	if terminal {
 		return true
