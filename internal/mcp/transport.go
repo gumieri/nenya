@@ -161,15 +161,21 @@ func NewHTTPTransport(cfg TransportConfig) *HTTPTransport {
 // transport refuses it.
 const maxMCPRedirects = 5
 
-// redirectPolicy refuses redirects that leave the configured MCP origin or
-// downgrade to plaintext http (NENYA-183). net/http forwards custom headers
-// (including a configured credential header) to the redirect target, and the
-// SSE endpoint-event binding only covers the negotiated POST endpoint, so a
-// cross-origin redirect would hand the credential to another host. A
-// transport whose configured URL has no parseable origin refuses every
-// redirect rather than falling back to net/http's permissive default.
 func (t *HTTPTransport) redirectPolicy() func(req *http.Request, via []*http.Request) error {
-	base, err := url.Parse(t.cfg.URL)
+	return redirectPolicyFor(t.cfg.URL)
+}
+
+// redirectPolicyFor is the origin-binding redirect policy shared by both
+// transports (HTTP+SSE and Streamable HTTP). It refuses redirects that
+// leave the configured MCP origin or downgrade to plaintext http
+// (NENYA-183). net/http forwards custom headers (including a configured
+// credential header) to the redirect target, and the SSE endpoint-event
+// binding only covers the negotiated POST endpoint, so a cross-origin
+// redirect would hand the credential to another host. A URL with no
+// parseable origin refuses every redirect rather than falling back to
+// net/http's permissive default.
+func redirectPolicyFor(baseURL string) func(req *http.Request, via []*http.Request) error {
+	base, err := url.Parse(baseURL)
 	if err != nil || base.Host == "" {
 		// No parseable origin: refuse every redirect rather than fall back to
 		// net/http's default, which re-sends custom credential headers.
@@ -305,7 +311,9 @@ func (t *HTTPTransport) Connect(ctx context.Context) error {
 	t.mu.Unlock()
 
 	// NENYA-145: redact userinfo before echoing a configured URL.
-	t.cfg.Logger.Debug("connecting to MCP SSE endpoint", "url", netutil.RedactURLUserinfo(sseURLStr))
+	// NENYA-369: credential-shaped query values are redacted too — Z.AI's
+	// legacy MCP SSE fallback puts the API key in the URL query.
+	t.cfg.Logger.Debug("connecting to MCP SSE endpoint", "url", netutil.RedactURLQueryCredentials(netutil.RedactURLUserinfo(sseURLStr)))
 
 	// The SSE stream lifetime is owned by the transport (streamCtx, canceled
 	// only by Close) so a short-lived caller context (e.g. Initialize's)

@@ -74,6 +74,11 @@ type InitializeResult struct {
 	ProtocolVersion string             `json:"protocolVersion"`
 	Capabilities    ServerCapabilities `json:"capabilities"`
 	ServerInfo      ImplementationInfo `json:"serverInfo"`
+	// Instructions is the server's optional usage guidance from the MCP
+	// initialize result (NENYA-371). Remote-controlled text: the gateway
+	// composes it into the tool prompt only as untrusted content unless
+	// explicitly trusted.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 type ServerCapabilities struct {

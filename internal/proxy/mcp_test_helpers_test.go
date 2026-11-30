@@ -19,7 +19,19 @@ type testMCPServer struct {
 	mu      sync.Mutex
 	tools   []mcpToolDef
 	handles map[string]func(map[string]any) *mcp.CallToolResult
-	server  *httptest.Server
+	// instructions is served in the initialize result's `instructions`
+	// field (NENYA-371 pins): remote-controlled text the gateway must
+	// treat as untrusted by default.
+	instructions string
+	server       *httptest.Server
+}
+
+// SetInstructions configures the instructions the mock server announces in
+// its initialize result.
+func (ms *testMCPServer) SetInstructions(s string) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	ms.instructions = s
 }
 
 type mcpToolDef struct {
@@ -100,6 +112,9 @@ func (ms *testMCPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 			Capabilities:    mcp.ServerCapabilities{Tools: &mcp.ToolsCapability{}},
 			ServerInfo:      mcp.ImplementationInfo{Name: "mock-mcp", Version: "0.1.0"},
 		}
+		ms.mu.Lock()
+		result.Instructions = ms.instructions
+		ms.mu.Unlock()
 		ms.writeRPCResponse(w, req.ID, result)
 	case "ping":
 		ms.writeRPCResponse(w, req.ID, map[string]string{"status": "ok"})

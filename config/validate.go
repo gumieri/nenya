@@ -1005,6 +1005,12 @@ func validateMCPServerConfigs(cfg *Config, logger *slog.Logger) []string {
 		if server.KeepAliveInterval < 0 {
 			errs = append(errs, fmt.Sprintf("mcp_servers[%q].keep_alive_interval must be non-negative, got %d", name, server.KeepAliveInterval))
 		}
+		switch server.Transport {
+		case "", "sse", "streamable", "auto":
+			// Valid: "" and "sse" are the legacy default spelling.
+		default:
+			errs = append(errs, fmt.Sprintf("mcp_servers[%q].transport: invalid value %q (must be empty, \"sse\", \"streamable\", or \"auto\")", name, server.Transport))
+		}
 		for i, header := range server.RequiredHeaders {
 			if strings.TrimSpace(header) == "" {
 				errs = append(errs, fmt.Sprintf("mcp_servers[%q].required_headers[%d]: empty header name", name, i))
@@ -1019,6 +1025,20 @@ func validateMCPServerConfigs(cfg *Config, logger *slog.Logger) []string {
 			if !serverHasHeader(server.Headers, header) {
 				logger.Warn("mcp server declares a required header that is not configured; requests selecting it will fail closed",
 					"server", name, "header", header)
+			}
+		}
+		// NENYA-372: a malformed {secret:...} reference is an operator typo
+		// (unclosed, empty path, nested braces) — fail the load loudly.
+		// Well-formed references pass here; whether they RESOLVE is decided
+		// at transport construction, fail-closed per server.
+		headerNames := make([]string, 0, len(server.Headers))
+		for header := range server.Headers {
+			headerNames = append(headerNames, header)
+		}
+		slices.Sort(headerNames)
+		for _, header := range headerNames {
+			if err := ValidateHeaderSecretRefs(header, server.Headers[header]); err != nil {
+				errs = append(errs, fmt.Sprintf("mcp_servers[%q].headers: malformed secret reference: %v", name, err))
 			}
 		}
 	}

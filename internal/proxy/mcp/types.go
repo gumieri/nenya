@@ -342,6 +342,12 @@ type BufferedSSE struct {
 	// check it and are therefore idempotent no-ops for a claimed buffer
 	// (NENYA-193).
 	UsageClaimed bool
+	// StreamedToClient marks a buffer whose frames were already forwarded to
+	// the client live by the stream-through tap (NENYA-370): terminal paths
+	// must NOT replay it (the bytes are already on the wire). A tap that
+	// stopped at an MCP tool call still sets this — the content prefix was
+	// forwarded before the splice.
+	StreamedToClient bool
 }
 
 // MCPToolCall represents a tool call extracted from an upstream LLM response.

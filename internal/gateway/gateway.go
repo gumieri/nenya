@@ -590,10 +590,11 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	}
 
 	// NENYA-183: build the MCP clients and record the servers that cannot be
-	// used for a credential reason (missing declared required header), so a
+	// used for a credential reason (a missing declared required header, or a
+	// {secret:...} header reference that does not resolve — NENYA-372), so a
 	// request selecting one fails closed instead of silently dropping the
 	// server's tools.
-	mcpClients, unavailableReasons := buildMCPClients(cfg, logger)
+	mcpClients, unavailableReasons := buildMCPClients(cfg, secrets, logger)
 	mcpUnavailable := make(map[string]mcpUnavailableEntry, len(unavailableReasons))
 	for name, reason := range unavailableReasons {
 		// A build-time refusal is an operator misconfiguration: it lasts
@@ -1361,13 +1362,26 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	return newGW
 }
 
-func buildMCPClients(cfg config.Config, logger *slog.Logger) (map[string]*mcp.Client, map[string]string) {
+func buildMCPClients(cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger) (map[string]*mcp.Client, map[string]string) {
 	clients := make(map[string]*mcp.Client)
 	unavailable := make(map[string]string)
 	for name, serverCfg := range cfg.MCPServers {
 		if serverCfg.URL == "" {
 			logger.Warn("MCP server has empty URL, skipping", "server", name)
 			unavailable[name] = "no url configured"
+			continue
+		}
+		// NENYA-372: resolve {secret:...} header references BEFORE the
+		// required-header gate. A reference that does not resolve takes the
+		// server out of service on its own — regardless of required_headers,
+		// a reference the gateway cannot resolve is precisely the condition
+		// required_headers exists to guard, and connecting without the header
+		// would be an unauthenticated call.
+		headers, err := resolveMCPServerHeaders(serverCfg.Headers, secrets)
+		if err != nil {
+			logger.Error("MCP server header carries an unresolvable secret reference, refusing to connect",
+				"server", name, "err", err)
+			unavailable[name] = "unresolved secret reference: " + err.Error()
 			continue
 		}
 		if missing := missingRequiredHeader(serverCfg); missing != "" {
@@ -1379,7 +1393,8 @@ func buildMCPClients(cfg config.Config, logger *slog.Logger) (map[string]*mcp.Cl
 		client := mcp.NewClient(mcp.ClientConfig{
 			Name:              "nenya",
 			URL:               serverCfg.URL,
-			Headers:           serverCfg.Headers,
+			Headers:           headers,
+			Transport:         serverCfg.Transport,
 			RequestTimeout:    time.Duration(serverCfg.Timeout) * time.Second,
 			KeepAliveInterval: time.Duration(serverCfg.KeepAliveInterval) * time.Second,
 			Logger:            logger,
@@ -1387,6 +1402,36 @@ func buildMCPClients(cfg config.Config, logger *slog.Logger) (map[string]*mcp.Cl
 		clients[name] = client
 	}
 	return clients, unavailable
+}
+
+// resolveMCPServerHeaders returns a copy of headers with every embedded
+// {secret:...} reference replaced by its resolved credential (NENYA-372).
+// Resolution reads the already-resolved secrets document — the same one
+// LoadSecretsBounded produced for this boot or reload — so a rotated secret
+// is picked up by the next reload and a vanished one lands here as a
+// failure. Fail closed: any unresolvable reference fails the WHOLE header
+// set (the server is skipped, never connected with a half-credentialled
+// map). The input map is never modified: diagnostics keep surfacing the
+// reference itself, which is not secret.
+func resolveMCPServerHeaders(headers map[string]string, secrets *config.SecretsConfig) (map[string]string, error) {
+	if len(headers) == 0 {
+		// Nothing to resolve: the input map is returned as-is (it IS the
+		// result; there are no references to keep out of it).
+		return headers, nil
+	}
+	resolved := make(map[string]string, len(headers))
+	for k, v := range headers {
+		if !config.ContainsSecretRef(v) {
+			resolved[k] = v
+			continue
+		}
+		rv, err := config.ResolveHeaderSecretRefs(k, v, secrets)
+		if err != nil {
+			return nil, err
+		}
+		resolved[k] = rv
+	}
+	return resolved, nil
 }
 
 // MCP server status values (NENYA-152). Closed set.
@@ -1568,10 +1613,8 @@ func (g *NenyaGateway) MCPUnavailableSnapshot() map[string]string {
 	return out
 }
 
-// missingRequiredHeader returns the name of the first declared required header
-// that is absent or empty, or "" when all are present (NENYA-183).
 // missingRequiredHeader reports the first declared header that carries no
-// value, or "" when every one is present.
+// value, or "" when every one is present (NENYA-183).
 //
 // Header names are case-insensitive (RFC 9110 §5.1): a server declaring
 // `required_headers: ["Authorization"]` while the operator configured

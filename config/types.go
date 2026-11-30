@@ -2072,6 +2072,13 @@ type MCPServerConfig struct {
 	Headers           map[string]string `json:"headers,omitempty"`
 	Timeout           int               `json:"timeout,omitempty"`
 	KeepAliveInterval int               `json:"keep_alive_interval,omitempty"`
+	// Transport selects the MCP wire protocol: "sse" (legacy HTTP+SSE,
+	// the default when empty, for backward compatibility), "streamable"
+	// (MCP Streamable HTTP: JSON-RPC over POST with an Mcp-Session-Id
+	// lifecycle — what modern remote MCP servers like Z.AI zread serve),
+	// or "auto" (probe Streamable HTTP, fall back to legacy SSE when the
+	// server rejects the POST handshake). Validated at load.
+	Transport string `json:"transport,omitempty"`
 	// AllowedHosts grants tool-argument URL-policy exceptions for this
 	// server: exact hostnames or "*.suffix" wildcard entries. Needed
 	// when a trusted tool legitimately targets private infrastructure
@@ -2099,6 +2106,20 @@ type MCPServerConfig struct {
 	// all (nothing was injected).
 	ToolInclude []string `json:"tool_include,omitempty"`
 	ToolExclude []string `json:"tool_exclude,omitempty"`
+	// Instructions is an operator-authored per-server usage guidance for
+	// the injected tool prompt (NENYA-371). Trusted content: injected
+	// verbatim, replacing whatever the server announced in its initialize
+	// result. Empty or whitespace-only = fall through the precedence
+	// chain (agent override > this > server-provided > neutral base).
+	Instructions string `json:"instructions,omitempty"`
+	// TrustInstructions opts the server's OWN initialize instructions out
+	// of the untrusted-content posture (NENYA-371): default false wraps
+	// them in the spotlight envelope (or drops them when spotlight is
+	// disabled — they never enter the system prompt raw); true injects
+	// them verbatim. Only set it for servers whose initialize text you
+	// control: it is remote-controlled input to every request's system
+	// prompt.
+	TrustInstructions *bool `json:"trust_instructions,omitempty"`
 }
 
 // MCPGuardConfig controls the Nenya-managed MCP tool-call argument
@@ -2163,6 +2184,29 @@ type AgentMCPConfig struct {
 	// some configured server of this agent actually exposes. Empty when
 	// ToolSearch is off.
 	ToolSearchFloor []string `json:"tool_search_floor,omitempty"`
+	// Instructions is an agent-level override for the injected MCP tool
+	// prompt (NENYA-371): when set, it replaces the per-server sections
+	// and any server-provided instructions with this text (trusted,
+	// verbatim). The neutral tool-list base is always kept. Empty or
+	// whitespace-only = unset. Precedence: agent > per-server override >
+	// server-provided > base only.
+	Instructions string `json:"instructions,omitempty"`
+	// StreamThrough enables the stream-through MCP tool loop (NENYA-370):
+	// upstream frames are forwarded to the client as they arrive instead of
+	// being withheld until the loop ends. The first MCP-named tool-call delta
+	// stops forwarding (the loop executes and re-dispatches; the client sees
+	// the content prefix followed by the next round). Ineligible combinations
+	// keep the buffered loop: egress-guard/canary-active agents (the guard
+	// verdict needs the full buffer before the first byte), Anthropic/Gemini/
+	// Responses client formats (their replay is a format conversion, not a
+	// passthrough), and non-OpenAI-format serving targets. Default off.
+	StreamThrough *bool `json:"stream_through,omitempty"`
+}
+
+// EffectiveStreamThrough reports the resolved stream-through state
+// (nil-safe; default off).
+func (m *AgentMCPConfig) EffectiveStreamThrough() bool {
+	return m != nil && m.StreamThrough != nil && *m.StreamThrough
 }
 
 // DiscoveryConfig controls dynamic model discovery from upstream
