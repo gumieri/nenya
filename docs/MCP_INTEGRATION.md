@@ -45,8 +45,8 @@ Client Request (model: "build")
 2. For each referenced server, transforms MCP tools into OpenAI function tool format
 3. Tools are namespaced as `server__tool_name` (e.g., `memory__memory_search`)
 4. Tools are appended to the request's existing `tools[]` array
-5. A system prompt is injected instructing the LLM to use the MCP tools for memory/knowledge retrieval
-6. The `prefix_cache.stable_tools` optimization sorts all tools (including MCP) for deterministic ordering
+5. A system prompt is injected listing the injected tools with neutral usage wording, composed per server (NENYA-371): an agent-level `agents.<x>.mcp.instructions` replaces the per-server sections and server-provided text (trusted, verbatim; the neutral tool-list base is always kept); otherwise each contributing server contributes a section under the precedence chain `mcp_servers.<name>.instructions` (operator override, verbatim) > the server's own `initialize` instructions (remote-controlled text — enveloped as untrusted content when `governance.spotlight.enabled`, **dropped** when it is off, and verbatim only with `mcp_servers.<name>.trust_instructions: true`) > no section. The default path carries no memory-server wording
+6. The `prefix_cache.stable_tools` optimization sorts all tools (including MCP) for deterministic ordering; the prompt itself composes deterministically (config order, no timestamps) so it is byte-stable across requests with unchanged config — except that a reconnecting server may announce new `initialize` instructions, which changes the prompt from that point
 
 ### Multi-Turn Tool Execution (Per-Request)
 
@@ -84,9 +84,10 @@ MCP servers are configured at the top level:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `url` | string | (required) | URL of the MCP HTTP+SSE proxy (e.g., `http://host:port`) |
+| `url` | string | (required) | URL of the MCP server endpoint (e.g., `http://host:port`). With the legacy SSE transport the negotiated POST endpoint must stay on the configured origin; with Streamable HTTP every message POSTs to this exact URL. |
+| `transport` | string | `"sse"` | MCP wire protocol: `sse` (legacy HTTP+SSE, the default when omitted), `streamable` (MCP Streamable HTTP — what modern remote MCP servers such as Z.AI zread serve: JSON-RPC over POST with an `Mcp-Session-Id` lifecycle; each response may be JSON or SSE-framed), or `auto` (probe Streamable HTTP once and fall back to legacy SSE when the server rejects the POST handshake; the fallback is recorded, so session rebuilds do not re-probe). Both transports share the same security posture: origin-bound redirects, transport security defaults, bounded response reads, and 401/403 → the server is marked unavailable fail-closed. |
 | `timeout` | int | `30` | Per-tool-call timeout in seconds |
-| `keep_alive_interval` | int | `4` | SSE keepalive ping interval in seconds. Must be shorter than the server's idle timeout. |
+| `keep_alive_interval` | int | `4` | SSE keepalive ping interval in seconds. Must be shorter than the server's idle timeout. (Legacy SSE transport only.) |
 | `headers` | object | (none) | Additional HTTP headers sent to the MCP server (e.g., auth) |
 
 ### Agent Configuration
@@ -114,6 +115,7 @@ MCP integration is enabled per-agent:
 |-------|------|---------|-------------|
 | `servers` | []string | (none) | Names of MCP servers from the top-level `mcp_servers` config |
 | `max_iterations` | int | `10` | Maximum MCP tool call rounds per request |
+| `stream_through` | bool | `false` | Stream-through tool loop (NENYA-370): upstream frames are forwarded to the client as they arrive instead of being withheld until the loop ends. The first MCP-named tool-call delta stops forwarding (the loop executes and re-dispatches; the client sees the content prefix followed by the next round — the splice is documented, not hidden). Ineligible requests keep the buffered loop: egress-guard- or canary-active agents, Anthropic/Gemini/Responses client formats (their replay is a format conversion), and rounds served by non-OpenAI-format targets. |
 | `auto_search` | bool | `false` | Automatically search MCP servers for relevant context before forwarding |
 | `auto_save` | bool | `false` | Automatically store assistant responses to MCP server after streaming |
 | `search_tool` | string | (auto) | MCP tool name for auto-search. Auto-discovers a tool prefixed with `search` if not set. |

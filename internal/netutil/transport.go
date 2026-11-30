@@ -113,6 +113,96 @@ func RedactURLUserinfo(raw string) string {
 	return prefix + RedactedUserinfoSentinel + "@" + rest[at+1:]
 }
 
+// redactedQueryKeys is the closed set of query-parameter names (lowercase,
+// whitespace-trimmed, matched case-insensitively) whose values are redacted
+// on first-party diagnostic surfaces. Conservative by design: only
+// credential-shaped keys are matched, so legitimate parameters (q, repo,
+// page) pass through unmangled. Over-redaction is safe for diagnostics;
+// under-redaction is not, so every near-miss spelling the codebase's own
+// comment mandates ("any near-miss spelling … belongs here") lives here.
+var redactedQueryKeys = map[string]struct{}{
+	"authorization": {},
+	"auth":          {},
+	"auth_token":    {},
+	"token":         {},
+	"access_token":  {},
+	"refresh_token": {},
+	"id_token":      {},
+	"session_token": {},
+	"api_key":       {},
+	"apikey":        {},
+	"api-key":       {},
+	"app_key":       {},
+	"accesskey":     {},
+	"key":           {},
+	"secret":        {},
+	"client_secret": {},
+	"private_key":   {},
+	"password":      {},
+	"passwd":        {},
+	"pwd":           {},
+	"credential":    {},
+	"session_key":   {},
+	"sig":           {},
+	"signature":     {},
+}
+
+// RedactURLQueryCredentials redacts the values of credential-shaped query
+// parameters in a URL string (NENYA-369: Z.AI's legacy MCP SSE fallback
+// carries the API key as ?Authorization=<key>, and query strings are NOT
+// covered by the userinfo redactor — an "@" in a query is left alone by
+// design). Used on first-party diagnostic surfaces — `nenya describe`'s MCP
+// server urls and the MCP transports' connect logs — so a credential in a
+// URL query never reaches an operator paste or a log file.
+//
+// The URL is re-encoded (query parameter order may normalize). A query
+// that fails url.ParseQuery (semicolon-separated pairs, invalid
+// percent-escapes: ParseQuery drops such pairs) fails closed: the whole
+// query is replaced by the redaction sentinel, because a credential could
+// hide in exactly the pairs that were dropped. The same applies when the
+// URL does not even url.Parse — describe composes this redactor AFTER the
+// userinfo one, and the userinfo sentinel makes the URL unparseable — so
+// on a parse failure everything from "?" is replaced too.
+//
+// Sentinel spellings differ by branch: the success path emits the
+// percent-encoded %5BREDACTED%5D (query re-encoded), the fail-closed
+// branches emit the literal [REDACTED] (nothing was parseable to encode).
+// Both are grep-targets for operators auditing redacted output.
+func RedactURLQueryCredentials(raw string) string {
+	if raw == "" || !strings.Contains(raw, "?") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		q := strings.IndexByte(raw, '?')
+		return raw[:q] + "?" + RedactedUserinfoSentinel
+	}
+	if u.RawQuery == "" {
+		return raw
+	}
+	q, perr := url.ParseQuery(u.RawQuery)
+	if perr != nil {
+		u.RawQuery = RedactedUserinfoSentinel
+		return u.String()
+	}
+	changed := false
+	for key, vals := range q {
+		lower := strings.ToLower(strings.TrimSpace(key))
+		if _, hit := redactedQueryKeys[lower]; !hit {
+			continue
+		}
+		for i := range vals {
+			vals[i] = RedactedUserinfoSentinel
+		}
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // ValidateProxyURL checks a configured egress proxy URL, rejecting an
 // unparseable URL, a missing host, or an unsupported scheme at startup
 // rather than at first dial.

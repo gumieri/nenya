@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,14 +16,20 @@ import (
 
 const ClientVersion = "0.1.0"
 
-// Client communicates with an MCP server over HTTP+SSE transport.
+// Client communicates with an MCP server over one of the supported
+// transports (legacy HTTP+SSE or Streamable HTTP; see ClientConfig.Transport).
 // It handles initialization, tool discovery, and tool invocation.
 type Client struct {
-	transport *HTTPTransport
+	transport Transport
 	name      string
 	logger    *slog.Logger
 	cfg       ClientConfig
 	metrics   *infra.Metrics
+	// negotiatedKind records the transport kind that actually works. It is
+	// "" until an "auto" client falls back from Streamable HTTP to legacy
+	// SSE, after which recovery rebuilds the fallback kind instead of
+	// re-probing on every session rebuild.
+	negotiatedKind string
 
 	mu          sync.RWMutex
 	tools       []Tool
@@ -34,6 +41,9 @@ type Client struct {
 	// where Close lands while in-flight CallTools still recover).
 	closed     atomic.Bool
 	serverInfo ImplementationInfo
+	// instructions is the initialize result's usage guidance (NENYA-371),
+	// guarded by mu like serverInfo.
+	instructions string
 	// recoveryGen counts completed session recoveries; recoverMu makes
 	// recovery single-flight so concurrent broken-session callers trigger
 	// exactly one rebuild and then each replay their call once.
@@ -43,9 +53,17 @@ type Client struct {
 
 // ClientConfig holds the parameters for creating a new MCP Client.
 type ClientConfig struct {
-	Name              string
-	URL               string
-	Headers           map[string]string
+	Name string
+	URL  string
+	// Headers carry credential/configured headers applied to every
+	// transport request.
+	Headers map[string]string
+	// Transport selects the wire protocol: "" or "sse" (legacy HTTP+SSE,
+	// the default for backward compatibility), "streamable" (MCP Streamable
+	// HTTP), or "auto" (probe Streamable HTTP, fall back to legacy SSE when
+	// the server rejects the POST handshake). Constants: TransportSSE,
+	// TransportStreamable, TransportAuto.
+	Transport         string
 	ConnectTimeout    time.Duration
 	RequestTimeout    time.Duration
 	IdleTimeout       time.Duration
@@ -53,8 +71,41 @@ type ClientConfig struct {
 	Logger            *slog.Logger
 }
 
-// NewClient creates a new MCP client with the given configuration and
-// initiates the SSE transport connection.
+// transportConfig builds the TransportConfig shared by every transport
+// construction site on this client (newTransport, fallbackToSSE) — one
+// literal instead of three that can drift.
+func (c *Client) transportConfig() TransportConfig {
+	return TransportConfig{
+		URL:               c.cfg.URL,
+		Headers:           c.cfg.Headers,
+		ConnectTimeout:    c.cfg.ConnectTimeout,
+		RequestTimeout:    c.cfg.RequestTimeout,
+		IdleTimeout:       c.cfg.IdleTimeout,
+		KeepAliveInterval: c.cfg.KeepAliveInterval,
+		Logger:            c.logger,
+	}
+}
+
+// newTransport builds the transport for this client's configuration. The
+// negotiated kind wins over the configured one: an "auto" client that fell
+// back to legacy SSE keeps speaking SSE across session rebuilds instead of
+// re-probing (and re-failing) the Streamable handshake on every recovery.
+func (c *Client) newTransport() Transport {
+	kind := c.cfg.Transport
+	if kind == TransportSSE {
+		kind = "" // legacy default spelling
+	}
+	if c.negotiatedKind != "" {
+		kind = c.negotiatedKind
+	}
+	if kind == TransportStreamable || kind == TransportAuto {
+		return NewStreamableTransport(c.transportConfig())
+	}
+	return NewHTTPTransport(c.transportConfig())
+}
+
+// NewClient creates a new MCP client with the given configuration. No
+// connection is initiated here — Initialize connects and handshakes.
 func NewClient(cfg ClientConfig) *Client {
 	name := cfg.Name
 	if name == "" {
@@ -65,28 +116,19 @@ func NewClient(cfg ClientConfig) *Client {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	transport := NewHTTPTransport(TransportConfig{
-		URL:               cfg.URL,
-		Headers:           cfg.Headers,
-		ConnectTimeout:    cfg.ConnectTimeout,
-		RequestTimeout:    cfg.RequestTimeout,
-		IdleTimeout:       cfg.IdleTimeout,
-		KeepAliveInterval: cfg.KeepAliveInterval,
-		Logger:            logger,
-	})
-
-	return &Client{
-		transport: transport,
-		name:      name,
-		logger:    logger,
-		cfg:       cfg,
-		toolsMap:  make(map[string]Tool),
+	c := &Client{
+		name:     name,
+		logger:   logger,
+		cfg:      cfg,
+		toolsMap: make(map[string]Tool),
 	}
+	c.transport = c.newTransport()
+	return c
 }
 
 // currentTransport returns the live transport under a read lock, so
 // callers never race the swap performed by session recovery.
-func (c *Client) currentTransport() *HTTPTransport {
+func (c *Client) currentTransport() Transport {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.transport
@@ -108,6 +150,16 @@ func (c *Client) Initialize(ctx context.Context) error {
 	}
 
 	resp, err := tr.SendRequest(ctx, "initialize", params)
+	if err != nil && c.cfg.Transport == TransportAuto && errors.Is(err, ErrStreamableUnsupported) {
+		// auto negotiation: a server that rejected the Streamable handshake
+		// before any session existed falls back to the legacy SSE transport
+		// exactly once per client lifetime — the negotiated kind is
+		// recorded, so session rebuilds do not re-probe. The fallback
+		// installs the legacy transport and closes the probed one: `tr`
+		// must be re-bound, or the mandatory notifications/initialized
+		// (and every error-path Close below) would target a dead transport.
+		tr, resp, err = c.retryInitializeOverSSE(ctx, tr, params)
+	}
 	if err != nil {
 		_ = tr.Close()
 		return fmt.Errorf("initialize failed: %w", err)
@@ -137,6 +189,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		return fmt.Errorf("client closed during initialization")
 	}
 	c.serverInfo = initResult.ServerInfo
+	c.instructions = initResult.Instructions
 	c.initialized.Store(true)
 	c.mu.Unlock()
 	c.logger.Info("MCP client initialized",
@@ -256,6 +309,17 @@ func (c *Client) ServerName() string {
 	return c.serverInfo.Name
 }
 
+// Instructions returns the usage guidance the server announced in its
+// initialize result (NENYA-371). Empty until initialized; refreshed by the
+// handshake on every session recovery. Remote-controlled text — callers
+// must apply the untrusted-content posture before composing it anywhere
+// privileged.
+func (c *Client) Instructions() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.instructions
+}
+
 func (c *Client) Ready() bool {
 	return c.initialized.Load() && c.currentTransport().Ready()
 }
@@ -295,6 +359,49 @@ func (c *Client) Recover(ctx context.Context) error {
 	return nil
 }
 
+// fallbackToSSE swaps the client to the legacy SSE transport after the
+// Streamable handshake was rejected (TransportAuto). The swap happens under
+// the client mutex and refuses a concurrent Close; the discarded Streamable
+// transport closes outside the lock. Metrics attach under the same lock as
+// reinitialize's (before any concurrent reader can pick the transport up
+// and Connect it — SetGatewayMetrics must land before Connect).
+func (c *Client) fallbackToSSE(discard Transport) (Transport, error) {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("client closed during transport fallback")
+	}
+	legacy := NewHTTPTransport(c.transportConfig())
+	c.transport = legacy
+	c.negotiatedKind = TransportSSE
+	if c.metrics != nil {
+		legacy.SetGatewayMetrics(c.metrics)
+	}
+	c.mu.Unlock()
+
+	_ = discard.Close()
+	return legacy, nil
+}
+
+// retryInitializeOverSSE completes the TransportAuto fallback: swap to the
+// legacy SSE transport, reconnect, and re-send the initialize handshake.
+// Returns the now-live transport (the caller must use it for the
+// notifications/initialized notification and every subsequent Close — the
+// probed transport is closed by the swap), the handshake result, and the
+// handshake error.
+func (c *Client) retryInitializeOverSSE(ctx context.Context, discard Transport, params InitializeParams) (Transport, *Response, error) {
+	tr, ferr := c.fallbackToSSE(discard)
+	if ferr != nil {
+		return discard, nil, ferr
+	}
+	c.logger.Info("MCP server rejected Streamable HTTP, falling back to legacy SSE transport")
+	if cerr := tr.Connect(ctx); cerr != nil {
+		return tr, nil, fmt.Errorf("connect failed on legacy SSE fallback: %w", cerr)
+	}
+	resp, serr := tr.SendRequest(ctx, "initialize", params)
+	return tr, resp, serr
+}
+
 // reinitialize swaps in a fresh transport and re-runs the handshake. The
 // swap happens UNDER the client mutex — currentTransport and Recover's
 // readiness check read the field under RLock, and an unsynchronized write
@@ -310,17 +417,10 @@ func (c *Client) reinitialize(ctx context.Context) error {
 	c.mu.Lock()
 	old := c.transport
 	c.initialized.Store(false)
-	c.transport = NewHTTPTransport(TransportConfig{
-		URL:               c.cfg.URL,
-		Headers:           c.cfg.Headers,
-		ConnectTimeout:    c.cfg.ConnectTimeout,
-		RequestTimeout:    c.cfg.RequestTimeout,
-		IdleTimeout:       c.cfg.IdleTimeout,
-		KeepAliveInterval: c.cfg.KeepAliveInterval,
-		Logger:            c.logger,
-	})
+	fresh := c.newTransport()
+	c.transport = fresh
 	if c.metrics != nil {
-		c.transport.SetGatewayMetrics(c.metrics)
+		fresh.SetGatewayMetrics(c.metrics)
 	}
 	c.mu.Unlock()
 

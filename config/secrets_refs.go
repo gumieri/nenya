@@ -282,3 +282,173 @@ func sortedProviderKeyNames(secrets *SecretsConfig) []string {
 	sort.Strings(names)
 	return names
 }
+
+// ---- Embedded {secret:<path>} references in header values (NENYA-372) ----
+//
+// Unlike the whole-value env:/file: references above, these are PARTIAL-value
+// references embedded in a larger header value ("Bearer {secret:...}") and
+// they point INTO the secrets document rather than at an external source.
+// They are resolved at transport construction (boot, SIGHUP reload, session
+// rebuild) from the document LoadSecretsBounded already resolved under its
+// bounded-read deadlines — the lookup itself is pure in-memory, so there is
+// nothing to wedge. Fail-closed: an unresolvable reference is an error, so
+// the server is never connected with a half-credentialled header set.
+
+const (
+	// secretRefTemplateOpen opens an embedded secret reference inside a
+	// composite header value: "Bearer {secret:provider_keys.zread}".
+	secretRefTemplateOpen = "{secret:"
+	// secretRefTemplateClose closes an embedded secret reference.
+	secretRefTemplateClose = "}"
+)
+
+// SecretHeaderRefError names the header and the reference that failed
+// resolution (NENYA-372). It never carries a resolved credential: the raw
+// reference is what the operator wrote in the config, and it names the fix.
+type SecretHeaderRefError struct {
+	// Header is the mcp_servers header the reference sits in.
+	Header string
+	// Ref is the reference text as written (e.g. "{secret:provider_keys.x}").
+	Ref string
+	// Err is the cause (no secrets document, unknown path, empty value).
+	Err error
+}
+
+func (e SecretHeaderRefError) Error() string {
+	return fmt.Sprintf("header %q reference %q: %v", e.Header, e.Ref, e.Err)
+}
+
+// ContainsSecretRef reports whether value embeds at least one "{secret:"
+// marker. Every marker counts — including a malformed one ("{secret:}",
+// unclosed) — so resolution fails closed on anything reference-shaped;
+// validation is the load-time gate that rejects malformed markers outright.
+func ContainsSecretRef(value string) bool {
+	return strings.Contains(value, secretRefTemplateOpen)
+}
+
+// ValidateHeaderSecretRefs checks the reference grammar of one header value
+// (NENYA-372). Called at load: a malformed reference is an operator typo and
+// fails the load loudly, naming the header and the offending text. Rules:
+// every "{secret:" is closed by a "}", its path is non-empty, and a path
+// carries no nested braces. Literal text (including braces that are not a
+// reference marker, e.g. a JSON snippet) passes untouched.
+func ValidateHeaderSecretRefs(header, value string) error {
+	for i := 0; i < len(value); {
+		open := strings.Index(value[i:], secretRefTemplateOpen)
+		if open < 0 {
+			return nil
+		}
+		i += open
+		rest := value[i+len(secretRefTemplateOpen):]
+		closeIdx := strings.Index(rest, secretRefTemplateClose)
+		if closeIdx < 0 {
+			return SecretHeaderRefError{Header: header, Ref: value[i:], Err: errors.New("unclosed reference")}
+		}
+		path := strings.TrimSpace(rest[:closeIdx])
+		if path == "" {
+			ref := value[i : i+len(secretRefTemplateOpen)+closeIdx+len(secretRefTemplateClose)]
+			return SecretHeaderRefError{Header: header, Ref: ref, Err: errors.New("empty secret path")}
+		}
+		if strings.ContainsAny(path, "{}") {
+			ref := value[i : i+len(secretRefTemplateOpen)+closeIdx+len(secretRefTemplateClose)]
+			return SecretHeaderRefError{Header: header, Ref: ref, Err: errors.New("nested braces in secret path")}
+		}
+		i += len(secretRefTemplateOpen) + closeIdx + len(secretRefTemplateClose)
+	}
+	return nil
+}
+
+// ResolveHeaderSecretRefs replaces every embedded {secret:<path>} reference
+// in value with the credential it names in the resolved secrets document
+// (NENYA-372). header names the mcp_servers header the value sits in — it
+// rides every resolution error so the broken header is identifiable in logs,
+// /statsz, and the 503 refusal detail. Literal text outside references is
+// preserved verbatim, so a value may compose several references with fixed
+// text. Fail closed: an unknown path, an empty resolution, or a malformed
+// reference is an error — callers skip the server rather than dispatch an
+// unauthenticated request.
+func ResolveHeaderSecretRefs(header, value string, secrets *SecretsConfig) (string, error) {
+	if !ContainsSecretRef(value) {
+		return value, nil
+	}
+	var b strings.Builder
+	for i := 0; i < len(value); {
+		open := strings.Index(value[i:], secretRefTemplateOpen)
+		if open < 0 {
+			b.WriteString(value[i:])
+			break
+		}
+		b.WriteString(value[i : i+open])
+		i += open
+		rest := value[i+len(secretRefTemplateOpen):]
+		closeIdx := strings.Index(rest, secretRefTemplateClose)
+		if closeIdx < 0 {
+			// Malformed (validation rejects it at load; defense in depth
+			// here): treat the tail as an unresolvable reference.
+			return "", SecretHeaderRefError{Header: header, Ref: value[i:], Err: errors.New("unclosed reference")}
+		}
+		refEnd := i + len(secretRefTemplateOpen) + closeIdx + len(secretRefTemplateClose)
+		credential, err := lookupSecretPath(secrets, strings.TrimSpace(rest[:closeIdx]))
+		if err != nil {
+			return "", SecretHeaderRefError{Header: header, Ref: value[i:refEnd], Err: err}
+		}
+		b.WriteString(credential)
+		i = refEnd
+	}
+	return b.String(), nil
+}
+
+// lookupSecretPath resolves one dotted secret path against the document.
+// The grammar is the closed set the document actually has:
+//
+//	client_token           → the gateway client token
+//	provider_keys.<name>   → a provider credential (name carries no ".")
+//	api_keys.<name>.token  → an API key token
+//
+// Anything else — unknown section, unknown entry, wrong leaf — is an error.
+// Fail closed: resolution never returns "" with a nil error.
+func lookupSecretPath(secrets *SecretsConfig, path string) (string, error) {
+	if secrets == nil {
+		return "", errors.New("no secrets document is loaded")
+	}
+	parts := strings.Split(path, ".")
+	switch parts[0] {
+	case "client_token":
+		if len(parts) != 1 {
+			return "", fmt.Errorf("unsupported secret path %q (client_token takes no suffix)", path)
+		}
+		return nonEmptySecret(secrets.ClientToken, path)
+	case "provider_keys":
+		if len(parts) != 2 {
+			return "", fmt.Errorf("unsupported secret path %q (want provider_keys.<name>)", path)
+		}
+		v, ok := secrets.ProviderKeys[parts[1]]
+		if !ok {
+			return "", fmt.Errorf("secret path %q: provider_keys entry not found", path)
+		}
+		return nonEmptySecret(v, path)
+	case "api_keys":
+		if len(parts) != 3 || parts[2] != "token" {
+			return "", fmt.Errorf("unsupported secret path %q (want api_keys.<name>.token)", path)
+		}
+		key, ok := secrets.ApiKeys[parts[1]]
+		if !ok {
+			return "", fmt.Errorf("secret path %q: api_keys entry not found", path)
+		}
+		return nonEmptySecret(key.Token, path)
+	default:
+		return "", fmt.Errorf("unsupported secret path %q (want client_token, provider_keys.<name>, or api_keys.<name>.token)", path)
+	}
+}
+
+// nonEmptySecret applies the empty-resolution rule (NENYA-372): a
+// whitespace-only credential is missing, not present — mirroring
+// readSecretFileBounded's empty-file rule — and the value is trimmed on the
+// way out, matching the env:/file: pipeline's normalization.
+func nonEmptySecret(v, path string) (string, error) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return "", fmt.Errorf("secret path %q resolves to an empty value", path)
+	}
+	return trimmed, nil
+}

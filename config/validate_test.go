@@ -1136,6 +1136,11 @@ func TestValidateMCPServerConfigs(t *testing.T) {
 		{"empty url", MCPServerConfig{}, "url is required"},
 		{"negative timeout", MCPServerConfig{URL: "https://mcp.example.com/sse", Timeout: -1}, "timeout must be non-negative"},
 		{"empty required header", MCPServerConfig{URL: "https://mcp.example.com/sse", RequiredHeaders: []string{" "}}, "empty header name"},
+		{"transport sse", MCPServerConfig{URL: "https://mcp.example.com/sse", Transport: "sse"}, ""},
+		{"transport streamable", MCPServerConfig{URL: "https://mcp.example.com/mcp", Transport: "streamable"}, ""},
+		{"transport auto", MCPServerConfig{URL: "https://mcp.example.com/mcp", Transport: "auto"}, ""},
+		{"transport invalid", MCPServerConfig{URL: "https://mcp.example.com/mcp", Transport: "grpc"}, "transport: invalid value"},
+		{"transport empty is valid", MCPServerConfig{URL: "https://mcp.example.com/sse", Transport: ""}, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
