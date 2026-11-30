@@ -73,7 +73,11 @@ func compileTableRes(terms []Term, resolve map[string]string) (*regexp.Regexp, *
 		quoted := regexp.QuoteMeta(t.Value)
 		exact = append(exact, `\b`+quoted+`\b`)
 		inflected = append(inflected, `\b`+quoted+`(?:'s|'S|s|es)\b`)
-		resolve[strings.ToLower(t.Value)] = t.Value
+		canonical := t.Canonical
+		if canonical == "" {
+			canonical = t.Value
+		}
+		resolve[strings.ToLower(t.Value)] = canonical
 	}
 	alts := append(append([]string{}, exact...), inflected...)
 	fused := regexp.MustCompile(`(?i)(?:` + strings.Join(alts, "|") + `)`)
@@ -301,6 +305,12 @@ func DeriveMapping(table *Table, salt []byte) *Mapping {
 	byPseudonym := make(map[string]string, len(table.terms))
 	p := &Patcher{table: table, salt: salt, canonicalByLower: map[string]string{}}
 	for _, t := range table.terms {
+		if t.Canonical != "" {
+			// An identity-layer alias: it patches with the PARENT's
+			// pseudonym (already covered by the parent's entry) — an
+			// alias-value hash is never emitted.
+			continue
+		}
 		byPseudonym[p.PseudonymFor(t.Value)] = t.Value
 	}
 	return &Mapping{salt: string(salt), byPseudonym: byPseudonym}

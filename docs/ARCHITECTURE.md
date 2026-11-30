@@ -402,6 +402,24 @@ results get the same scrub; tool-call ARGUMENTS are untouched (restore
 there is C030). Patching is idempotent within a salt, so a conversation's
 patched history is byte-stable across turns.
 
+**Identity layer (C040).** Declared identities appear in structural
+variants the exact-value matcher cannot see: `acmecorp.io` and
+`acme-community.org` share the brand label of a declared `acme.com`;
+`maria.silva@` and `acme-corp GmbH` are separator forms of declared
+values. `ExpandIdentities` derives ALIAS terms at table build — separator
+forms, domain SLDs, standalone name tokens (≥4 chars) — carrying a
+Canonical pointer to their parent: they patch with the parent's
+pseudonym (one mapping entry, byte-stable across forms) and restore to
+the declared canonical form, so the fused scanner, the derived mapping,
+and the response restore work unchanged. Ownership is deterministic
+(first declaration of a lowercase form wins; a real term always beats an
+alias). Variant spellings restore to the canonical form — a recorded
+fidelity loss, like case variants. Accepted over-match boundary: token
+aliases patch every word-bounded occurrence of the generated form — a
+common-noun last name or generic brand token false-positives on generic
+mentions, each restoring to the full canonical; the floors reduce, not
+eliminate, this hazard.
+
 **The mapping store is derived, not stored** — the C010 design input's
 answer: pseudonyms are pure functions of (salt, kind, lowercase term), so
 `pseudonym.DeriveMapping` precomputes the full pseudonym → declared-term

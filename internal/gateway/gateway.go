@@ -637,6 +637,10 @@ func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[strin
 	for _, t := range p.Terms {
 		terms = append(terms, pseudonym.Term{Value: t.Value, Kind: pseudonym.Kind(t.Kind)})
 	}
+	// C040: the identity layer derives structural alias terms (separator
+	// forms, domain SLDs, name tokens) resolving to their parent's
+	// canonical value — always on for the production wiring.
+	terms = pseudonym.ExpandIdentities(terms)
 	table := pseudonym.NewTable(terms)
 	salt := []byte(p.Salt)
 	return table, salt, pseudonym.DeriveMapping(table, salt).Entries()
