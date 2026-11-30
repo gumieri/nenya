@@ -1005,6 +1005,12 @@ func validateMCPServerConfigs(cfg *Config, logger *slog.Logger) []string {
 		if server.KeepAliveInterval < 0 {
 			errs = append(errs, fmt.Sprintf("mcp_servers[%q].keep_alive_interval must be non-negative, got %d", name, server.KeepAliveInterval))
 		}
+		switch server.Transport {
+		case "", "sse", "streamable", "auto":
+			// Valid: "" and "sse" are the legacy default spelling.
+		default:
+			errs = append(errs, fmt.Sprintf("mcp_servers[%q].transport: invalid value %q (must be empty, \"sse\", \"streamable\", or \"auto\")", name, server.Transport))
+		}
 		for i, header := range server.RequiredHeaders {
 			if strings.TrimSpace(header) == "" {
 				errs = append(errs, fmt.Sprintf("mcp_servers[%q].required_headers[%d]: empty header name", name, i))

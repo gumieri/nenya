@@ -1380,6 +1380,7 @@ func buildMCPClients(cfg config.Config, logger *slog.Logger) (map[string]*mcp.Cl
 			Name:              "nenya",
 			URL:               serverCfg.URL,
 			Headers:           serverCfg.Headers,
+			Transport:         serverCfg.Transport,
 			RequestTimeout:    time.Duration(serverCfg.Timeout) * time.Second,
 			KeepAliveInterval: time.Duration(serverCfg.KeepAliveInterval) * time.Second,
 			Logger:            logger,

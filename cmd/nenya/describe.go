@@ -88,6 +88,11 @@ func redactConfigForDescribe(cfg *config.Config) *config.Config {
 		servers := make(map[string]config.MCPServerConfig, len(cfg.MCPServers))
 		for name, server := range cfg.MCPServers {
 			server.URL = netutil.RedactURLUserinfo(server.URL)
+			// NENYA-369: query strings are not covered by the userinfo
+			// redactor — Z.AI's legacy MCP SSE fallback carries the API key
+			// as ?Authorization=<key>. Redact credential-shaped query values
+			// on this operator paste surface too.
+			server.URL = netutil.RedactURLQueryCredentials(server.URL)
 			if len(server.Headers) > 0 {
 				headers := make(map[string]string, len(server.Headers))
 				for header := range server.Headers {

@@ -84,9 +84,10 @@ MCP servers are configured at the top level:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `url` | string | (required) | URL of the MCP HTTP+SSE proxy (e.g., `http://host:port`) |
+| `url` | string | (required) | URL of the MCP server endpoint (e.g., `http://host:port`). With the legacy SSE transport the negotiated POST endpoint must stay on the configured origin; with Streamable HTTP every message POSTs to this exact URL. |
+| `transport` | string | `"sse"` | MCP wire protocol: `sse` (legacy HTTP+SSE, the default when omitted), `streamable` (MCP Streamable HTTP — what modern remote MCP servers such as Z.AI zread serve: JSON-RPC over POST with an `Mcp-Session-Id` lifecycle; each response may be JSON or SSE-framed), or `auto` (probe Streamable HTTP once and fall back to legacy SSE when the server rejects the POST handshake; the fallback is recorded, so session rebuilds do not re-probe). Both transports share the same security posture: origin-bound redirects, transport security defaults, bounded response reads, and 401/403 → the server is marked unavailable fail-closed. |
 | `timeout` | int | `30` | Per-tool-call timeout in seconds |
-| `keep_alive_interval` | int | `4` | SSE keepalive ping interval in seconds. Must be shorter than the server's idle timeout. |
+| `keep_alive_interval` | int | `4` | SSE keepalive ping interval in seconds. Must be shorter than the server's idle timeout. (Legacy SSE transport only.) |
 | `headers` | object | (none) | Additional HTTP headers sent to the MCP server (e.g., auth) |
 
 ### Agent Configuration

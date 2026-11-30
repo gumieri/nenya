@@ -2072,6 +2072,13 @@ type MCPServerConfig struct {
 	Headers           map[string]string `json:"headers,omitempty"`
 	Timeout           int               `json:"timeout,omitempty"`
 	KeepAliveInterval int               `json:"keep_alive_interval,omitempty"`
+	// Transport selects the MCP wire protocol: "sse" (legacy HTTP+SSE,
+	// the default when empty, for backward compatibility), "streamable"
+	// (MCP Streamable HTTP: JSON-RPC over POST with an Mcp-Session-Id
+	// lifecycle — what modern remote MCP servers like Z.AI zread serve),
+	// or "auto" (probe Streamable HTTP, fall back to legacy SSE when the
+	// server rejects the POST handshake). Validated at load.
+	Transport string `json:"transport,omitempty"`
 	// AllowedHosts grants tool-argument URL-policy exceptions for this
 	// server: exact hostnames or "*.suffix" wildcard entries. Needed
 	// when a trusted tool legitimately targets private infrastructure

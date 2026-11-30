@@ -415,7 +415,9 @@ config strings and are **not** covered by the secrets strength checks or by
 secure memory — there is no MCP section in secrets documents. Nenya mitigates
 the consequences rather than moving the storage: header values are redacted
 from `nenya describe --json` (as is any URL userinfo in a provider `url`, a
-`format_urls` entry, or an MCP server `url` — NENYA-295), `nenya config set`
+`format_urls` entry, or an MCP server `url` — NENYA-295 — and any
+credential-shaped URL query value on an MCP server `url`, such as Z.AI's
+legacy SSE fallback `?Authorization=<key>` — NENYA-369), `nenya config set`
 preserves a config file's
 existing permissions (defaulting a new file to `0644`; `chmod 600` it if it
 carries a token), a server may declare `required_headers` so a missing
