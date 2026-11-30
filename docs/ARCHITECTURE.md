@@ -559,7 +559,7 @@ channel through the ArgsRestorer). The cloak occurrence count is
 the dispatched-vs-pre-chain estimate delta (NENYA-157's two measures) on
 cloaked requests on BOTH the chat funnel and the MCP loop's dispatches —
 the honest whole-chain delta, negative on trimming requests,
-canary-inclusive. Measured: ~7.8 MB/s and ~5.9k allocs per ~16 KiB
+canary-inclusive. Measured: ~8.0 MB/s and ~5.3k allocs per ~16 KiB
 fixture with the session rebuilt per request (first-seen assignment
 included — `BenchmarkCloakStems`), the C020 scanner's band. Honest
 limits, documented in the CONFIGURATION row: the model loses API
