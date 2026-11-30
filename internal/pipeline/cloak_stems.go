@@ -146,16 +146,29 @@ func defaultHashStem(salt []byte, stem string, attempt int) string {
 // construction: the interceptor serializes Process under patchMu, and the
 // MCP loop rescans sequentially.
 type cloakSession struct {
-	c           *StemCloaker
-	mapping     map[string]string // full cloak rendering -> full restored identifier
-	stemHex     map[string]string // lowercase stem -> assigned hex
-	stemCanon   map[string]string // lowercase stem -> first-seen core spelling
-	stemCamel   map[string]string // lowercase stem -> first non-all-caps spelling
-	usedHex     map[string]bool   // hex ids assigned this request (collision probes)
-	stems       int               // distinct stems so far (the cap counter)
-	maxStems    int
-	identifiers int
-	cloaked     int
+	c       *StemCloaker
+	mapping map[string]string // full cloak rendering -> full restored identifier
+	stemHex map[string]string // lowercase stem -> assigned hex
+	// stemCanon holds the first-seen spelling PER (stem, shape class):
+	// the restore renders the class's own canonical, so a stem seen in
+	// spellings of different classes (`DEFAULTTIMEOUT` and
+	// `defaultTimeout`) restores each class exactly. Keyed by
+	// canonicalKey(key, shape).
+	stemCanon map[string]string
+	usedHex   map[string]bool // hex ids assigned this request (collision probes)
+	stems     int             // distinct stems so far (the cap counter)
+	maxStems  int
+	// canonicalSeen records which (stem, class) canonicals are already
+	// first-seen-locked (the dup-keep rule that makes the canonical
+	// independent of Go's randomized map iteration in the args walker).
+	canonicalSeen map[string]bool
+	identifiers   int
+	cloaked       int
+}
+
+// canonicalKey composes the per-class canonical map key.
+func canonicalKey(key string, shape stemShape) string {
+	return key + "\x00" + strconv.Itoa(int(shape))
 }
 
 // newSession opens a per-request cloak session accumulating renderings
@@ -166,13 +179,13 @@ func (c *StemCloaker) newSession(mapping map[string]string) *cloakSession {
 		maxStems = DefaultMaxCloakStems
 	}
 	return &cloakSession{
-		c:         c,
-		mapping:   mapping,
-		stemHex:   map[string]string{},
-		stemCanon: map[string]string{},
-		stemCamel: map[string]string{},
-		usedHex:   map[string]bool{},
-		maxStems:  maxStems,
+		c:             c,
+		mapping:       mapping,
+		stemHex:       map[string]string{},
+		stemCanon:     map[string]string{},
+		usedHex:       map[string]bool{},
+		canonicalSeen: map[string]bool{},
+		maxStems:      maxStems,
 	}
 }
 
@@ -230,8 +243,9 @@ func (s *cloakSession) cloakCode(text string) (string, CloakStats, error) {
 	return b.String(), s.stats(), nil
 }
 
-// nextToken carries the successor token of a pending identifier; the zero
-// value stands for EOF (no successor).
+// nextToken carries the successor token of a pending identifier. The zero
+// value is token.ILLEGAL — any non-PERIOD successor resolves the pending
+// identifier as a normal candidate, which is exactly the EOF behavior.
 type nextToken struct{ tok token.Token }
 
 // pendingIdent is the one-token lookahead for a candidate identifier: its
@@ -385,11 +399,8 @@ func (s *cloakSession) cloakIdentifier(id string) (rendering, restored string, e
 			return "", "", err
 		}
 	}
-	canonical := s.stemCanon[key]
-	if camel, seen := s.stemCamel[key]; seen {
-		canonical = camel
-	}
 	shape := stemShapeOf(stem)
+	canonical := s.canonicalFor(key, shape, stem)
 	rendering = lead + prefix + renderCloakStem(shape, hexID) + trail
 	restored = lead + prefix + renderRestoredStem(shape, canonical) + trail
 	return rendering, restored, nil
@@ -397,8 +408,9 @@ func (s *cloakSession) cloakIdentifier(id string) (rendering, restored string, e
 
 // assignStem registers a new stem: its hex (probing deterministically past
 // same-hex collisions — unreachable at 48 bits outside the injected-stub
-// pins, bounded regardless), its first-seen canonical spellings, and one
-// unit of the per-request cap.
+// pins, bounded regardless) and one unit of the per-request cap. The
+// per-class canonical is recorded by canonicalFor, not here: a stem's
+// classes fill in as their occurrences arrive.
 func (s *cloakSession) assignStem(key, stem string) (string, error) {
 	if s.stems >= s.maxStems {
 		return "", fmt.Errorf("identifier-stem cloak cap exceeded: %d distinct stems in one request (governance.pseudonym.code.max_stems)", s.maxStems)
@@ -411,16 +423,25 @@ func (s *cloakSession) assignStem(key, stem string) (string, error) {
 		if !s.usedHex[hexID] {
 			s.usedHex[hexID] = true
 			s.stemHex[key] = hexID
-			s.stemCanon[key] = stem
-			if !isAllCapsRunes(stem) {
-				if _, seen := s.stemCamel[key]; !seen {
-					s.stemCamel[key] = stem
-				}
-			}
 			s.stems++
 			return hexID, nil
 		}
 	}
+}
+
+// canonicalFor locks the canonical spelling of one (stem, class) cell at
+// its first occurrence and returns it — dup-keep, so the restore target
+// for a class is independent of the (randomized) order the args walker
+// visits values in, and a stem seen as `DEFAULTTIMEOUT` and later as
+// `defaultTimeout` restores each spelling exactly.
+func (s *cloakSession) canonicalFor(key string, shape stemShape, stem string) string {
+	ck := canonicalKey(key, shape)
+	if s.canonicalSeen[ck] {
+		return s.stemCanon[ck]
+	}
+	s.canonicalSeen[ck] = true
+	s.stemCanon[ck] = stem
+	return stem
 }
 
 // splitUnderscoreAffixes strips leading/trailing underscore runs from an
@@ -465,62 +486,71 @@ func splitConventionalPrefix(core string) (prefix, stem string) {
 }
 
 // stemShape classifies the replaced stem occurrence so the cloak preserves
-// the identifier's visible case class.
+// the identifier's visible case class. Six classes — the common Go casing
+// families — each render a DISTINCT marker so spellings of different
+// families never share a rendering (and therefore never restore to each
+// other): `foobar` (zz), `fooBar` (zZ), `FooBar` (Zz), `foo_bar` (zz_),
+// `FOO_BAR` (ZZ_), `FOOBAR` (ZZ). Exotic spellings WITHIN one class (a
+// snake with inner caps, `foo_Bar`) share the class rendering and restore
+// to the class's first-seen canonical — a recorded fidelity loss, the
+// same accepted trade as the declared patcher's case variants.
 type stemShape int
 
 const (
-	shapeLower     stemShape = iota // fooBar, foobar  -> zz<hex>
-	shapeSnake                      // foo_bar         -> zz_<hex>
-	shapeUpper                      // FooBar          -> Zz<hex>
-	shapeScreaming                  // FOO_BAR         -> ZZ_<HEX>
-	shapeAllCaps                    // FOOBAR          -> ZZ<HEX>
+	shapePlainLower stemShape = iota // foobar          -> zz<hex>
+	shapeLowerCamel                  // fooBar          -> zZ<hex>
+	shapeSnake                       // foo_bar         -> zz_<hex>
+	shapeUpperCamel                  // FooBar          -> Zz<hex>
+	shapeScreaming                   // FOO_BAR         -> ZZ_<HEX>
+	shapeAllCaps                     // FOOBAR          -> ZZ<HEX>
 )
 
 // stemShapeOf classifies a stem spelling.
 func stemShapeOf(stem string) stemShape {
-	hasLower, hasUpper, hasUnderscore := false, false, false
+	hasLower, hasUpper := false, false
 	for _, r := range stem {
 		switch {
 		case r == '_':
-			hasUnderscore = true
+			continue
 		case unicode.IsUpper(r):
 			hasUpper = true
 		case unicode.IsLower(r):
 			hasLower = true
 		}
 	}
+	hasUnderscore := strings.Contains(stem, "_")
+	firstUpper := false
+	if r, _ := utf8.DecodeRuneInString(stem); unicode.IsUpper(r) {
+		firstUpper = true
+	}
 	switch {
-	case hasUnderscore && hasUpper && !hasLower:
+	case hasUnderscore && !hasLower && hasUpper:
 		return shapeScreaming
 	case hasUnderscore:
+		// Snake (all-lower, or the exotic inner-cap spelling that shares
+		// the class — recorded fidelity loss).
 		return shapeSnake
-	case hasLower && hasUpper:
-		if r, _ := utf8.DecodeRuneInString(stem); unicode.IsUpper(r) {
-			return shapeUpper
-		}
-		return shapeLower
-	case hasUpper:
-		return shapeAllCaps
+	case !hasUpper:
+		return shapePlainLower
+	case hasLower && firstUpper:
+		return shapeUpperCamel
+	case hasLower:
+		return shapeLowerCamel
 	default:
-		return shapeLower
+		return shapeAllCaps
 	}
 }
 
-func isAllCapsRunes(s string) bool {
-	for _, r := range s {
-		if unicode.IsLower(r) {
-			return false
-		}
-	}
-	return true
-}
-
-// renderCloakStem renders the cloak stem for a case class.
+// renderCloakStem renders the cloak stem for a case class. The six
+// markers are mutually distinct AND all match the reserved-core regex,
+// so the idempotency skip and the response-side counting stay uniform.
 func renderCloakStem(shape stemShape, hexID string) string {
 	switch shape {
+	case shapeLowerCamel:
+		return "zZ" + hexID
 	case shapeSnake:
 		return "zz_" + hexID
-	case shapeUpper:
+	case shapeUpperCamel:
 		return "Zz" + hexID
 	case shapeScreaming:
 		return "ZZ_" + strings.ToUpper(hexID)
@@ -531,10 +561,11 @@ func renderCloakStem(shape stemShape, hexID string) string {
 	}
 }
 
-// renderRestoredStem renders the canonical stem back in the occurrence's
-// case class (canonical preserves the first-seen casing family; the stem
-// key embeds the separator style, so underscore families restore with
-// their underscores and camel families with their boundaries).
+// renderRestoredStem renders the (stem, class)-canonical back in the
+// occurrence's class. The class key embeds the separator style, so
+// underscore families restore with their underscores and camel families
+// with their boundaries; per-class locking makes the restore exact for
+// every common casing family.
 func renderRestoredStem(shape stemShape, canonical string) string {
 	switch shape {
 	case shapeSnake:
@@ -543,10 +574,12 @@ func renderRestoredStem(shape stemShape, canonical string) string {
 		return strings.ToUpper(canonical)
 	case shapeAllCaps:
 		return strings.ToUpper(canonical)
-	case shapeUpper:
+	case shapeUpperCamel:
 		return upperFirstRune(canonical)
-	default:
+	case shapeLowerCamel:
 		return lowerFirstRune(canonical)
+	default:
+		return strings.ToLower(canonical)
 	}
 }
 
@@ -567,11 +600,13 @@ func lowerFirstRune(s string) string {
 }
 
 // cloakCoreRe matches the reserved cloak core: the zz/ZZ marker plus
-// exactly 12 hex characters (with the snake underscore).
+// exactly 12 hex characters (with the snake underscore), across all six
+// case classes (zz, zZ, Zz, zz_, ZZ_, ZZ).
 var cloakCoreRe = regexp.MustCompile(`^[zZ][zZ]_?[0-9a-fA-F]{12}$`)
 
 // IsCloakIdentifier reports whether id matches the reserved cloak core
-// shape exactly.
+// shape exactly. Production use: the candidate filter's already-cloaked
+// skip (isCloakedCore) — the idempotency marker check.
 func IsCloakIdentifier(id string) bool {
 	return cloakCoreRe.MatchString(id)
 }
@@ -579,19 +614,7 @@ func IsCloakIdentifier(id string) bool {
 // isCloakedCore reports whether a stripped identifier core carries the
 // reserved cloak shape (the idempotency skip).
 func isCloakedCore(core string) bool {
-	return cloakCoreRe.MatchString(core)
-}
-
-// isCloakedIdentifier reports whether a full identifier (possibly with
-// conventional prefix and underscore affixes) carries the reserved cloak
-// core.
-func isCloakedIdentifier(id string) bool {
-	_, core, _ := splitUnderscoreAffixes(id)
-	if core == "" {
-		return false
-	}
-	_, stem := splitConventionalPrefix(core)
-	return isCloakedCore(stem)
+	return IsCloakIdentifier(core)
 }
 
 // predeclaredGoNames are the predeclared identifiers (builtins, basic

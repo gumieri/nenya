@@ -307,6 +307,15 @@ func TestStreamThroughEligibility(t *testing.T) {
 	if mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", "openai", "canary-token", nil) {
 		t.Fatal("canary-active request must not be eligible")
 	}
+	// NENYA-360 round-1 review pin (HIGH): the cloak's restore is armed
+	// per request but GROWS mid-loop (the rescan cloaks appended tool
+	// results into the shared map) — a request-start snapshot of an EMPTY
+	// map cannot see that, so the cloak stage being armed at all
+	// (StemRestoreMap non-nil per its ForwardOptions contract) keeps the
+	// buffered loop. Nil (cloak disabled) stays eligible.
+	if mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", "openai", "", map[string]string{}) {
+		t.Fatal("an armed cloak session (even an empty map) must keep the buffered loop: mid-loop rescan renderings would otherwise forward raw")
+	}
 }
 
 // streamRoundCombinedFinish is the combined OpenAI shape: the FINAL tool

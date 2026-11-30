@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 )
 
 // processMessageCodeAndArgs applies the C050 surfaces to one message:
@@ -16,14 +17,14 @@ import (
 // identifiers carry the reserved shape and pass through; declared
 // pseudonyms contain no declared terms; a changed document re-encodes
 // canonically, an unchanged one byte-exact.
-func processMessageCodeAndArgs(msg map[string]any, sess *cloakSession, patch func(string) string) (cloaked, declared int, err error) {
+func processMessageCodeAndArgs(msg map[string]any, sess *cloakSession, patch func(string) string) (cloaked int, changed bool, err error) {
 	cloaked, err = cloakMessageContent(msg, sess)
 	if err != nil {
-		return cloaked, 0, err
+		return cloaked, changed, err
 	}
 	calls, ok := msg["tool_calls"].([]any)
 	if !ok {
-		return cloaked, declared, nil
+		return cloaked, changed, nil
 	}
 	for _, callRaw := range calls {
 		call, ok := callRaw.(map[string]any)
@@ -38,17 +39,20 @@ func processMessageCodeAndArgs(msg map[string]any, sess *cloakSession, patch fun
 		if !ok || args == "" {
 			continue
 		}
-		out, subs, declaredSubs, err := cloakArgsString(args, sess, patch)
+		// The declared substitutions inside args are counted by the
+		// caller's patch closure (the same label-delta accounting as the
+		// body pass) — this walk returns only the cloak substitutions.
+		out, subs, err := cloakArgsString(args, sess, patch)
 		if err != nil {
-			return cloaked, declared, err
+			return cloaked, changed, err
 		}
 		if out != args {
 			fn["arguments"] = out
 			cloaked += subs
-			declared += declaredSubs
+			changed = true
 		}
 	}
-	return cloaked, declared, nil
+	return cloaked, changed, nil
 }
 
 // cloakMessageContent cloaks the message's Go code content surfaces — the
@@ -106,34 +110,95 @@ func cloakTextSurface(text string, sess *cloakSession) (string, int, error) {
 }
 
 // cloakGoFences cloaks the interiors of the text's go/golang-tagged
-// fences, leaving prose and non-Go fences byte-exact.
+// fences, leaving prose and non-Go fences byte-exact. Pairing is
+// cloak-local and starts at the FIRST fence line: a dangling trailing
+// open fence (a truncated tool result ending mid-block — a common real
+// shape) extends to EOF, so its code still cloaks instead of silently
+// disabling fence coverage for the whole surface (the shared
+// DetectCodeFences keeps its strict pairing — TF-IDF block splitting
+// depends on it — pinned). Recorded boundary: a fence line with trailing
+// tokens (```go x) is not a fence line to either scanner; its code does
+// not cloak.
 func cloakGoFences(text string, sess *cloakSession) (string, int, error) {
-	spans := DetectCodeFences(text)
-	if len(spans) == 0 {
+	regions := goFenceRegions(text)
+	if len(regions) == 0 {
 		return text, 0, nil
 	}
 	var b strings.Builder
 	b.Grow(len(text))
 	pos := 0
 	subs := 0
-	for _, span := range spans {
-		if span.Language != "go" && span.Language != "golang" {
+	for _, r := range regions {
+		if r.start < pos {
 			continue
 		}
-		if span.InteriorStart < pos || span.InteriorEnd > len(text) {
-			continue
-		}
-		b.WriteString(text[pos:span.InteriorStart])
-		out, st, err := sess.cloakCode(text[span.InteriorStart:span.InteriorEnd])
+		b.WriteString(text[pos:r.start])
+		out, st, err := sess.cloakCode(text[r.start:r.end])
 		if err != nil {
 			return text, subs, err
 		}
 		b.WriteString(out)
 		subs += st.Cloaked
-		pos = span.InteriorEnd
+		pos = r.end
 	}
 	b.WriteString(text[pos:])
 	return b.String(), subs, nil
+}
+
+// goFenceRegions resolves the cloakable fence interiors of text (the
+// cloak-local pairing: paired go/golang fences, plus a dangling trailing
+// open fence extending to EOF — the truncated-tool-result shape).
+func goFenceRegions(text string) []region {
+	matches := fenceRe.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var regions []region
+	add := func(start, end int) {
+		if start < 0 || end > len(text) {
+			return
+		}
+		if len(regions) > 0 && start < regions[len(regions)-1].end {
+			return
+		}
+		regions = append(regions, region{start, end})
+	}
+	i := 0
+	for ; i+1 < len(matches); i += 2 {
+		open, closeF := matches[i], matches[i+1]
+		if closeF[0] <= open[0] || !isGoFenceLang(text, open) {
+			continue
+		}
+		add(interiorStart(text, open[1]), closeF[0])
+	}
+	// A dangling trailing fence line: its interior extends to EOF.
+	if len(matches)%2 == 1 && isGoFenceLang(text, matches[len(matches)-1]) {
+		add(interiorStart(text, matches[len(matches)-1][1]), len(text))
+	}
+	return regions
+}
+
+// region is one cloakable byte range of a surface.
+type region struct{ start, end int }
+
+// isGoFenceLang reports whether a fence-line match carries the go/golang
+// language tag. Submatch index pairs: [0,1] whole match, [2,3] the
+// backtick run, [4,5] the language word.
+func isGoFenceLang(text string, m []int) bool {
+	if m[4] == -1 || m[5] == -1 {
+		return false
+	}
+	lang := strings.ToLower(text[m[4]:m[5]])
+	return lang == "go" || lang == "golang"
+}
+
+// interiorStart steps past the fence line's newline (the greedy \s* in
+// the fence regex backtracks to the $ before it).
+func interiorStart(text string, openEnd int) int {
+	if openEnd < len(text) && text[openEnd] == '\n' {
+		return openEnd + 1
+	}
+	return openEnd
 }
 
 // cloakArgsString processes one tool-call arguments string: JSON
@@ -142,11 +207,21 @@ func cloakGoFences(text string, sess *cloakSession) (string, int, error) {
 // canonically (SetEscapeHTML off, json.Number values verbatim — no int64
 // precision loss). Non-JSON arguments degrade to the flat declared patch
 // (no cloak: Go cannot be identified safely there).
-func cloakArgsString(args string, sess *cloakSession, patch func(string) string) (out string, cloaked, declared int, err error) {
-	if trimmed := strings.TrimLeft(args, " \t\r\n"); !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
-		// Not a JSON document: the flat declared patch (the C020
-		// flat-degrade; never a rejection — arguments are untrusted
-		// input, not gateway state).
+// cloakArgsString processes one tool-call arguments string: JSON
+// documents decode once, every string value takes the declared-term patch
+// (counted by the caller's closure) and (when Go-shaped) the cloak, and a
+// changed document re-encodes canonically (SetEscapeHTML off,
+// json.Number values verbatim — no int64 precision loss). Non-JSON or
+// non-UTF-8 arguments degrade to the flat declared patch (no cloak and no
+// re-encode: Go cannot be identified safely there, and a re-encode of a
+// document the decoder repaired would persist U+FFFD corruption into
+// untouched values). Non-string `arguments` (already-object form) skip
+// both passes (documented boundary — the walker never structurally
+// rewrites arguments objects).
+func cloakArgsString(args string, sess *cloakSession, patch func(string) string) (out string, cloaked int, err error) {
+	trimmed := strings.TrimLeft(args, " \t\r\n")
+	isJSON := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
+	if !isJSON || !utf8.ValidString(args) {
 		return flatPatchArgs(args, patch)
 	}
 	dec := json.NewDecoder(strings.NewReader(args))
@@ -157,35 +232,36 @@ func cloakArgsString(args string, sess *cloakSession, patch func(string) string)
 	}
 	// The declared patch runs with or without an armed cloak session; the
 	// Go-value cloak is inert without one (walkArgsValues skips it).
-	changed, cloaked, declared, err := walkArgsValues(doc, sess, patch)
+	changed, cloaked, err := walkArgsValues(doc, sess, patch)
 	if err != nil {
-		return args, 0, 0, err
+		return args, 0, err
 	}
 	if !changed {
-		return args, 0, 0, nil
+		return args, 0, nil
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(doc); err != nil {
-		return args, 0, 0, err
+		return args, 0, err
 	}
-	return strings.TrimRight(buf.String(), "\n"), cloaked, declared, nil
+	return strings.TrimRight(buf.String(), "\n"), cloaked, nil
 }
 
 // flatPatchArgs applies the flat declared patch to a non-JSON arguments
 // string.
-func flatPatchArgs(args string, patch func(string) string) (string, int, int, error) {
+func flatPatchArgs(args string, patch func(string) string) (string, int, error) {
 	if patched := patch(args); patched != args {
-		return patched, 0, 0, nil
+		return patched, 0, nil
 	}
-	return args, 0, 0, nil
+	return args, 0, nil
 }
 
-// walkArgsValues applies the declared patch and (when armed) the cloak to
-// every string value of a decoded arguments document, in place. changed
-// reports whether any value was rewritten.
-func walkArgsValues(doc any, sess *cloakSession, patch func(string) string) (changed bool, cloaked, declared int, err error) {
+// walkArgsValues applies the declared patch (accounted by the caller's
+// closure) and (when armed) the cloak to every string value of a decoded
+// arguments document, in place. changed reports whether any value was
+// rewritten.
+func walkArgsValues(doc any, sess *cloakSession, patch func(string) string) (changed bool, cloaked int, err error) {
 	var walkErr error
 	var walkValue func(v any) any
 	walkValue = func(v any) any {
@@ -197,7 +273,6 @@ func walkArgsValues(doc any, sess *cloakSession, patch func(string) string) (cha
 			mod := patch(t)
 			if mod != t {
 				changed = true
-				declared++
 			}
 			if sess == nil {
 				return mod
@@ -227,5 +302,5 @@ func walkArgsValues(doc any, sess *cloakSession, patch func(string) string) (cha
 		}
 	}
 	walkValue(doc)
-	return changed, cloaked, declared, walkErr
+	return changed, cloaked, walkErr
 }

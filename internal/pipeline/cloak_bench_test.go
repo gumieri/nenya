@@ -39,15 +39,18 @@ func cloakBenchFixture() string {
 	return b.String()
 }
 
-// BenchmarkCloakStems measures the C050 cloak over one 16 KiB Go surface
+// BenchmarkCloakStems measures the C050 cloak over one ~16 KiB Go surface
 // (the interceptor-budget reference size the C010/C020 benchmarks use).
+// The session rebuilds per iteration so the figure includes first-seen
+// stem assignment and collision bookkeeping — the honest per-request
+// cost, not a warm-cache best case.
 func BenchmarkCloakStems(b *testing.B) {
 	fixture := cloakBenchFixture()
 	c := NewStemCloaker(StemCloakConfig{Salt: []byte("bench-cloak-salt-0123456789ab")})
-	sess := c.newSession(map[string]string{})
 	b.ReportAllocs()
 	b.SetBytes(int64(len(fixture)))
 	for b.Loop() {
+		sess := c.newSession(map[string]string{})
 		out, _, err := sess.cloakCode(fixture)
 		if err != nil {
 			b.Fatal(err)

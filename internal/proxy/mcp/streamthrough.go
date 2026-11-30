@@ -69,6 +69,17 @@ func StreamThroughEligible(h Host, gw *gateway.NenyaGateway, agent config.AgentC
 	if h.ExfilGuardFor(gw, agentName, stemMap) != nil {
 		return false
 	}
+	// NENYA-360: the cloak's restore is armed per REQUEST but grows
+	// mid-loop (the rescan cloaks appended tool results into the shared
+	// map). A request-start snapshot cannot see that: with the cloak
+	// stage armed at all (StemRestoreMap non-nil — its ForwardOptions
+	// contract), keep buffering so every round's guard carries the
+	// merged map and model text never forwards with unrestored
+	// renderings. A nil map is the cloak-disabled case: no restore is
+	// ever owed, stream-through stays available.
+	if stemMap != nil {
+		return false
+	}
 	return true
 }
 

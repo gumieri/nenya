@@ -105,9 +105,15 @@ func (a proxyHost) ExfilGuardFor(gw *gateway.NenyaGateway, agentName string, ste
 	// The MCP loop's guard filters CLIENT-VISIBLE model text (the buffered
 	// SSE replay) — it carries the merged restore (derived declared terms
 	// + the request's C050 stem renderings, NENYA-357/360) like the chat
-	// text path. The loop's tool-call parsing reads the raw upstream
-	// frames, so response tool-call arguments restore through the
-	// ArgsRestorer (C030) regardless of this arming.
+	// text path. Recorded boundary: the loop's tool-call parsing reads the
+	// raw upstream frames and ReplayBufferedResponse writes them verbatim,
+	// so model-produced CLIENT-executable tool-call arguments (the
+	// PartitionMCPToolCalls non-MCP partition) replay with pseudonyms and
+	// cloak renderings UNRESTORED on this route — the gateway cannot
+	// rewrite frames the client's own tools execute from without
+	// desynchronizing the execution; the chat funnel restores that
+	// channel through the ArgsRestorer (C030). Disclosed in
+	// docs/ARCHITECTURE.md's C050 section.
 	return pseudonymRestoreGuardFor(gw, agentName, stemMap)
 }
 

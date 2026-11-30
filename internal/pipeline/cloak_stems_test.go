@@ -341,6 +341,62 @@ func TestCloakStemsCapFailClosed(t *testing.T) {
 	}
 }
 
+// Round-1 review pin (HIGH): a stem seen in spellings of DIFFERENT shape
+// classes restores each class exactly — the review's
+// DEFAULTTIMEOUT/defaultTimeout/DefaultTimeout scenario plus the
+// non-ASCII pair. A single canonical per stem restored one class's
+// spelling for every occurrence, producing nonexistent identifiers.
+func TestCloakStemsCrossShapeRoundTrip(t *testing.T) {
+	c := NewStemCloaker(StemCloakConfig{Salt: []byte("cross-pin-salt-0123456789abc")})
+	mapping := map[string]string{}
+	in := "const DEFAULTTIMEOUT = 5\nfunc f() { y := defaultTimeout; z := DefaultTimeout; _ = y; _ = z }\n" +
+		"var fööbar = 1\nvar FööBar = 2\n" +
+		"const MAX_SPANS = 4096\nvar maxSpans = MAX_SPANS\n"
+	out, _, err := c.newSession(mapping).cloakCode(in)
+	if err != nil {
+		t.Fatalf("cloakCode: %v", err)
+	}
+	pairs := make([]string, 0, len(mapping)*2)
+	for rendering, restored := range mapping {
+		pairs = append(pairs, rendering, restored)
+	}
+	got := strings.NewReplacer(pairs...).Replace(out)
+	if got != in {
+		t.Fatalf("cross-shape round trip not byte-exact:\nwant %q\ngot  %q", in, got)
+	}
+	// The mapping must not carry a wrong-class restoration (the round-1
+	// defect rendered `dEFAULTTIMEOUT` for the lower-camel occurrence).
+	for rendering, restored := range mapping {
+		if strings.HasPrefix(restored, "dEFAULT") || strings.HasPrefix(restored, "föö") && strings.Contains(rendering, "zZ") {
+			t.Errorf("rendering %q restores to wrong-class spelling %q", rendering, restored)
+		}
+	}
+}
+
+// Round-1 review pin (MED): a dangling trailing open fence — a truncated
+// tool result ending mid-block — still cloaks its code (pairing starts at
+// the first fence; the tail extends to EOF) instead of silently
+// disabling fence coverage for the whole surface.
+func TestCloakStemsDanglingFenceCloaks(t *testing.T) {
+	c := NewStemCloaker(StemCloakConfig{Salt: []byte("dangle-pin-salt-012345678ab")})
+	sess := c.newSession(map[string]string{})
+	in := "reading internal/x/emitter.go:\n```go\nfunc (e *Emitter) Flush(buf []Span) error {\n\treturn e.spanWriter.Write(buf)\n"
+	// The C050 content-surface entry point: LooksLikeGoFile is false (the
+	// prose head is a code-looking line), so the fence scan owns the text.
+	out, _, err := cloakTextSurface(in, sess)
+	if err != nil {
+		t.Fatalf("cloakTextSurface: %v", err)
+	}
+	for _, gone := range []string{"Emitter", "spanWriter"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("identifier %q survived in the unterminated fence: %q", gone, out)
+		}
+	}
+	if !strings.Contains(out, "func (e *") || !strings.Contains(out, "reading internal/x/emitter.go:") {
+		t.Errorf("exempt/prose content must survive: %q", out)
+	}
+}
+
 // Every emitted rendering is a legal Go identifier whose stripped core
 // matches the reserved cloak shape (the idempotency marker).
 func TestCloakRenderingsAreIdentifiers(t *testing.T) {
@@ -358,7 +414,12 @@ func TestCloakRenderingsAreIdentifiers(t *testing.T) {
 		if !legal.MatchString(rendering) {
 			t.Errorf("rendering %q is not a legal Go identifier", rendering)
 		}
-		if !isCloakedIdentifier(rendering) {
+		// The rendering's stripped core must carry the reserved shape:
+		// strip the conventional prefix and underscore affixes the cloak
+		// preserves, then check.
+		_, core, _ := splitUnderscoreAffixes(rendering)
+		_, stem := splitConventionalPrefix(core)
+		if !IsCloakIdentifier(stem) {
 			t.Errorf("rendering %q does not carry the reserved cloak core", rendering)
 		}
 	}

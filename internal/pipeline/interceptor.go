@@ -330,7 +330,9 @@ func (c *InterceptorChain) List() []Interceptor {
 
 // deterministicSecurityInterceptor marks the fail-closed deterministic
 // security interceptors that make up the MCP loop's rescan subset
-// (redaction, entropy, tier-1 injection). Membership is opt-in by
+// (redaction, entropy, tier-1 injection, and — since NENYA-357 — the
+// declared-term pseudonym interceptor whose C050 stage also cloaks
+// appended tool results' Go code). Membership is opt-in by
 // construction: a new security stage only joins the rescan by implementing
 // the marker — review every new strict security interceptor for marker
 // membership (spotlighting is a deliberate non-member: the MCP path

@@ -140,15 +140,15 @@ func (p *PseudonymInterceptor) Process(_ context.Context, req *InterceptRequest)
 		sess = p.cloaker.newSession(req.StemMapping)
 	}
 	for _, msg := range req.Messages {
-		cloakedSubs, declaredSubs, err := processMessageCodeAndArgs(msg, sess, patch)
+		cloakedSubs, argsChanged, err := processMessageCodeAndArgs(msg, sess, patch)
 		if err != nil {
 			return nil, err
 		}
-		patched += declaredSubs
 		if cloakedSubs > 0 {
 			p.metrics.RecordCloakStems(cloakedSubs)
+			modified = true
 		}
-		if cloakedSubs > 0 || declaredSubs > 0 {
+		if argsChanged {
 			modified = true
 		}
 	}

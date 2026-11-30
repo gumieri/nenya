@@ -203,26 +203,45 @@ func (g *ExfilGuard) SetPseudonymRestore(mapping map[string]string) {
 	g.pseudonymMapping = mapping
 	// The alternation is anchored on the key shapes (pseudonyms and cloak
 	// renderings are long distinctive tokens); RE2 stays linear in the
-	// text regardless of the key count.
-	if re, err := regexp.Compile(`(?:` + strings.Join(alternatives, "|") + `)`); err == nil {
-		g.pseudonymCountRe = re
+	// text regardless of the key count. Below a small key count the
+	// per-key strings.Count loop is cheaper than compiling — the declared
+	// map alone never justifies the alternation. Recompile cost is
+	// per-arm (one fresh guard per request/attempt; the MCP buffered loop
+	// builds one per round, bounded by max_iterations).
+	if len(mapping) > countAlternationMinKeys {
+		if re, err := regexp.Compile(`(?:` + strings.Join(alternatives, "|") + `)`); err == nil {
+			g.pseudonymCountRe = re
+		}
 	}
 }
+
+// countAlternationMinKeys is the armed-key count above which the counting
+// regexp alternation beats the per-key strings.Count loop.
+const countAlternationMinKeys = 16
 
 // restorePseudonyms rewrites armed pseudonyms to their canonical terms,
 // counting occurrences into the metrics receiver. Text without known
 // pseudonyms passes through untouched. Cost note: the occurrence count is
-// ONE regexp pass per delta over the armed key alternation — the same
-// total count semantics as the original per-key strings.Count loop
-// (substring occurrences count individually, including those inside a
-// longer match — the accepted label-delta skew the C020 counting
-// documents), but independent of the armed key count, which the C050
-// stem renderings can push into the thousands. The RUNTIME restore
-// deliberately uses strings.Replacer over the map (zero per-request
-// setup, no cross-package import); the package's own Restorer
-// (restorer.go) remains the harness's run-mapping tool — the two must
-// stay semantics-equivalent (single-pass, longest-span-safe replacement),
-// so a change to one is a change to the other.
+// ONE regexp alternation pass per delta over the armed keys when the map
+// is large (the C050 stem renderings can reach thousands — the original
+// per-key strings.Count loop scaled O(keys × delta) and was acceptable
+// only at declared-term counts), and the per-key loop below the same
+// threshold. SEMANTICS of the two counters differ and the difference is
+// METRIC-ONLY (the replacement itself is always the single Replacer
+// pass): per-key strings.Count counts substring occurrences, including
+// ones nested inside a longer armed key (a prefixed rendering containing
+// its stem's core rendering counts twice), while the alternation counts
+// non-overlapping regexp matches. The alternation therefore UNDER-reports
+// against the old counter on nested renderings — the same accepted
+// label-delta-skew family the C020 counting documents, never a
+// restoration loss (prefix-shadowing replacement is output-neutral for
+// affixed/prefixed renderings because the restored text of a prefixed
+// rendering equals the restored core plus the prefix). The RUNTIME
+// restore deliberately uses strings.Replacer over the map (zero
+// per-request setup, no cross-package import); the package's own
+// Restorer (restorer.go) remains the harness's run-mapping tool — the
+// two must stay semantics-equivalent (single-pass, longest-span-safe
+// replacement), so a change to one is a change to the other.
 func (g *ExfilGuard) restorePseudonyms(text string) string {
 	if g.pseudonymRestore == nil {
 		return text

@@ -2090,16 +2090,16 @@ func validatePseudonymConfig(cfg *Config) []string {
 		if g.EffectiveCodeEnabled() {
 			return []string{"governance.pseudonym.code.enabled: requires governance.pseudonym.enabled (the salt scopes the cloak space)"}
 		}
-		return nil
+		return validatePseudonymCode(g)
 	}
 	codeEnabled := g.EffectiveCodeEnabled()
 	if len(g.Terms) == 0 && !codeEnabled {
 		errs = append(errs, "governance.pseudonym.terms: must declare at least one term when enabled")
 	}
 	errs = append(errs, validatePseudonymTerms(g)...)
-	if codeEnabled {
-		errs = append(errs, validatePseudonymCode(g)...)
-	}
+	// The code sub-section validates whenever present, enabled or not —
+	// inert-at-runtime is no excuse for loading an invalid budget.
+	errs = append(errs, validatePseudonymCode(g)...)
 	if strings.TrimSpace(g.Salt) == "" {
 		errs = append(errs, "governance.pseudonym.salt: must be set when enabled (it scopes the pseudonym space; rotation re-keys every pseudonym)")
 	} else if len(g.Salt) < pseudonymMinSaltChars {
@@ -2125,8 +2125,13 @@ func validatePseudonymTerms(g *PseudonymConfig) []string {
 	return errs
 }
 
-// validatePseudonymCode checks the C050 code-cloak sub-section (NENYA-360).
+// validatePseudonymCode checks the C050 code-cloak sub-section (NENYA-360)
+// whenever it is present — inert-at-runtime is no excuse for loading an
+// invalid budget.
 func validatePseudonymCode(g *PseudonymConfig) []string {
+	if g.Code == nil {
+		return nil
+	}
 	var errs []string
 	if g.Code.MaxStems < 0 || g.Code.MaxStems > MaxPseudonymCodeStems {
 		errs = append(errs, fmt.Sprintf("governance.pseudonym.code.max_stems: must be between 0 and %d (0 uses the built-in default)", MaxPseudonymCodeStems))

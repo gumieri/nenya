@@ -765,18 +765,19 @@ func mcpIteration(h Host, in mcpIterInput) int {
 	}
 
 	buf, err := ForwardBuffered(h, in.GW, in.MCPLoopCtx, in.R, bufferedDispatch{
-		Targets:         in.Opts.Targets,
-		Payload:         working,
-		Cooldown:        in.Opts.Cooldown,
-		TokenCount:      in.Opts.TokenCount,
-		AgentName:       in.Opts.AgentName,
-		MaxRetries:      in.Opts.MaxRetries,
-		APIKey:          in.Opts.APIKey,
-		Canary:          in.Opts.Canary,
-		SourceFormat:    in.Opts.SourceFormat,
-		WindowCompacted: in.Opts.WindowCompacted,
-		Live:            in.Live,
-		StemRestoreMap:  in.Opts.StemRestoreMap,
+		Targets:          in.Opts.Targets,
+		Payload:          working,
+		Cooldown:         in.Opts.Cooldown,
+		TokenCount:       in.Opts.TokenCount,
+		AgentName:        in.Opts.AgentName,
+		MaxRetries:       in.Opts.MaxRetries,
+		APIKey:           in.Opts.APIKey,
+		Canary:           in.Opts.Canary,
+		SourceFormat:     in.Opts.SourceFormat,
+		WindowCompacted:  in.Opts.WindowCompacted,
+		Live:             in.Live,
+		StemRestoreMap:   in.Opts.StemRestoreMap,
+		PreChainEstimate: in.Opts.PreChainEstimate,
 	})
 	// NENYA-135: each loop iteration dispatched one upstream request whose
 	// cl100k estimate was recorded at dispatch — record this iteration's
@@ -1062,6 +1063,10 @@ type bufferedDispatch struct {
 	// (NENYA-360): the buffered guards arm their restore with the merged
 	// derived + stem map.
 	StemRestoreMap map[string]string
+	// PreChainEstimate is the token estimate taken just before the
+	// interceptor chain ran (NENYA-360's inflation-histogram baseline),
+	// threaded so MCP loop dispatches observe the histogram too.
+	PreChainEstimate int
 }
 
 // ForwardBuffered dispatches a non-streaming request and buffers the whole
@@ -1111,18 +1116,19 @@ sweep:
 		// the per-attempt semantics there (each attempt is a distinct
 		// logical dispatch in the multi-turn loop).
 		action := h.PrepareAndSend(gw, r, DispatchParams{
-			Idx:             i,
-			Targets:         targets,
-			Target:          target,
-			Payload:         workingPayload,
-			Cooldown:        cooldownDuration,
-			TokenCount:      tokenCount,
-			AgentName:       agentName,
-			APIKey:          apiKey,
-			Streaming:       false,
-			SourceFormat:    sourceFormat,
-			WindowCompacted: windowCompacted,
-			StemRestoreMap:  d.StemRestoreMap,
+			Idx:              i,
+			Targets:          targets,
+			Target:           target,
+			Payload:          workingPayload,
+			Cooldown:         cooldownDuration,
+			TokenCount:       tokenCount,
+			AgentName:        agentName,
+			APIKey:           apiKey,
+			Streaming:        false,
+			SourceFormat:     sourceFormat,
+			WindowCompacted:  windowCompacted,
+			StemRestoreMap:   d.StemRestoreMap,
+			PreChainEstimate: d.PreChainEstimate,
 		})
 		if action.Kind == actionError {
 			attempt++

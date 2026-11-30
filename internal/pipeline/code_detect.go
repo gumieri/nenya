@@ -77,20 +77,13 @@ func looksLikeGoLine(line string) string {
 	if strings.HasPrefix(trimmed, "//") {
 		return "comment"
 	}
-	if strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*/") || inBlockCommentLine(trimmed) {
+	if strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*/") {
 		return "comment"
 	}
 	if goPackageClause.MatchString(trimmed) {
 		return "package"
 	}
 	return "code"
-}
-
-// inBlockCommentLine reports whether a line consists only of block-comment
-// content or delimiters (conservative: any line inside an open block
-// comment is comment, which the caller tracks by state).
-func inBlockCommentLine(trimmed string) bool {
-	return strings.Contains(trimmed, "/*") && !strings.Contains(trimmed, "package ")
 }
 
 var goPackageClause = regexp.MustCompile(`^package\s+[A-Za-z_]\w*(\s*//[^\n]*)?$`)
