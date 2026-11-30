@@ -180,6 +180,51 @@ const (
 	CanaryActionBlock = "block"
 )
 
+// PseudonymTermConfig declares one term for reversible pseudonymization:
+// the exact value to protect and its kind (the kind shapes the pseudonym
+// prefix — ORG-, PER-, DOM- (.invalid), SEC-, TERM-).
+type PseudonymTermConfig struct {
+	// Value is the exact declared text to protect. Matching is
+	// case-insensitive; restorations render this declared casing.
+	Value string `json:"value"`
+	// Kind classifies the term: "company", "person", "domain",
+	// "identifier", or "custom" (validated at the config boundary).
+	Kind string `json:"kind,omitempty"`
+}
+
+// PseudonymConfig configures reversible declared-term pseudonymization
+// (NENYA-357, default off): declared terms are replaced with deterministic
+// pseudonyms in request message text before dispatch and restored on
+// response text, so the model never sees the real values while the
+// conversation stays coherent. The salt scopes the pseudonym space: the
+// same salt re-derives byte-identical pseudonyms across restarts (restore
+// continuity needs no persistent store — the mapping is derived, never
+// stored), and rotating the salt re-keys every pseudonym (and, measured in
+// the C010 spike, busts the upstream prompt cache completely).
+type PseudonymConfig struct {
+	// Enabled turns pseudonymization on.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Terms is the declared-term set. At least one term is required when
+	// enabled.
+	Terms []PseudonymTermConfig `json:"terms,omitempty"`
+	// Salt scopes the pseudonym space. Required when enabled (at least 16
+	// characters): it is key material — with it, pseudonyms map back to
+	// every declared value — so treat it like a credential and keep it
+	// stable across restarts.
+	Salt string `json:"salt,omitempty"`
+}
+
+// EffectivePseudonymEnabled reports whether pseudonymization is on
+// (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectivePseudonymEnabled() bool {
+	return g.Pseudonym != nil && g.Pseudonym.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the pseudonym section is on (nil-safe).
+func (p *PseudonymConfig) EffectiveEnabled() bool {
+	return p != nil && p.Enabled != nil && *p.Enabled
+}
+
 // ExfilGuardConfig configures deterministic output-side egress control:
 // URL policy applied to model-produced markdown links/images and bare
 // URLs on the response path (default off).
@@ -201,6 +246,62 @@ type ExfilGuardConfig struct {
 	// AllowIPLiterals permits IP-literal hosts (private, loopback, and
 	// link-local ranges remain denied regardless; default false).
 	AllowIPLiterals *bool `json:"allow_ip_literals,omitempty"`
+	// DNSCheck optionally adds a DNS-reachability check to the URL
+	// policy (NENYA-354, default off): a hostname that FAILS to resolve
+	// is flagged with reason `dns_unresolvable` (a fabricated host —
+	// hallucinated links can be stripped without touching real content).
+	// See ExfilDNSCheckConfig for the tradeoffs.
+	DNSCheck *ExfilDNSCheckConfig `json:"dns_check,omitempty"`
+}
+
+// ExfilDNSCheckConfig configures the optional DNS-reachability check
+// (NENYA-354). Tradeoffs an operator accepts by enabling it: (1) Nenya
+// itself performs a DNS query for every checked hostname — a URL that
+// encodes data in subdomains makes the RESOLUTION the exfil channel
+// (enable only with a resolver setup you accept querying); (2) a
+// failing/slow resolver adds a bounded per-unique-host stall on the
+// response path (the timeout below); (3) transient resolver failures
+// flag real hosts as unresolvable — pair with `log` before `strip`/`block`.
+type ExfilDNSCheckConfig struct {
+	// Enabled master-switches the check. Default OFF — the field exists
+	// to make the resolution cost and DNS-echo tradeoff explicit opt-in.
+	Enabled *bool `json:"enabled,omitempty"`
+	// TimeoutMs bounds each resolution (0 applies the default; rejected
+	// outside 1..MaxExfilDNSTimeoutMs at the config boundary).
+	TimeoutMs int `json:"timeout_ms,omitempty"`
+}
+
+// DefaultExfilDNSTimeoutMs bounds one resolution when the operator left
+// the knob unset.
+const DefaultExfilDNSTimeoutMs = 1000
+
+// MaxExfilDNSTimeoutMs caps the configured resolution timeout (a large
+// stall budget on the response path is a self-inflicted DoS).
+const MaxExfilDNSTimeoutMs = 5000
+
+// EffectiveDNSCheckEnabled reports whether the DNS-reachability check
+// runs (nil-safe at both levels; default OFF).
+func (g *ExfilGuardConfig) EffectiveDNSCheckEnabled() bool {
+	return g.DNSCheck != nil && g.DNSCheck.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the check is on (nil-safe; default OFF).
+func (c *ExfilDNSCheckConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
+}
+
+// EffectiveTimeout reports the per-resolution timeout as a duration
+// (nil-safe; 0/negatives apply the default, values above the cap are
+// clamped — direct construction cannot bypass the config boundary).
+func (c *ExfilDNSCheckConfig) EffectiveTimeout() time.Duration {
+	ms := DefaultExfilDNSTimeoutMs
+	if c != nil && c.TimeoutMs > 0 {
+		ms = c.TimeoutMs
+	}
+	if ms > MaxExfilDNSTimeoutMs {
+		ms = MaxExfilDNSTimeoutMs
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // Exfil guard actions.
@@ -1153,7 +1254,11 @@ type GovernanceConfig struct {
 	// agents.<name>.spotlight.
 	Spotlight  *SpotlightConfig  `json:"spotlight,omitempty"`
 	ExfilGuard *ExfilGuardConfig `json:"exfil_guard,omitempty"`
-	Canary     *CanaryConfig     `json:"canary,omitempty"`
+	// Pseudonym configures reversible declared-term pseudonymization
+	// (NENYA-357, default disabled): request text is patched before
+	// dispatch, response text restored. See PseudonymConfig.
+	Pseudonym *PseudonymConfig `json:"pseudonym,omitempty"`
+	Canary    *CanaryConfig    `json:"canary,omitempty"`
 	// Judgments configures advisory typed-judgment sites. Contracts
 	// (system prompt, verdict enum) are code-owned; each entry selects
 	// the engine and tunes budgets. Entries without consumers are
@@ -1167,9 +1272,34 @@ type GovernanceConfig struct {
 	TfidfRerank *TfidfRerankConfig `json:"tfidf_rerank,omitempty"`
 	// MCPGuard validates Nenya-managed tool-call arguments (schema,
 	// size, URL destinations) before dispatch to MCP servers.
-	MCPGuard        *MCPGuardConfig `json:"mcp_guard,omitempty"`
-	RatelimitMaxRPM *int            `json:"ratelimit_max_rpm,omitempty"`
-	RatelimitMaxTPM *int            `json:"ratelimit_max_tpm,omitempty"`
+	MCPGuard *MCPGuardConfig `json:"mcp_guard,omitempty"`
+	// ResponsesPipeline gates the security pipeline on the /v1/responses
+	// passthrough (NENYA-346): egress guards (ExfilGuard URL policy,
+	// secret redaction) and the streamed tool-call argument assembler +
+	// enforcing guards run on the endpoint's responses. Default ON — the
+	// knob exists as a kill switch.
+	ResponsesPipeline *ResponsesPipelineConfig `json:"responses_pipeline,omitempty"`
+	// ToolEgress configures the tool-capability egress policy (NENYA-353):
+	// when a request's content was marked sensitive by the interceptor
+	// chain (secret-pattern or entropy redactions fired), the policy acts
+	// on the request's NETWORKED tool declarations — the exfiltration
+	// channel a model can copy sensitive values into. Default ON with
+	// action "log": visible and counted, zero behavior change; "strip"
+	// and "block" are operator opt-in.
+	ToolEgress *ToolEgressConfig `json:"tool_egress,omitempty"`
+	// InvisibleText configures the outbound invisible-text guard
+	// (NENYA-351): hidden/format characters in MODEL OUTPUT (zero-width
+	// spaces, direction marks, BOM — optionally the extended ignorable
+	// set) are counted (log, default) or stripped (strip) before the
+	// downstream consumer sees them. Default OFF — an output-mutating
+	// guard is operator opt-in.
+	InvisibleText   *InvisibleTextConfig   `json:"invisible_text,omitempty"`
+	RedactionAudit  *RedactionAuditConfig  `json:"redaction_audit,omitempty"`
+	DispatchVerify  *DispatchVerifyConfig  `json:"dispatch_verify,omitempty"`
+	RequestFrame    *RequestFrameConfig    `json:"request_frame,omitempty"`
+	PackageAdvisory *PackageAdvisoryConfig `json:"package_advisory,omitempty"`
+	RatelimitMaxRPM *int                   `json:"ratelimit_max_rpm,omitempty"`
+	RatelimitMaxTPM *int                   `json:"ratelimit_max_tpm,omitempty"`
 	// MaxConcurrentRequests is the global fallback cap on in-flight requests
 	// per provider+model when the provider config does not set its own limit
 	// (0 or omitted = unlimited).
@@ -1329,6 +1459,16 @@ func (g *GovernanceConfig) EffectiveMaxRetryAttempts() int {
 		return g.MaxRetryAttempts
 	}
 	return 3
+}
+
+// EffectiveResponsesPipelineEnabled reports whether the /v1/responses
+// security pipeline should run. Default ON — the knob is a kill switch
+// (nil-safe at both levels).
+func (g *GovernanceConfig) EffectiveResponsesPipelineEnabled() bool {
+	if g == nil || g.ResponsesPipeline == nil || g.ResponsesPipeline.Enabled == nil {
+		return true
+	}
+	return *g.ResponsesPipeline.Enabled
 }
 
 // DefaultWarmCacheBandPct and DefaultWarmCacheMinTokens are the NENYA-202
@@ -1701,6 +1841,20 @@ type SecretsConfig struct {
 	ClientToken  string            `json:"client_token,omitempty"`
 	ProviderKeys map[string]string `json:"provider_keys,omitempty"`
 	ApiKeys      map[string]ApiKey `json:"api_keys,omitempty"`
+	// SecretValues is the literal-value redaction list (NENYA-350 /
+	// Module B Phase 040): values declared here are redacted VERBATIM
+	// from every redacted surface (request content, tool-call arguments,
+	// MCP tool results, response stream, upstream error logs) in addition
+	// to the bouncer's pattern presets — without disabling preset
+	// expansion the way a custom redact_patterns list does. Entries may
+	// be env:/file: references (resolved at boot and on every SIGHUP
+	// reload like provider keys, fail-closed) or inline literals
+	// (discouraged: an inline value lives in secrets.json, which the
+	// operator already holds). Values are compiled as exact-literal
+	// patterns (regexp.QuoteMeta — metacharacters are inert) and never
+	// logged. Validation rejects an empty/short (<8 byte) value and
+	// lists beyond MaxSecretValues entries.
+	SecretValues []string `json:"secret_values,omitempty"`
 }
 
 // ApiKey defines an API key entry for client authentication, with
@@ -2138,6 +2292,316 @@ type MCPGuardConfig struct {
 // EffectiveEnabled reports the resolved guard state (nil-safe).
 func (m *MCPGuardConfig) EffectiveEnabled() bool {
 	return m != nil && (m.Enabled == nil || *m.Enabled)
+}
+
+// ResponsesPipelineConfig gates the security pipeline on the
+// /v1/responses passthrough (NENYA-346): egress guards (ExfilGuard URL
+// policy, secret redaction) and the streamed tool-call argument assembler
+// with its enforcing guards run on the endpoint's responses.
+type ResponsesPipelineConfig struct {
+	// Enabled master-switches the pipeline. Default ON — the field
+	// exists as a kill switch (set false to restore the raw passthrough).
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// ToolEgressConfig configures the tool-capability egress policy
+// (NENYA-353): a sensitive request (the interceptor chain's secret-pattern
+// or entropy redactions fired) carrying NETWORKED tool declarations —
+// tools that can move data off-box (web search/fetch, HTTP, mail, chat
+// relays) — is the exfiltration channel this policy closes.
+type ToolEgressConfig struct {
+	// Enabled master-switches the policy. Default ON — the field exists
+	// as a kill switch; with the default action ("log") the policy only
+	// logs and counts.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Action applied when a sensitive request declares networked tools:
+	// "log" (default — warn + counter, dispatch unchanged), "strip"
+	// (remove the networked declarations and a tool_choice naming one
+	// before dispatch), "block" (reject the request 403).
+	Action string `json:"action,omitempty"`
+	// NetworkedPatterns are name globs ('*'/'?', mcp.MatchesToolPattern
+	// semantics) classifying networked tool declarations. Empty or nil
+	// uses the built-in conservative defaults; a non-empty list REPLACES
+	// the defaults entirely.
+	NetworkedPatterns []string `json:"networked_patterns,omitempty"`
+}
+
+// DefaultToolEgressAction is the policy action applied when the operator
+// leaves governance.tool_egress.action unset: log-only, zero behavior
+// change.
+const DefaultToolEgressAction = "log"
+
+// EffectiveToolEgressEnabled reports whether the tool-egress policy runs
+// (nil-safe at both levels; default ON).
+func (g *GovernanceConfig) EffectiveToolEgressEnabled() bool {
+	if g == nil || g.ToolEgress == nil || g.ToolEgress.Enabled == nil {
+		return true
+	}
+	return *g.ToolEgress.Enabled
+}
+
+// EffectiveToolEgressAction reports the configured policy action,
+// normalized to lowercase (nil-safe; default "log").
+func (g *GovernanceConfig) EffectiveToolEgressAction() string {
+	if g == nil || g.ToolEgress == nil || g.ToolEgress.Action == "" {
+		return DefaultToolEgressAction
+	}
+	return strings.ToLower(g.ToolEgress.Action)
+}
+
+// EffectiveToolEgressPatterns reports the networked-tool name globs:
+// the configured list when non-empty, else the built-in defaults.
+func (g *GovernanceConfig) EffectiveToolEgressPatterns() []string {
+	if g == nil || g.ToolEgress == nil || len(g.ToolEgress.NetworkedPatterns) == 0 {
+		return DefaultNetworkedToolPatterns()
+	}
+	return g.ToolEgress.NetworkedPatterns
+}
+
+// defaultNetworkedToolPatternList is the built-in conservative classification
+// for networked tool declarations: tools that move data off-box. It is
+// deliberately narrow (a false match only costs a stripped capability on
+// requests the chain already flagged sensitive) and operators extend it via
+// governance.tool_egress.networked_patterns.
+var defaultNetworkedToolPatternList = []string{
+	"web_*", "*web_search*", "*web_fetch*", "fetch", "fetch_*",
+	"*fetch_url*", "search_web", "browse*", "browser*", "http_request*",
+	"send_email*", "send_message*", "slack_*", "post_to_*",
+}
+
+// DefaultNetworkedToolPatterns returns the built-in networked-tool name
+// globs (a copy; callers may not mutate the package default).
+func DefaultNetworkedToolPatterns() []string {
+	out := make([]string, len(defaultNetworkedToolPatternList))
+	copy(out, defaultNetworkedToolPatternList)
+	return out
+}
+
+// InvisibleTextConfig configures the outbound invisible-text guard
+// (NENYA-351): hidden/format characters in model output are counted
+// (log) or stripped (strip) before the downstream consumer sees them.
+type InvisibleTextConfig struct {
+	// Enabled master-switches the guard. Default OFF — an
+	// output-mutating guard is operator opt-in.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Action: "log" (default — count + metric, output unchanged) or
+	// "strip" (remove the invisible characters from the output).
+	Action string `json:"action,omitempty"`
+	// Set: "narrow" (default — the zero-width/direction-format set;
+	// Persian/Indic text and emoji untouched) or "extended" (also the
+	// soft hyphen, ZWNJ/ZWJ, variation selectors, the Unicode tag block
+	// — opt-in because variation selectors are legitimate emoji
+	// modifiers).
+	Set string `json:"set,omitempty"`
+}
+
+// Invisible-text guard actions and sets.
+const (
+	InvisibleActionLog   = "log"
+	InvisibleActionStrip = "strip"
+	InvisibleSetNarrow   = "narrow"
+	InvisibleSetExtended = "extended"
+)
+
+// RedactionAuditConfig configures the tamper-evident redaction audit
+// log (NENYA-362): an append-only, hash-chained file recording THAT
+// redaction events happened (agent, surface, replacement count) —
+// never the redacted content. Default OFF.
+type RedactionAuditConfig struct {
+	// Enabled master-switches the audit log. Default OFF.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Path is the audit file (JSONL, hash-chained). Required when
+	// enabled: the writer refuses to guess a location for a
+	// tamper-evidence artifact.
+	Path string `json:"path,omitempty"`
+}
+
+// DispatchVerifyConfig configures the dispatch verification pass
+// (NENYA-363): a final scan of the marshaled upstream body — after
+// every transform — for secret patterns that survived all earlier
+// stages. Patterns are the gateway's compiled secret set (presets +
+// secrets.secret_values), so no new pattern configuration exists.
+// Default OFF.
+type DispatchVerifyConfig struct {
+	// Enabled master-switches the pass. Default OFF — it scans every
+	// dispatched body.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Action: "log" (default — metric + warn, body unchanged), "redact"
+	// (replace matched spans with the redaction label; the label must
+	// not contain quotes or backslashes so the marshaled JSON stays
+	// valid), or "block" (refuse the dispatch with a 403
+	// dispatch_blocked error before any upstream call).
+	Action string `json:"action,omitempty"`
+}
+
+// RequestFrameConfig configures the request-frame field policy
+// (NENYA-365): what happens to top-level request fields that no format
+// path consumes (unknown fields) and to operator-forbidden known
+// fields. Default "audit" — the NENYA-186 behavior (unknown fields
+// counted and logged, body untouched).
+type RequestFrameConfig struct {
+	// Mode: "audit" (default — report unknown fields, change nothing),
+	// "strip" (delete violating fields before the format conversion), or
+	// "block" (refuse the dispatch with a 400 naming the offending
+	// fields).
+	Mode string `json:"mode,omitempty"`
+	// Allow lists top-level field names that are exempt from the
+	// unknown-field policy (operator-known passthrough fields). Never
+	// stripped or blocked.
+	Allow []string `json:"allow,omitempty"`
+	// Deny lists top-level field names that are stripped in strip mode
+	// and refused in block mode REGARDLESS of whether a format path
+	// consumes them (e.g. "metadata" — the client-supplied
+	// metadata.user_id identity channel).
+	Deny []string `json:"deny,omitempty"`
+}
+
+// Request-frame policy modes.
+const (
+	RequestFrameModeAudit = "audit"
+	RequestFrameModeStrip = "strip"
+	RequestFrameModeBlock = "block"
+)
+
+// PackageAdvisoryConfig configures the package-hallucination advisory
+// (NENYA-366): install instructions in MODEL OUTPUT are surfaced
+// (metric + capped Warn) so operators can gate them downstream.
+// Default OFF.
+type PackageAdvisoryConfig struct {
+	// Enabled master-switches the advisory. Default OFF.
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// Dispatch verification actions.
+const (
+	DispatchActionLog    = "log"
+	DispatchActionRedact = "redact"
+	DispatchActionBlock  = "block"
+)
+
+// EffectiveInvisibleTextEnabled reports whether the guard runs
+// (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectiveInvisibleTextEnabled() bool {
+	return g.InvisibleText != nil && g.InvisibleText.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the guard is on (nil-safe; default OFF).
+func (c *InvisibleTextConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
+}
+
+// EffectiveInvisibleTextAction reports the configured action normalized
+// to lowercase (nil-safe; default "log").
+func (g *GovernanceConfig) EffectiveInvisibleTextAction() string {
+	if g == nil || g.InvisibleText == nil || g.InvisibleText.Action == "" {
+		return InvisibleActionLog
+	}
+	return strings.ToLower(g.InvisibleText.Action)
+}
+
+// EffectiveInvisibleTextSet reports the configured character set
+// (nil-safe; default "narrow").
+func (g *GovernanceConfig) EffectiveInvisibleTextSet() string {
+	if g == nil || g.InvisibleText == nil || g.InvisibleText.Set == "" {
+		return InvisibleSetNarrow
+	}
+	return strings.ToLower(g.InvisibleText.Set)
+}
+
+// EffectiveRedactionAuditEnabled reports whether the redaction audit
+// log is on (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectiveRedactionAuditEnabled() bool {
+	return g.RedactionAudit != nil && g.RedactionAudit.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the audit log is on (nil-safe;
+// default OFF).
+func (c *RedactionAuditConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
+}
+
+// EffectiveRedactionAuditPath reports the configured audit file path
+// (nil-safe; empty default — enabling without a path fails validation).
+func (g *GovernanceConfig) EffectiveRedactionAuditPath() string {
+	if g == nil || g.RedactionAudit == nil {
+		return ""
+	}
+	return g.RedactionAudit.Path
+}
+
+// EffectiveDispatchVerifyEnabled reports whether the dispatch
+// verification pass is on (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectiveDispatchVerifyEnabled() bool {
+	return g.DispatchVerify != nil && g.DispatchVerify.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the dispatch verification pass is on
+// (nil-safe; default OFF).
+func (c *DispatchVerifyConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
+}
+
+// EffectiveDispatchVerifyAction reports the configured action normalized
+// to lowercase (nil-safe; default "log").
+func (g *GovernanceConfig) EffectiveDispatchVerifyAction() string {
+	if g == nil || g.DispatchVerify == nil || g.DispatchVerify.Action == "" {
+		return DispatchActionLog
+	}
+	return strings.ToLower(g.DispatchVerify.Action)
+}
+
+// EffectiveRequestFrameMode reports the configured frame-policy mode
+// normalized to lowercase (nil-safe; default "audit" — the NENYA-186
+// behavior).
+func (g *GovernanceConfig) EffectiveRequestFrameMode() string {
+	if g == nil || g.RequestFrame == nil || g.RequestFrame.Mode == "" {
+		return RequestFrameModeAudit
+	}
+	return strings.ToLower(g.RequestFrame.Mode)
+}
+
+// EffectiveRequestFrameAllow reports the unknown-field allowlist
+// (nil-safe; may be empty).
+func (g *GovernanceConfig) EffectiveRequestFrameAllow() map[string]struct{} {
+	if g == nil || g.RequestFrame == nil {
+		return nil
+	}
+	if len(g.RequestFrame.Allow) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(g.RequestFrame.Allow))
+	for _, f := range g.RequestFrame.Allow {
+		out[f] = struct{}{}
+	}
+	return out
+}
+
+// EffectiveRequestFrameDeny reports the denied-field set (nil-safe; may
+// be empty).
+func (g *GovernanceConfig) EffectiveRequestFrameDeny() map[string]struct{} {
+	if g == nil || g.RequestFrame == nil {
+		return nil
+	}
+	if len(g.RequestFrame.Deny) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(g.RequestFrame.Deny))
+	for _, f := range g.RequestFrame.Deny {
+		out[f] = struct{}{}
+	}
+	return out
+}
+
+// EffectivePackageAdvisoryEnabled reports whether the
+// package-hallucination advisory is on (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectivePackageAdvisoryEnabled() bool {
+	return g.PackageAdvisory != nil && g.PackageAdvisory.EffectiveEnabled()
+}
+
+// EffectiveEnabled reports whether the advisory is on (nil-safe;
+// default OFF).
+func (c *PackageAdvisoryConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
 }
 
 // EffectiveMaxArgBytes reports the configured argument size cap

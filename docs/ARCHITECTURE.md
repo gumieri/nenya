@@ -1,18 +1,26 @@
 # Architecture
 
+Companion documents: [CONFIGURATION.md](CONFIGURATION.md) (every
+operator surface), [SECURITY.md](SECURITY.md) (deployment security),
+[ADAPTERS.md](ADAPTERS.md), and the data-flow threat model
+[THREAT_MODEL.md](THREAT_MODEL.md) (STRIDE + LINDDUN over the
+gateway's channels, with each mitigation mapped to its shipping
+phase).
+
 ## Package Dependency DAG
 
 ```
-netutil, jsonschema, tracing, config -> tiktoken, security, version, util -> infra -> auth -> pipeline -> stream -> resilience -> billing -> mcp -> adapter -> discovery -> providers -> routing -> local -> gateway -> mcpproxy -> proxy
+netutil, jsonschema, tracing, audit, config, pseudonym -> tiktoken, security, version, util -> infra -> auth -> pipeline -> stream -> resilience -> billing -> mcp -> adapter -> discovery -> providers -> routing -> local -> gateway -> mcpproxy -> proxy
 ```
 
-Each layer may only import from layers to its left — enforced by `TestDocsDAGMatchesImportOrder` against the runtime import graph (`internal/gateway/docs_dag_test.go`), so this map cannot drift silently. `netutil` (outbound transport policy helpers) and root `config` are the shared foundations; `util` imports root `config`, so it sits right of it. Leaf dependencies (`netutil`, `jsonschema`, `tracing`, `tiktoken`, `security`, `version`) are stdlib-only. `jsonschema` sanitizes tool schemas for cross-provider transport (NENYA-172). `tracing` provides OTel-lite request tracing (W3C traceparent propagation + stage spans exported as slog records). The `local` package manages Ollama model lifecycles; `auth` (RBAC, account pools, key usage) sits right of `infra`; `billing` builds on `resilience` backoff/retry state. `mcpproxy` (package path `internal/proxy/mcp`, DAG token `mcpproxy`) hosts the MCP subsystem extracted from `proxy` — tool injection, the multi-turn tool loop, the buffered dispatch core, the tool-result vision gate, usage recording — talking to the proxy through the `mcpproxy.Host` seam. Packages outside the runtime DAG by design: `testutil` (test-only helpers) and `ssefixtures` (deterministic SSE/chat fixture corpus for the hot-path benchmarks, 5a8943f0). The release-contract drift guards that enforce this document's claims live in `internal/gateway` (DAG coverage + import order, `.goreleaser.yml`/`install.sh`/`CONTRACT.md` §7 alignment) and `config` (public-surface JSON tags); the dist-artifact verifier was removed with the releasecontract package (NENYA-334).
+Each layer may only import from layers to its left — enforced by `TestDocsDAGMatchesImportOrder` against the runtime import graph (`internal/gateway/docs_dag_test.go`), so this map cannot drift silently. `netutil` (outbound transport policy helpers) and root `config` are the shared foundations; `util` imports root `config`, so it sits right of it. Leaf dependencies (`netutil`, `jsonschema`, `tracing`, `tiktoken`, `security`, `version`) are stdlib-only. `jsonschema` sanitizes tool schemas for cross-provider transport (NENYA-172). `tracing` provides OTel-lite request tracing (W3C traceparent propagation + stage spans exported as slog records). `audit` (NENYA-362) is stdlib-only too — the tamper-evident redaction audit log, wired only from the entrypoint, which owns the file path and lifecycle (boot open, reload reuse via the carried gateway field, shutdown close). The `local` package manages Ollama model lifecycles; `auth` (RBAC, account pools, key usage) sits right of `infra`; `billing` builds on `resilience` backoff/retry state. `mcpproxy` (package path `internal/proxy/mcp`, DAG token `mcpproxy`) hosts the MCP subsystem extracted from `proxy` — tool injection, the multi-turn tool loop, the buffered dispatch core, the tool-result vision gate, usage recording — talking to the proxy through the `mcpproxy.Host` seam. Packages outside the runtime DAG by design: `testutil` (test-only helpers) and `ssefixtures` (deterministic SSE/chat fixture corpus for the hot-path benchmarks, 5a8943f0). `pseudonym` — the C010 reversible-pseudonymization package — left the out-of-DAG list in C020 (NENYA-357): it is now a stdlib-only leaf (leftmost layer, like `netutil`/`config`), wired into the pipeline (request-side interceptor, priority 11), the gateway (derived restore map), and the proxy (response-path restore through the egress guard's hold-back engine). The release-contract drift guards that enforce this document's claims live in `internal/gateway` (DAG coverage + import order, `.goreleaser.yml`/`install.sh`/`CONTRACT.md` §7 alignment) and `config` (public-surface JSON tags); the dist-artifact verifier was removed with the releasecontract package (NENYA-334).
 
 ## Package Overview
 
 | Package                | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cmd/nenya/`           | Entry point, server bootstrap with graceful shutdown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `internal/audit/`      | Tamper-evident redaction audit log (NENYA-362): append-only hash-chained JSONL entries recording THAT redactions happened (agent, surface, count — never content), boot-time chain continuity across restarts/reloads, torn-tail tolerance, chain verifier + `audit-verify` subcommand |
 | `internal/util/`       | Shared utilities: overflow-safe integer arithmetic, ID generation, string formatting, error helpers, retry primitive (`DoWithRetry`)                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `internal/tiktoken/`   | cl100k_base BPE token counter for prompt token estimation (zero external dependencies)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `config/`              | Configuration types, JSON loading, model/provider registries, defaults, validation, engine reference resolution                                                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -55,7 +63,7 @@ Client Request
   │   ├─ Content pipeline (security interceptors fail closed — see Interceptor Chain):
   │   │   ├─ Prefix cache optimizations
   │   │   ├─ Interceptor chain execution (priority order):
-  │   │   │   ├─ RedactInterceptor (Priority 10): Tier-0 regex secret redaction
+  │   │   │   ├─ RedactInterceptor (Priority 10): Tier-0 regex secret redaction (flat on text surfaces; JSON-aware on tool-call arguments — decode-matches escaped secrets, NENYA-348; confusable candidate matching on all surfaces — invisible separators skipped, fullwidth/NBSP/typographic folds, NENYA-349)
   │   │   │   ├─ SpotlightInterceptor (Priority 12): untrusted-content enveloping
   │   │   │   ├─ InjectionInterceptor (Priority 15): prompt-injection detection
   │   │   │   ├─ EntropyInterceptor (Priority 20): Shannon entropy redaction
@@ -149,7 +157,7 @@ type StrictInterceptor interface {
 
 | Priority | Interceptor            | File                                         | Purpose                                                                                                                                                                                                     | Error semantics                                                                                                                                                                                            |
 | -------- | ---------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 10       | `RedactInterceptor`    | `internal/pipeline/redact_interceptor.go`    | Tier-0 regex pattern matching for secrets, tokens, and credentials across the entire payload                                                                                                                | **Strict** (fail-closed) — secret redaction must not fail silently                                                                                                                                         |
+| 10       | `RedactInterceptor`    | `internal/pipeline/redact_interceptor.go`    | Tier-0 regex pattern matching for secrets, tokens, and credentials across the entire payload (the operator's `secrets.secret_values` literal list compiles into exact-match patterns alongside the presets, NENYA-350); the tool-call arguments surface runs the JSON-aware redactor alone (NENYA-348): valid-JSON arguments are escape-decoded for matching and split into their maximal in-literal runs, each run replaced with the label (per-run splitting subsumes the flat semantics for in-literal matches — non-JSON arguments degrade to the flat pass); a rewrite that breaks JSON validity neutralizes the arguments wholesale (existing guard); tool-RESULT content stays flat (documented boundary). Every text surface ALSO runs the confusable candidate pass (NENYA-349): when the text contains invisible separators (zero-width spaces/joiners, direction marks, BOM), fullwidth forms, NBSP/ideographic spaces, or typographic dashes, a normalized candidate (invisibles skipped, foldables mapped to ASCII) is matched instead and each match maps back to the original span — label included, so the evasion characters are removed with the secret; checksum validators judge the folded ASCII (a non-Luhn NBSP-separated sequence stays untouched); clean text pays a fast-path scan only                                                                                                                                                                                                                | **Strict** (fail-closed) — secret redaction must not fail silently                                                                                                                                         |
 | 12       | `SpotlightInterceptor` | `internal/pipeline/spotlight_interceptor.go` | Untrusted-content enveloping (`spotlighting`) of tool-role history                                                                                                                                          | **Strict** (fail-closed)                                                                                                                                                                                   |
 | 15       | `InjectionInterceptor` | `internal/pipeline/injection_interceptor.go` | Deterministic prompt-injection detection: warn+sanitize by default, per-agent strict rejection (`RejectError`, 403 `injection_detected`); tier-2 escalation failures fall back to the deterministic verdict | **Strict** (fail-closed on unexpected faults)                                                                                                                                                              |
 | 20       | `EntropyInterceptor`   | `internal/pipeline/entropy_interceptor.go`   | Shannon entropy redaction — identifies and redacts high-entropy strings (potential secrets)                                                                                                                 | **Strict** (fail-closed)                                                                                                                                                                                   |
@@ -310,18 +318,358 @@ EngineManager (internal/local/manager.go:13)
 }
 ```
 
+## Input-Side Final Gate (Dispatch Verification)
+
+Operator tooling: `POST /v1/pipeline/preview` (NENYA-364, admin-only)
+dry-runs the deterministic security stages — redact, tier-1 injection,
+entropy, production priority order — over a caller-supplied body and
+reports per-stage outcomes plus the payload that WOULD be dispatched,
+with no upstream call and no engine invocation (tier-2 escalation
+stripped from the preview; strict `would_reject` stops the preview
+where production would stop). Preview runs use fresh sink-less
+interceptor instances, so the production audit log and counters are
+never polluted by simulated redactions.
+
+The request-frame field policy (`governance.request_frame`,
+NENYA-365) governs the frame itself: top-level fields no format path
+consumes and operator-denied known fields (e.g. `metadata`) are
+audited (default), stripped before the conversion, or refused with a
+terminal 400 — see the CONFIGURATION row. The policy runs before any
+gateway injection or conversion reads the frame; the block sentinel
+bypasses the transform-failure fallback so the original body is never
+dispatched anyway.
+
+The package-hallucination advisory (`governance.package_advisory`,
+NENYA-366, default OFF) observes model output on both the streamed
+(chunk-wise, with a carried 256-rune tail window so a command split
+across chunks still matches) and buffered paths, surfacing
+install-command package references — pip/npm/yarn/pnpm/cargo/gem/go/
+dotnet/composer — as `nenya_package_advisory_total{ecosystem}` plus a
+capped per-request Warn. It is observe-only: output is never mutated,
+nothing is blocked, and — the honest boundary — the gateway cannot
+verify a package's existence offline; the advisory makes the
+slopsquatting risk surface visible for downstream verification. Scope
+boundary: model TEXT surfaces only — the tool-call execution channel
+is unobserved (documented).
+
+Every dispatch path — chat streaming/buffered, the MCP multi-turn loop's
+re-dispatches, embeddings, responses, and the utility round-trips — funnels
+through `buildUpstreamRequest` (`internal/proxy/chat.go`). NENYA-363 adds a
+final verification pass there, over the MARSHALED body: the bytes that
+actually leave the gateway, after every transform (interceptor chain, format
+conversion, capability gates, cache injection, MCP tool-result appends).
+`governance.dispatch_verify` (default OFF) scans those bytes with the
+gateway's compiled secret patterns (presets + `secrets.secret_values`) — a
+defense-in-depth net catching anything that survived all earlier structured
+stages. Actions: `log` (metric + warn, body unchanged), `redact` (matched
+splices the redaction label; a quote-spanning match that would corrupt the
+marshaled JSON falls back to `log` — the guard never ships invalid JSON; a
+replacement appends a structure-only entry to the NENYA-362 audit log,
+surface `dispatch`), or `block` (refusal with `error_kind=dispatch_blocked`
+before any upstream call; on the chat retry loop it is TERMINAL — the
+content is what is blocked, failover cannot help — the embeddings and
+systemone paths run a verification pre-check that short-circuits the
+retry budget with the same structured 403 (a deterministic block must
+not burn retries), while the MCP buffered
+loop sweeps to exhaustion, each dispatch blocked the same way). Matched
+text never reaches metrics, logs, or the audit sink (structure only:
+counts and pattern indices). The chat loop logs the VERIFIED body at Debug
+level, not the pre-verification one. MCP-loop SkipReason mapping boundary:
+the buffered loop treats the block as a skip and ends at exhaustion (the
+chat loop's terminal 403 is the documented primary behavior).
+
+## Reversible Declared-Term Pseudonymization (NENYA-357)
+
+`governance.pseudonym` (default OFF) wires the C010 spike package into the
+runtime: declared terms (`terms[].value`, `terms[].kind`) are replaced with
+deterministic pseudonyms in request message text before dispatch and
+restored to the declared terms on response text — the model reasons over
+`ORG-<hex12>`/`PER-<hex12>`/`DOM-<hex12>.invalid` shapes and never sees the
+real values.
+
+**Request side.** `PseudonymInterceptor` (priority 11 — after Tier-0
+redaction, before spotlighting; strict: an operational failure aborts 503
+rather than forwarding real values) patches message body text with ONE
+fused regex pass — the C010 design input: a single automaton whose
+alternation order (all exact alternatives longest-first, then all
+inflected variants longest-first) reproduces the spike's two-pass merge
+precedence exactly under RE2's leftmost-first semantics (a possessive of a
+declared term patches the term and keeps `'s` natural; term+suffix
+distinct words are counted unresolved and left verbatim; overlapping terms
+prefer the longer declaration). The interceptor patches tool-role content
+too and joins the MCP loop's deterministic rescan subset, so appended tool
+results get the same scrub; tool-call ARGUMENTS are untouched (restore
+there is C030). Patching is idempotent within a salt, so a conversation's
+patched history is byte-stable across turns.
+
+**Identity layer (C040).** Declared identities appear in structural
+variants the exact-value matcher cannot see: `acmecorp.io` and
+`acme-community.org` share the brand label of a declared `acme.com`;
+`maria.silva@` and `acme-corp GmbH` are separator forms of declared
+values. `ExpandIdentities` derives ALIAS terms at table build — separator
+forms, domain SLDs, standalone name tokens (≥4 chars) — carrying a
+Canonical pointer to their parent: they patch with the parent's
+pseudonym (one mapping entry, byte-stable across forms) and restore to
+the declared canonical form, so the fused scanner, the derived mapping,
+and the response restore work unchanged. Ownership is deterministic
+(first declaration of a lowercase form wins; a real term always beats an
+alias). Variant spellings restore to the canonical form — a recorded
+fidelity loss, like case variants. Accepted over-match boundary: token
+aliases patch every word-bounded occurrence of the generated form — a
+common-noun last name or generic brand token false-positives on generic
+mentions, each restoring to the full canonical; the floors reduce, not
+eliminate, this hazard.
+
+**The mapping store is derived, not stored** — the C010 design input's
+answer: pseudonyms are pure functions of (salt, kind, lowercase term), so
+`pseudonym.DeriveMapping` precomputes the full pseudonym → declared-term
+map from the configuration alone. Nothing persists: a restart with the
+same salt reconstructs identical pseudonyms (restore continuity for free),
+and the mapping is never logged, exported, or written — it shares the
+salt's sensitivity and lifetime. Rotating the salt re-keys every pseudonym
+and — measured in the C010 live run (0/3712 cached tokens) — wipes the
+upstream prompt cache completely: rotation is a planned full re-ingest,
+not an incidental cost. Patched prefixes cache exactly like plaintext
+(100% cache-read retention turns 2–4, same run): the byte-stability that
+makes rotation expensive is the same property that makes steady-state
+caching free.
+
+**Response side.** The derived map arms the egress guard's hold-back
+engine (`ExfilGuard.SetPseudonymRestore`): restore composes FIRST in
+`FilterContent` — on the merged fresh, where a pseudonym split across
+deltas is whole — so the window, URL policy, hold, and splice all evaluate
+the text the client will receive, and the held tail restores at Flush.
+With exfil disabled but pseudonymization on, the guard is built in
+hold-only mode (`DisableURLPolicy`, log action): no URL targets are
+extracted or evaluated, no egress detections counted — the guard exists
+purely to keep whitespace-free runs whole across deltas. Buffered bodies
+restore through a walk that runs first among the response defenses (after
+invisible-text normalization, before exfil/canary — the screens evaluate
+what ships).
+
+**Streamed tool-call arguments (C030).** Argument deltas carry the
+pseudonyms the model echoes into tool calls; the executing client must
+never see them. `ArgsRestorer` (internal/stream/args_restore.go) rewrites
+argument-delta fields in place through a per-call-key hold-back whose hold
+engages ONLY while the merged fragment stream ends with a proper prefix of
+some mapping key — clean frames hold nothing and never re-encode. The
+held raw tail flushes at the call's completion marker (Anthropic
+content_block_stop, Responses output_item.done, OpenAI finish_reason —
+plus a [DONE]-side safety net for streams that end without any completion
+marker) as a synthesized args-delta frame in the stream's own wire shape,
+composed ahead of the completion. Buffered bodies restore tool-call
+arguments through the body walk (OpenAI arguments via the shared walk,
+Anthropic tool_use input via a dedicated recursive visitor). Boundaries:
+request-side client-supplied history arguments are NOT patched; the MCP
+loop's buffered-SSE replay restores text but not argument frames (the
+loop's tool calls execute gateway-side, so client-executable arguments do
+not occur on that route — revisit if the loop ever relays
+client-executable calls); JSON-escaped echoes don't match (cosmetic);
+a stream aborted mid-call loses its held tail (≤23 bytes); a hostile
+upstream emitting an early completion marker flushes that key's held tail
+early (the same bounded accepted class as NENYA-205's spoofed-terminal
+drain — ≤23 bytes orphaned as an unmatched suffix). Declared values are
+validated free of quotes, backslashes, and control characters: the
+canonical term splices into JSON-encoded tool-call arguments on restore,
+and a JSON-special value would corrupt them.
+
+**Accounting.** `nenya_pseudonym_terms_patched_total` (request-side
+substitutions) and `nenya_pseudonym_restored_total` (response-side
+restorations). Case-variant occurrences restore to the DECLARED casing (a
+recorded fidelity loss); a pseudonym spanning a force-floor split of a
+>4096-rune whitespace-free run slips through un-restored — cosmetic (the
+shape reaches the client, never a real value). The salt is key material:
+validation requires ≥16 characters when enabled, and operators treat it
+like a credential.
+
+**Route scope.** Pseudonymization runs where the interceptor chain runs:
+the chat funnel (`/v1/chat/completions`, `/v1/messages`) and the MCP
+loop's re-dispatches. `/v1/responses` (passthrough pipeline — no
+interceptor chain) and the raw passthroughs (`/v1/embeddings`, `/proxy/*`,
+`/v1/audio/*`, `/v1/images/*`, `/v1/files`, `/v1/moderations`,
+`/v1/rerank`, `/v1/a2a`, `/v1/batches`) forward declared terms RAW
+upstream while the feature is enabled — operators scope declared terms to
+chat-routed traffic or accept the passthrough exposure explicitly (the
+CONFIGURATION row documents the boundary alongside the sibling
+`tool_egress` knob).
+
 ## Output-Side Defenses (Stream Path)
 
 The upstream SSE stream flows through pluggable egress filters before reaching
 the client: provider response transformations (adapter system), the optional
+**invisible-text guard** (NENYA-351 — running FIRST so stripping normalizes
+the surfaces the later guards match against), the optional
 **ExfilGuard** URL policy (markdown links/images and bare URLs, sliding-window
-over deltas so a construct straddling chunk boundaries is still evaluated),
+over deltas so a construct straddling chunk boundaries is still evaluated;
+an optional DNS-reachability probe — `exfil_guard.dns_check`, default off —
+flags a hostname that fails to resolve as `dns_unresolvable`, a fabricated
+host, with per-host memoization (evicting on overflow) and a bounded
+per-lookup timeout; allowlisted hosts are trusted and never probed;
+enabling it means Nenya itself issues the DNS query, a tradeoff
+documented in CONFIGURATION.md),
 and the **canary tripwire** watcher (exact-substring echo of the per-request
-marker on `stream`, `buffered`, and tool-args channels). Both can terminate
-the response with a structured SSE error frame (`error_kind=exfil_blocked` /
-`exfil_detected`) or rewrite content in place (`strip` / log-mode scrubbing).
+marker). Both watch the `stream` and `buffered` channels and the tool-args
+surfaces — the MCP request scan and, since NENYA-345, the reassembled
+streamed response arguments. Both can terminate the response with a
+structured SSE error frame (`error_kind=exfil_blocked` / `exfil_detected`)
+or rewrite content in place (`strip` / log-mode scrubbing).
 Buffered (non-streaming) bodies run the same policies via a full-body
-inspection. See [INJECTION_DEFENSE.md](INJECTION_DEFENSE.md#response-path-controls).
+inspection. Boundary (NENYA-349): the egress-side stream filter applies
+the secret patterns with its own loop + `MatchValidator` and does NOT
+yet run the JSON-aware or confusable candidate passes — those are
+request-side; composing them on the response stream is tracked as its
+own phase. One guard-blind spot is closed for observation: the guards visit
+model text, so tool-call arguments delivered as streamed deltas — OpenAI
+`delta.tool_calls[].function.arguments`, Anthropic
+`input_json_delta.partial_json`, Responses `function_call_arguments.delta` —
+reached the client with no observation surface at all (NENYA-344, Module A
+Phase 010). The always-on streamed tool-call argument assembler
+(`internal/stream/toolargs.go`) reassembles each call's name and arguments
+across chunks on the raw provider-native surface (including Gemini's whole
+`functionCall` parts and bare-JSON non-`data:` lines; the egress guards
+themselves remain scoped to `data:`-framed lines — a pre-existing gap) and
+drives a `ToolArgsObserver` with hold-bounded, rune-aligned, non-overlapping
+slices plus a per-call completion signal. The 64-byte hold-back is sized to
+the longest exact-substring token the guards match (the canary marker);
+fragments stay contiguous and the live tail is withheld until completion, so
+observers match at completion or retain a ≤hold-byte sliding window (the
+mechanism the existing stream guards already use) — cap evictions carry the
+withheld tail into the successor accumulator to keep that stream contiguous
+across the boundary. It observes only — wire bytes are untouched, and
+Phase 010 supports detection, metrics and tripwires, not retroactive
+stripping.
+Accumulation is bounded on every axis — per call (aligned with the MCP
+guard's `max_arg_bytes` when set, clamped under the stream bound), per
+stream (enforced on every append), and per concurrently-open call count —
+with breaches surfaced (cap-eviction count + saturation Warn). Phase 020
+(NENYA-345) registers the enforcing observers on this surface: a dedicated
+ExfilGuard and canary watcher — separate sliding windows holding argument
+bytes — with the same effective config as their text-path counterparts.
+`log` (the default) records detections — the canary on the documented
+`tool_args` channel, the URL policy by reason and action — and the stream
+continues; `block` terminates the stream mid-detection through the
+assembler (`ErrCanaryDetected` / `ErrExfilBlocked`): the detection chunk
+and everything after it are suppressed, while bytes of the construct
+forwarded in earlier chunks (up to the guard's withheld tail) cannot be
+recalled; `strip` records the detection without redacting, because
+retroactive redaction of forwarded bytes is impossible (a one-time warning
+states it — an operator who needs argument content kept from the client
+uses block). Guard tails are EOF-evaluated when the last observed call
+completes and at stream end — on a stream read to scanner-done, a tail
+verdict becomes the stream's terminal error (terminal framing already
+forwarded before the verdict — a `[DONE]` or an injected gateway_error —
+precedes it, so a strict client may only see the interruption); on a
+canceled request the verdict is recorded but the client is already gone.
+See [INJECTION_DEFENSE.md](INJECTION_DEFENSE.md#response-path-controls).
+
+### Responses Endpoint Pipeline (NENYA-346)
+
+The `/v1/responses` passthrough used to copy upstream bytes to the client
+untouched — every defense above had an endpoint-shaped blind spot. With the
+responses pipeline (default ON; `governance.responses_pipeline.enabled=false`
+is the kill switch that restores the raw passthrough):
+
+- **Request side**: a `POST /v1/responses` create request gets the canary
+  marker injected into its `instructions` channel (the Responses
+  system-context field) before dispatch — the twin of the chat path's
+  trailing system message — so the response-side watcher watches a token the
+  upstream actually saw. The idempotency key binds the marker-bearing body.
+  A body that cannot carry the marker (non-object JSON, non-string
+  `instructions`) dispatches unchanged with the tripwire disarmed for that
+  request.
+- **Streaming 2xx** (`text/event-stream`): the stream relays through the
+  transforming reader with the full guard set — the text-path egress guards
+  (secret/policy filter, ExfilGuard URL policy, entropy redactor, canary
+  watcher on the `stream` channel) scan every frame inline BEFORE it is
+  forwarded, and the tool-call argument assembler feeds the dedicated
+  enforcing guards (identical A010/A020 wiring; Responses events are a
+  first-class assembler feed via `feedResponses`). Responses text deltas
+  (`response.output_text.delta` and friends — a TOP-LEVEL string `delta`)
+  are first-class guard surfaces; argument deltas are excluded from the text
+  surfaces (a mid-argument redaction would corrupt the reassembled JSON) and
+  owned by the assembler instead. A guard verdict suppresses the carrying
+  frame and terminates the stream with a Responses-shaped `event: error`
+  frame (`code`/`error_kind` = `exfil_detected` / `exfil_blocked`); bytes
+  already forwarded cannot be recalled. The upstream's own terminal events
+  (`response.completed/failed/incomplete`) classify as a clean end — no
+  gateway_error injection — and the guard's withheld tail drains after the
+  complete terminal as a typed event frame (the raw-terminal drain that
+  composes ahead of the converted terminal is reserved for the converting
+  transformer path, where the terminal is one frame).
+- **Buffered 2xx**: the JSON body's Responses output surfaces — message
+  `content[]` parts (`output_text` text, refusal), `function_call`
+  `arguments`, reasoning `summary[]` text — are scanned wholesale (strip
+  rewrites in place, block replaces the reply with `403
+  error_kind=exfil_blocked`; canary block replaces it with `403
+  exfil_detected`). Unrewritten bodies are forwarded byte-verbatim; a
+  rewrite re-encodes the parsed body. A non-JSON body gets the shape-agnostic
+  raw-byte canary scan only. Bodies beyond the request-side body limit are
+  refused rather than scanned unbounded; non-2xx error bodies pass through
+  unscanned (their fidelity is diagnostic; model text lives in 2xx
+  payloads).
+
+Out of scope for this phase, deliberately: the advisory egress screen (LLM
+judgment) does not run on this endpoint — the deterministic defenses do;
+`function_call_output` items are tool output (untrusted content), not model
+text, matching the chat walker's treatment of tool results; the buffered
+scan caps at the request-side body limit (a larger response is refused, not
+streamed past the guards).
+
+### Content Policy on Non-Chat Endpoints (NENYA-352)
+
+The deterministic security subset (gw.MCPSecurityChain — the same fail-closed
+redact/entropy/injection interceptors the MCP loop's re-scan uses, escalation
+disabled, nil chain fails open) also covers the non-chat endpoints' text
+surfaces: `/v1/embeddings` scans the input string/array BEFORE the token
+estimate (the TPM bucket charges the dispatched text); the JSON extension
+endpoints (`/v1/audio/speech`, `/v1/moderations`, `/v1/rerank`) scan their
+text fields (input, prompt, query, documents — arrays per element);
+`/v1/audio/transcriptions` and `/v1/files` uploads scan multipart form
+fields and text-decodable file parts (valid UTF-8, no NUL — batch JSONL,
+plain text), with binary parts passing through byte-exact and the original
+part Content-Type preserved on re-emission. Strict faults render 503,
+injection rejections 403, and re-marshal failures fail closed (500) — a
+policy-rewritten body never dispatches in the clear. `/v1/batches` create
+references an uploaded file id (content scanned at upload; no text surface).
+Files/batches remain passthrough for ids (NENYA-189). Recorded gaps:
+binary content is never decoded (documented skip), and embeddings'
+tokenized int-array inputs have no text surface.
+
+### Tool-Capability Egress Policy (NENYA-353)
+
+The response-side guards (ExfilGuard, canary, stream filter) watch what
+flows BACK through the gateway; they cannot see a model copying sensitive
+values into a networked tool's arguments — that traffic leaves from the
+tool executor and never returns through Nenya. The tool-capability egress
+policy closes the request side of that channel: when the interceptor chain
+marked a request sensitive (the redaction interceptor matched a secret
+pattern — `SecretsRedacted` — or the entropy interceptor redacted
+high-entropy spans), the policy acts on the request's NETWORKED tool
+declarations (tools that move data off-box: web search/fetch, HTTP
+request tools, mail/chat relays) classified by NAME against globs
+(`governance.tool_egress.networked_patterns`, `mcp.MatchesToolPattern`
+semantics — the same matcher as the per-server tool policy; empty uses
+built-in conservative defaults, a non-empty list replaces them). The
+policy runs on the chat dispatch path (both wire routes share
+`chainChat`) after the content pipeline — the only point where the
+sensitivity signal exists — and before dispatch, covering client-declared
+and gateway-injected (MCP) tools alike, and BEFORE the token recount so a
+strip shrinks the payload the pre-dispatch guards judge. Actions:
+`log` (default — warn + `nenya_tool_egress_events_total{action}`, zero
+behavior change), `strip` (remove the networked declarations and a
+`tool_choice` naming one — an emptied list deletes the `tools` field and
+any `tool_choice` with it, since a choice without declarations is a
+guaranteed upstream 400; prune the names from the injected-MCP
+bookkeeping so the loop's execution gate answers a model-initiated call
+to a stripped tool with the structured `[unavailable tool]` refusal —
+the NENYA-162 machinery — rather than dispatching it; the injected names
+were already advertised in the gateway-authored MCP system prompt, so
+the refusal, not the declaration's absence, is what closes the
+capability; `nenya_tool_egress_tools_stripped_total`),
+`block` (403 `error_kind=exfil_blocked`). `governance.tool_egress.enabled`
+is the kill switch (default ON — inert at the default action). Recorded
+boundary: `/v1/responses` is not covered — its pipeline (NENYA-346) does
+not run the interceptor chain, so it has no sensitivity signal to key on.
 
 ## Cost Model (Peak/Off-Peak & Cached Input)
 

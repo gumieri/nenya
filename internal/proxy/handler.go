@@ -182,6 +182,7 @@ func (p *Proxy) resolveRoute(path string) routeHandler {
 		{true, "/v1/moderations", p.chainModerations},
 		{true, "/v1/rerank", p.chainRerank},
 		{true, "/v1/a2a", p.chainA2A},
+		{false, "/v1/pipeline/preview", p.chainPipelinePreview},
 	}
 
 	for _, e := range handlers {

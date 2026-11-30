@@ -17,39 +17,85 @@ func (r *SSETransformingReader) applyStreamFilters(parsed map[string]interface{}
 	if parsed == nil {
 		return parsed, false
 	}
-	mutated := false
+	// NENYA-344: the tool-argument assembler observes the raw chunk first,
+	// so the registered observer (and the Phase 020 guard observers) sees
+	// reassembled tool-call content; the later stages themselves still see
+	// the raw chunk. It never mutates.
+	if r.toolArgs != nil {
+		r.toolArgs.FeedParsed(parsed)
+	}
+	// NENYA-345: an enforcing guard observer's verdict terminates the
+	// stream through the existing blocked machinery (anyFilterBlocked /
+	// blockedStreamError) — the chunk that carried the detection is not
+	// forwarded.
+	if r.toolArgs != nil && r.toolArgs.Blocked() {
+		return nil, false
+	}
+	out, mutated, blocked := r.applyEgressGuards(parsed)
+	if blocked {
+		return nil, false
+	}
+	if r.streamEntropyFilter != nil {
+		var changed bool
+		out, changed = applyEntropyFilter(out, r.streamEntropyFilter)
+		mutated = mutated || changed
+	}
+	return out, mutated
+}
 
+// applyEgressGuards runs the terminating egress guards — the secret/policy
+// stream filter, the ExfilGuard URL policy, and the canary tripwire — over
+// one parsed chunk in pipeline order. blocked reports a guard that
+// terminated the stream (the returned chunk is nil); mutated reports
+// in-place rewrites.
+func (r *SSETransformingReader) applyEgressGuards(parsed map[string]interface{}) (out map[string]interface{}, mutated bool, blocked bool) {
+	out = parsed
+	// NENYA-351: the invisible-text guard runs FIRST — stripping hidden
+	// characters normalizes the surfaces the later guards match against
+	// (an invisible-obfuscated secret or canary echo becomes detectable).
+	if r.invisibleGuard != nil {
+		var changed bool
+		out, changed = applyInvisibleStripStage(out, r.invisibleGuard)
+		mutated = mutated || changed
+	}
 	if r.streamFilter != nil && !r.streamFilter.IsBlocked() {
 		var action FilterAction
-		parsed, action = applyStreamFilter(parsed, r.streamFilter)
+		out, action = applyStreamFilter(out, r.streamFilter)
 		if r.streamFilter.IsBlocked() {
-			return nil, false
+			return nil, false, true
 		}
 		mutated = mutated || action == ActionRedact
 	}
 	if r.exfilGuard != nil && !r.exfilGuard.IsBlocked() {
-		out, changed, blocked := r.applyExfilStage(parsed)
-		if blocked {
-			return nil, false
+		guarded, changed, exfilBlocked := r.applyExfilStage(out)
+		if exfilBlocked {
+			return nil, false, true
 		}
-		parsed = out
+		out = guarded
 		mutated = mutated || changed
 	}
-
-	if r.canaryWatcher != nil && !r.canaryWatcher.IsBlocked() {
-		parsed = applyCanaryWatcher(parsed, r.canaryWatcher)
-		if r.canaryWatcher.IsBlocked() {
-			return nil, false
-		}
+	// NENYA-357/C030: the streamed tool-call argument restorer runs after
+	// the text guards — argument deltas are NOT text-guard surfaces (the
+	// assembler observes them separately); the restorer rewrites the
+	// argument fields in place. Completion markers flush the key's held
+	// tail into argsRestoreTails, which the terminal composition drains
+	// as synthesized args-delta frames ahead of the completion chunk.
+	argsChanged := r.applyArgsRestoreStage(out)
+	mutated = mutated || argsChanged
+	out, canaryBlocked := r.applyCanaryStage(out)
+	if canaryBlocked {
+		return nil, false, true
 	}
-
-	if r.streamEntropyFilter != nil {
-		var changed bool
-		parsed, changed = applyEntropyFilter(parsed, r.streamEntropyFilter)
-		mutated = mutated || changed
+	// NENYA-366: the package-hallucination advisory observes LAST — it
+	// never mutates or blocks, so its position cannot affect the other
+	// guards' outcomes; every model-text surface is observed.
+	if r.packageAdvisory != nil {
+		forEachFilterableTextPart(out, func(content string) (string, FilterAction) {
+			r.packageAdvisory.ObserveText(content)
+			return content, ActionPass
+		})
 	}
-
-	return parsed, mutated
+	return out, mutated, false
 }
 
 // applyStreamFilter runs the secret/policy filter over one SSE chunk,
@@ -76,16 +122,19 @@ func applyStreamFilter(parsed map[string]interface{}, filter *StreamFilter) (map
 }
 
 // anyFilterBlocked reports whether a stream-side filter has terminated
-// the stream.
+// the stream — the text-path guards, or the Phase 020 enforcing guard
+// observer on the reassembled tool-call arguments.
 func (r *SSETransformingReader) anyFilterBlocked() bool {
 	return (r.streamFilter != nil && r.streamFilter.IsBlocked()) ||
 		(r.exfilGuard != nil && r.exfilGuard.IsBlocked()) ||
-		(r.canaryWatcher != nil && r.canaryWatcher.IsBlocked())
+		(r.canaryWatcher != nil && r.canaryWatcher.IsBlocked()) ||
+		(r.toolArgs != nil && r.toolArgs.Blocked())
 }
 
 // blockedStreamError returns the specific error for whichever filter
 // terminated the stream (canary tripwire takes precedence, then the
-// exfil guard; all wrap as stream-block errors for generic handling).
+// exfil guard, then the tool-args guard observer; all wrap as stream-block
+// errors for generic handling).
 func (r *SSETransformingReader) blockedStreamError() error {
 	if r.canaryWatcher != nil && r.canaryWatcher.IsBlocked() {
 		return ErrCanaryDetected
@@ -93,12 +142,72 @@ func (r *SSETransformingReader) blockedStreamError() error {
 	if r.exfilGuard != nil && r.exfilGuard.IsBlocked() {
 		return ErrExfilBlocked
 	}
+	if r.toolArgs != nil && r.toolArgs.Blocked() {
+		return r.toolArgs.BlockedError()
+	}
 	return ErrStreamBlocked
+}
+
+// applyInvisibleStripStage runs the outbound invisible-text guard over
+// every model-text surface of one parsed chunk (NENYA-351). Strip mode
+// rewrites the surfaces; log mode counts only — and must NOT mark the
+// chunk mutated: `mutated` forces a whole-chunk re-encode (map-order +
+// float64 round-trip wire mutation) that would contradict the count-only
+// contract. The guard never blocks.
+func applyInvisibleStripStage(parsed map[string]interface{}, guard *InvisibleGuard) (map[string]interface{}, bool) {
+	mutated := false
+	forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
+		stripped, n := guard.Apply(content)
+		if n > 0 && stripped != content {
+			mutated = true
+			return stripped, ActionPass
+		}
+		return content, ActionPass
+	})
+	return parsed, mutated
 }
 
 // applyCanaryWatcher scans every model-text surface of one SSE chunk for
 // the request canary (AUD-04: including Gemini-native parts). A block
 // verdict nils the chunk so the reader raises ErrCanaryDetected.
+// applyArgsRestoreStage runs the streamed tool-call argument restorer
+// over one parsed chunk (NENYA-357/C030): argument-delta fields rewrite in
+// place, the wire shape is recorded on first sight, and completion
+// markers flush the key's held tail into argsRestoreTails for the
+// terminal composition. Returns whether any field changed.
+// SYNTH-PASS GUARD: the synthesized tail frames re-enter this pipeline
+// through transformSSEData; their content is already-restored text and
+// must not re-hold (it would re-stash its own tail forever).
+func (r *SSETransformingReader) applyArgsRestoreStage(parsed map[string]interface{}) bool {
+	if r.argsRestore == nil || r.argsRestoreSynthPass {
+		return false
+	}
+	argsChanged, completedKeys := argsRestoreChunk(r.argsRestore, parsed)
+	if r.argsRestoreShape == "" {
+		r.argsRestoreShape = argsShapeOf(parsed)
+	}
+	for _, key := range completedKeys {
+		if tail, ok := r.argsRestore.FlushKey(key); ok && tail != "" {
+			if r.argsRestoreTails == nil {
+				r.argsRestoreTails = make(map[string]string)
+			}
+			r.argsRestoreTails[key] = tail
+		}
+	}
+	return argsChanged
+}
+
+// applyCanaryStage runs the canary tripwire over one parsed chunk (a nil
+// watcher or an already-blocked watcher passes through). Returns the
+// chunk and whether the canary blocked it.
+func (r *SSETransformingReader) applyCanaryStage(parsed map[string]interface{}) (map[string]interface{}, bool) {
+	if r.canaryWatcher == nil || r.canaryWatcher.IsBlocked() {
+		return parsed, false
+	}
+	out := applyCanaryWatcher(parsed, r.canaryWatcher)
+	return out, r.canaryWatcher.IsBlocked()
+}
+
 func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) map[string]interface{} {
 	blocked, _ := forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
 		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {
@@ -440,14 +549,47 @@ func (r *SSETransformingReader) applyToolCallNormalization(transformed []byte, s
 	return transformed
 }
 
+// noteAndAssembleBareJSON updates the Responses-format evidence flags
+// (NENYA-346) and the tool-args assembler (NENYA-344) from one parsed
+// bare-JSON line. Returns false when the assembler raised a block verdict —
+// the line is suppressed and the Read loop terminates the stream.
+func (r *SSETransformingReader) noteAndAssembleBareJSON(parsed map[string]interface{}) bool {
+	r.noteRawResponsesState(parsed)
+	if r.toolArgs == nil {
+		return true
+	}
+	r.toolArgs.FeedParsed(parsed)
+	return !r.toolArgs.Blocked()
+}
+
 // transformNonSSELine handles bare-JSON lines (the sseDataLine convention:
 // some upstreams emit raw JSON bodies under text/event-stream). The
 // private-event filter applies here too (NENYA-174).
 func (r *SSETransformingReader) transformNonSSELine(line []byte) []byte {
-	if r.dropPrivateEvents {
-		if parsed := r.tryParseJSON(line); isPrivateSSEType(parsed) {
+	// NENYA-344: bare-JSON lines carry the same tool-call argument shapes;
+	// the assembler observes them too (the egress guards themselves remain
+	// scoped to data:-framed lines — a pre-existing gap documented in the
+	// egress coverage docs). Quiet parse: malformed non-data lines are
+	// noise, not protocol violations.
+	// NENYA-346: the Responses-format evidence flags update from this
+	// shape too — a bare-JSON-only stream is still Responses-format to its
+	// client, so the injected-terminal routing must classify it the same
+	// way (the drain branches are no-ops here: the guards never hold bare-
+	// JSON bytes, so there is no tail to drain).
+	// One quiet parse shared by the evidence flags, the assembler, and the
+	// private-event filter (NENYA-346/NENYA-344/NENYA-174);
+	// isPrivateSSEType(nil) is false, so a non-JSON line is inert here.
+	parsed := r.tryParseJSONQuiet(line)
+	if parsed != nil {
+		if !r.noteAndAssembleBareJSON(parsed) {
+			// NENYA-345: a tool-args guard verdict suppresses this line;
+			// the Read loop's anyFilterBlocked check then terminates the
+			// stream.
 			return nil
 		}
+	}
+	if r.dropPrivateEvents && isPrivateSSEType(parsed) {
+		return nil
 	}
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {

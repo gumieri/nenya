@@ -24,6 +24,7 @@ import (
 	"github.com/nenya/internal/local"
 	"github.com/nenya/internal/mcp"
 	"github.com/nenya/internal/pipeline"
+	"github.com/nenya/internal/pseudonym"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/security"
 	"github.com/nenya/internal/tiktoken"
@@ -83,7 +84,24 @@ type NenyaGateway struct {
 	SecretPatterns     []*regexp.Regexp
 	BlockedPatterns    []*regexp.Regexp
 	EntropyFilter      *pipeline.EntropyFilter
-	Stats              *infra.UsageTracker
+	// PseudonymTable/PseudonymSalt/PseudonymRestoreMap carry the
+	// reversible pseudonymization state (NENYA-357); all nil/empty when
+	// governance.pseudonym is disabled. The table and salt feed the
+	// request-side interceptor; the restore map is DERIVED from them (the
+	// pseudonym -> canonical-term map the response path arms the egress
+	// guard's hold-back with) — the mapping is never persisted, never
+	// logged, and shares the salt's lifetime (a rotated salt derives a
+	// disjoint pseudonym space).
+	PseudonymTable      *pseudonym.Table
+	PseudonymSalt       []byte
+	PseudonymRestoreMap map[string]string
+	// RedactionAudit receives structure-only redaction events for the
+	// tamper-evident audit log (NENYA-362); nil when disabled. The
+	// concrete writer is opened once by the process entrypoint and
+	// carried across reloads — the file handle and chain state outlive
+	// any single configuration.
+	RedactionAudit pipeline.RedactionAuditSink
+	Stats          *infra.UsageTracker
 	// Calibration learns per-model cl100k drift ratios from real upstream
 	// usage (NENYA-135); nil means the loop is disabled and estimates are
 	// raw cl100k. Nil-safe methods everywhere.
@@ -250,10 +268,13 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	})
 
 	secretPatterns, blockedPatterns := compilePatterns(cfg, logger)
+	secretPatterns = append(secretPatterns, compileSecretValuePatterns(secrets, logger)...)
 	entropyFilter := createEntropyFilter(cfg, logger)
+	pseudonymTable, pseudonymSalt, pseudonymRestoreMap := buildPseudonymState(cfg)
 
 	gw := buildGateway(cfg, secrets, secureClient, ollamaClient, providers,
-		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics)
+		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
+		pseudonymTable, pseudonymSalt, pseudonymRestoreMap)
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -538,6 +559,28 @@ func generateAutoAgents(cfg *config.Config, catalog *discovery.ModelCatalog, pro
 // Pattern order matters: patterns are applied in config order, and the first
 // matching pattern wins for redaction label assignment. Place more specific
 // patterns before more general ones to ensure correct label attribution.
+// compileSecretValuePatterns compiles the secrets.secret_values literal
+// list (NENYA-350) into exact-match patterns: regexp.QuoteMeta makes
+// every metacharacter inert, so the value matches VERBATIM and nothing
+// else. Values below the validation minimum are skipped with a warning
+// naming the index (validation rejects them at load; the skip keeps
+// direct-construction callers safe). Values are never logged.
+func compileSecretValuePatterns(secrets *config.SecretsConfig, logger *slog.Logger) []*regexp.Regexp {
+	if secrets == nil || len(secrets.SecretValues) == 0 {
+		return nil
+	}
+	patterns := make([]*regexp.Regexp, 0, len(secrets.SecretValues))
+	for i, value := range secrets.SecretValues {
+		if len(value) < config.MinSecretValueLength {
+			logger.Warn("skipping short secret_values entry", "index", i)
+			continue
+		}
+		patterns = append(patterns, regexp.MustCompile(regexp.QuoteMeta(value)))
+	}
+	logger.Info("compiled literal secret-value patterns", "count", len(patterns))
+	return patterns
+}
+
 func compilePatterns(cfg config.Config, logger *slog.Logger) ([]*regexp.Regexp, []*regexp.Regexp) {
 	var secretPatterns []*regexp.Regexp
 	if cfg.Bouncer.Enabled != nil && *cfg.Bouncer.Enabled && len(cfg.Bouncer.RedactPatterns) > 0 {
@@ -580,7 +623,30 @@ func createEntropyFilter(cfg config.Config, logger *slog.Logger) *pipeline.Entro
 	return entropyFilter
 }
 
-func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics) *NenyaGateway {
+// buildPseudonymState derives the reversible-pseudonymization state from
+// the config (NENYA-357): nil/empty when disabled (the default), else the
+// declared-term table, the salt, and the DERIVED restore map (the C020
+// mapping-store answer — the mapping is a pure function of the salt and
+// the table, never persisted anywhere).
+func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[string]string) {
+	p := cfg.Governance.Pseudonym
+	if !cfg.Governance.EffectivePseudonymEnabled() || p == nil {
+		return nil, nil, nil
+	}
+	terms := make([]pseudonym.Term, 0, len(p.Terms))
+	for _, t := range p.Terms {
+		terms = append(terms, pseudonym.Term{Value: t.Value, Kind: pseudonym.Kind(t.Kind)})
+	}
+	// C040: the identity layer derives structural alias terms (separator
+	// forms, domain SLDs, name tokens) resolving to their parent's
+	// canonical value — always on for the production wiring.
+	terms = pseudonym.ExpandIdentities(terms)
+	table := pseudonym.NewTable(terms)
+	salt := []byte(p.Salt)
+	return table, salt, pseudonym.DeriveMapping(table, salt).Entries()
+}
+
+func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string) *NenyaGateway {
 	var rpm, tpm int
 	if cfg.Governance.RatelimitMaxRPM != nil {
 		rpm = *cfg.Governance.RatelimitMaxRPM
@@ -603,41 +669,44 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	}
 
 	gw := &NenyaGateway{
-		Config:             cfg,
-		Client:             secureClient,
-		OllamaClient:       ollamaClient,
-		Secrets:            secrets,
-		Providers:          providers,
-		RateLimiter:        infra.NewRateLimiter(rpm, tpm),
-		ConcurrencyLimiter: infra.NewConcurrencyLimiter(),
-		KeyUsage:           auth.NewKeyUsageTracker(nil),
-		SecretPatterns:     secretPatterns,
-		BlockedPatterns:    blockedPatterns,
-		EntropyFilter:      entropyFilter,
-		Stats:              infra.NewUsageTracker(),
-		Metrics:            nil,
-		Logger:             logger,
-		AgentState:         nil,
-		ThoughtSigCache:    infra.NewThoughtSignatureCache(1000, 30*time.Minute),
-		WindowSummaries:    pipeline.NewSummaryCache(windowSummaryCacheSize(cfg)),
-		WindowHeads:        pipeline.NewWindowHeadCache(windowSummaryCacheSize(cfg)),
-		TfidfSelections:    pipeline.NewTfidfSelectionCache(pipeline.DefaultTfidfSelectionCacheSize),
-		ResponseCache:      newResponseCache(cfg, logger, metrics, ollamaClient),
-		Embedder:           nil,
-		MCPClients:         mcpClients,
-		MCPToolIndex:       mcp.NewToolRegistry(),
-		mcpUnavailable:     mcpUnavailable,
-		ModelCatalog:       mergedCatalog,
-		HealthRegistry:     healthRegistry,
-		LatencyTracker:     infra.NewLatencyTracker(),
-		CacheState:         infra.NewCacheStateTracker(),
-		CostTracker:        infra.NewCostTracker(),
-		Calibration:        newCalibrationTracker(&cfg),
-		BillingTracker:     billing.NewBillingTracker(logger, metrics),
-		QuotaFetcher:       billing.NewQuotaFetcher(logger, secureClient),
-		SecureMem:          sm,
-		ClientTokenRef:     clientTokenRef,
-		ProviderKeyTokens:  providerKeyTokens,
+		Config:              cfg,
+		Client:              secureClient,
+		OllamaClient:        ollamaClient,
+		Secrets:             secrets,
+		Providers:           providers,
+		RateLimiter:         infra.NewRateLimiter(rpm, tpm),
+		ConcurrencyLimiter:  infra.NewConcurrencyLimiter(),
+		KeyUsage:            auth.NewKeyUsageTracker(nil),
+		SecretPatterns:      secretPatterns,
+		BlockedPatterns:     blockedPatterns,
+		EntropyFilter:       entropyFilter,
+		PseudonymTable:      pseudonymTable,
+		PseudonymSalt:       pseudonymSalt,
+		PseudonymRestoreMap: pseudonymRestoreMap,
+		Stats:               infra.NewUsageTracker(),
+		Metrics:             nil,
+		Logger:              logger,
+		AgentState:          nil,
+		ThoughtSigCache:     infra.NewThoughtSignatureCache(1000, 30*time.Minute),
+		WindowSummaries:     pipeline.NewSummaryCache(windowSummaryCacheSize(cfg)),
+		WindowHeads:         pipeline.NewWindowHeadCache(windowSummaryCacheSize(cfg)),
+		TfidfSelections:     pipeline.NewTfidfSelectionCache(pipeline.DefaultTfidfSelectionCacheSize),
+		ResponseCache:       newResponseCache(cfg, logger, metrics, ollamaClient),
+		Embedder:            nil,
+		MCPClients:          mcpClients,
+		MCPToolIndex:        mcp.NewToolRegistry(),
+		mcpUnavailable:      mcpUnavailable,
+		ModelCatalog:        mergedCatalog,
+		HealthRegistry:      healthRegistry,
+		LatencyTracker:      infra.NewLatencyTracker(),
+		CacheState:          infra.NewCacheStateTracker(),
+		CostTracker:         infra.NewCostTracker(),
+		Calibration:         newCalibrationTracker(&cfg),
+		BillingTracker:      billing.NewBillingTracker(logger, metrics),
+		QuotaFetcher:        billing.NewQuotaFetcher(logger, secureClient),
+		SecureMem:           sm,
+		ClientTokenRef:      clientTokenRef,
+		ProviderKeyTokens:   providerKeyTokens,
 	}
 	gw.AgentState = routing.NewAgentStateWithConfig(logger, metrics, &cfg.Governance, cfg.Agents)
 	gw.SessionRouter = gw.AgentState.SessionRouter
@@ -1321,6 +1390,9 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// frozen head rather than re-freezing once.
 	newGW.WindowHeads = g.WindowHeads
 	newGW.BillingTracker = g.BillingTracker
+	// The audit writer outlives configs: reloads must never fork the
+	// hash chain by reopening the file (NENYA-362).
+	newGW.RedactionAudit = g.RedactionAudit
 	// AUD-08 (NENYA-216): start the quota poller only AFTER the tracker
 	// carry — the poller captures the tracker argument, so starting it
 	// earlier (via New) would wire it to the fresh, about-to-be-discarded

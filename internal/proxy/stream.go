@@ -753,13 +753,56 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 	transformingReader.SetLogger(gw.Logger)
 
 	p.setupStreamFilterIfEnabled(gw, transformingReader)
-	if guard := exfilGuardFor(gw, o.agentName); guard != nil {
+	// NENYA-351: the outbound invisible-text guard (log or strip, opt-in).
+	if gw.Config.Governance.EffectiveInvisibleTextEnabled() {
+		transformingReader.SetInvisibleGuard(stream.NewInvisibleGuard(
+			gw.Config.Governance.EffectiveInvisibleTextAction() == config.InvisibleActionStrip,
+			gw.Config.Governance.EffectiveInvisibleTextSet() == config.InvisibleSetExtended,
+			gw.Metrics))
+	}
+	if guard := pseudonymRestoreGuardFor(gw, o.agentName); guard != nil {
 		transformingReader.SetExfilGuard(guard)
+	}
+	// NENYA-357/C030: the streamed tool-call argument restorer — the wire
+	// carries restored argument bytes so the executing client never sees
+	// pseudonym values (the egress guard's text-path restore does not
+	// reach argument deltas).
+	if len(gw.PseudonymRestoreMap) > 0 {
+		transformingReader.SetArgsRestorer(stream.NewArgsRestorer(gw.PseudonymRestoreMap))
+	}
+	// NENYA-366: the package-hallucination advisory (observe-only,
+	// opt-in) — install instructions in model output are surfaced.
+	if gw.Config.Governance.EffectivePackageAdvisoryEnabled() {
+		transformingReader.SetPackageAdvisory(packageAdvisoryFor(gw, o.agentName))
 	}
 	if o.canary.Token != "" {
 		transformingReader.SetCanaryWatcher(stream.NewCanaryWatcher(o.canary.Token, o.canary.Action, "stream", gw.Metrics, gw.Logger.With("agent", o.agentName)))
 	}
 	p.setupStreamEntropyFilterIfEnabled(gw, transformingReader)
+	// NENYA-344 (Module A Phase 010): the always-on tool-argument assembler
+	// reassembles streamed tool-call names and arguments across chunks so
+	// the guard phases can observe them; it observes only. Bounds: the
+	// hold-back default covers the longest exact-substring token the
+	// stream guards match (the canary marker), the per-call cap aligns
+	// with mcp.DefaultMaxArgBytes when the MCP guard is not materialized
+	// (clamped under the 8 MiB stream total, which is enforced on every
+	// append), and at most DefaultToolArgsMaxCalls calls accumulate
+	// concurrently — see stream.ToolCallAssembler. The Phase 010 observer
+	// logs completion activity (names and byte counts, never content).
+	// NENYA-345 (Phase 020): the enforcing guard observer (dedicated
+	// ExfilGuard + canary watcher on the tool-args channel, same effective
+	// config as their text-path counterparts) joins the fan-out when
+	// enabled; its block verdict terminates the stream through the
+	// assembler.
+	assembler := stream.NewToolCallAssembler(stream.DefaultToolArgsHoldBytes, toolArgsMaxBytes(gw), stream.DefaultToolArgsTotalBytes, stream.DefaultToolArgsMaxCalls)
+	activity := &toolArgsLogObserver{logger: gw.Logger.With("agent", o.agentName, "provider", o.target.Provider, "model", o.target.Model), fragLens: map[string]int{}}
+	guards := toolArgsGuards(assembler, gw, o)
+	if guards != nil {
+		assembler.SetObserver(&toolArgsFanOut{activity: activity, guards: guards})
+	} else {
+		assembler.SetObserver(activity)
+	}
+	transformingReader.SetToolArgsAssembler(assembler)
 	contentBuilder := p.setupContentBuilderIfNeeded(gw, o.agentName, transformingReader)
 
 	if stallR != nil {

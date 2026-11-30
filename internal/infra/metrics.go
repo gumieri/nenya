@@ -38,6 +38,11 @@ type Metrics struct {
 
 	redactions  atomic.Uint64
 	compactions atomic.Uint64
+	// pseudonymTermsPatched/Restored count the reversible pseudonymizer's
+	// accounting (NENYA-357): declared-term substitutions on request text
+	// and pseudonym restorations on response text.
+	pseudonymTermsPatched atomic.Uint64
+	pseudonymRestored     atomic.Uint64
 	// tfidfRescues counts content blocks rescued by the advisory TF-IDF
 	// rerank judgment (strengthen-only keeps).
 	tfidfRescues atomic.Uint64
@@ -85,6 +90,33 @@ type Metrics struct {
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
+	// toolEgressEvents counts tool-egress policy firings by action
+	// (log|strip|block) — NENYA-353.
+	toolEgressEvents sync.Map
+	// toolEgressStripped counts networked tool declarations removed from
+	// dispatches by the strip action.
+	toolEgressStripped atomic.Uint64
+	// invisibleTextEvents counts invisible-text guard firings by action
+	// (log|strip) — NENYA-351.
+	invisibleTextEvents sync.Map
+	// invisibleTextChars counts invisible characters removed (strip) or
+	// detected (log) in model output.
+	invisibleTextChars atomic.Uint64
+	// redactionAuditEvents counts redaction-audit outcomes (label map:
+	// written|failed) — NENYA-362.
+	redactionAuditEvents sync.Map
+	// dispatchVerifyEvents counts dispatch-verification matches by
+	// action (log|redact|block) — NENYA-363.
+	dispatchVerifyEvents sync.Map
+	// pipelinePreviewEvents counts pipeline preview outcomes
+	// (ok|denied|error) — NENYA-364.
+	pipelinePreviewEvents sync.Map
+	// framePolicyEvents counts request-frame policy verdicts
+	// (mode×result) — NENYA-365.
+	framePolicyEvents sync.Map
+	// packageAdvisoryEvents counts advised package sightings by
+	// ecosystem — NENYA-366.
+	packageAdvisoryEvents sync.Map
 	// exfilEvents counts canary tripwire detections by egress channel.
 	exfilEvents   sync.Map
 	panics        atomic.Uint64
@@ -605,6 +637,33 @@ func (m *Metrics) writeRedactions(w io.Writer) {
 		"Total secret redactions applied by the Tier-0 filter.", m.redactions.Load())
 }
 
+// RecordPseudonymTermsPatched records n declared-term substitutions the
+// pseudonym interceptor applied to request text (NENYA-357). Nil-safe;
+// non-positive n is ignored.
+func (m *Metrics) RecordPseudonymTermsPatched(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.pseudonymTermsPatched.Add(uint64(n))
+}
+
+// RecordPseudonymRestored records n pseudonym restorations applied to
+// response text (NENYA-357). Nil-safe; non-positive n is ignored.
+func (m *Metrics) RecordPseudonymRestored(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.pseudonymRestored.Add(uint64(n))
+}
+
+// writePseudonym emits the pseudonymizer counter family (NENYA-357).
+func (m *Metrics) writePseudonym(w io.Writer) {
+	m.writeCounterAtomic(w, "nenya_pseudonym_terms_patched_total",
+		"Declared-term substitutions applied to request text by the pseudonymizer.", m.pseudonymTermsPatched.Load())
+	m.writeCounterAtomic(w, "nenya_pseudonym_restored_total",
+		"Pseudonyms restored to declared terms on response text.", m.pseudonymRestored.Load())
+}
+
 // writeExfilEvents emits the canary tripwire counter.
 func (m *Metrics) writeExfilEvents(w io.Writer) {
 	m.writeCounterMap(w, "nenya_exfil_events_total",
@@ -625,6 +684,119 @@ func (m *Metrics) RecordExfilEvent(channel string) {
 func (m *Metrics) writeExfilDetections(w io.Writer) {
 	m.writeCounterMap(w, "nenya_exfil_detections_total",
 		"Egress violations by reason (deterministic URL-policy reasons or llm_screen) and applied action.", &m.exfilDetections)
+}
+
+// RecordToolEgressEvent records one tool-egress policy firing with its
+// action (log|strip|block) — NENYA-353. Nil-safe.
+func (m *Metrics) RecordToolEgressEvent(action string) {
+	if m == nil || action == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.toolEgressEvents, map[string]string{"action": action})
+	e.value.Add(1)
+}
+
+// RecordToolEgressStripped records n networked tool declarations removed
+// from a dispatch by the strip action — NENYA-353. Nil-safe.
+func (m *Metrics) RecordToolEgressStripped(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.toolEgressStripped.Add(uint64(n))
+}
+
+// RecordInvisibleText records one invisible-text guard firing (an event
+// counter by action) plus the number of characters it removed —
+// NENYA-351. Nil-safe.
+func (m *Metrics) RecordInvisibleText(action string, chars int) {
+	if m == nil || action == "" || chars <= 0 {
+		return
+	}
+	e := getOrCreateEntry(&m.invisibleTextEvents, map[string]string{"action": action})
+	e.value.Add(1)
+	m.invisibleTextChars.Add(uint64(chars))
+}
+
+// writeInvisibleText emits the invisible-text guard counters.
+func (m *Metrics) writeInvisibleText(w io.Writer) {
+	m.writeCounterMap(w, "nenya_invisible_text_total",
+		"Invisible-text guard firings by action (log|strip).", &m.invisibleTextEvents)
+	m.writeCounterAtomic(w, "nenya_invisible_text_chars_total",
+		"Invisible characters removed (strip) or detected (log) in model output.", m.invisibleTextChars.Load())
+}
+
+// RecordRedactionAudit records one redaction-audit outcome — written or
+// failed (NENYA-362). Nil-safe.
+func (m *Metrics) RecordRedactionAudit(outcome string) {
+	if m == nil || outcome == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.redactionAuditEvents, map[string]string{"outcome": outcome})
+	e.value.Add(1)
+}
+
+// RecordDispatchVerify records one dispatch-verification match by
+// action (log|redact|block) — NENYA-363. Nil-safe.
+func (m *Metrics) RecordDispatchVerify(action string) {
+	if m == nil || action == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.dispatchVerifyEvents, map[string]string{"action": action})
+	e.value.Add(1)
+}
+
+// RecordPipelinePreview records one pipeline-preview outcome
+// (ok|denied|error) — NENYA-364. Nil-safe.
+func (m *Metrics) RecordPipelinePreview(outcome string) {
+	if m == nil || outcome == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.pipelinePreviewEvents, map[string]string{"outcome": outcome})
+	e.value.Add(1)
+}
+
+// writePrivacyWaveCounters emits the privacy-wave counter families
+// (NENYA-351/362/363/364/365/366) — extracted so WritePrometheus stays
+// under the statement gate.
+func (m *Metrics) writePrivacyWaveCounters(w io.Writer) {
+	m.writeCounterMap(w, "nenya_redaction_audit_entries_total",
+		"Redaction audit entries by outcome (written|failed).", &m.redactionAuditEvents)
+	m.writeCounterMap(w, "nenya_dispatch_verify_total",
+		"Dispatch verification verdicts by action (log|redact|block) — one per verification pass with at least one match.", &m.dispatchVerifyEvents)
+	m.writeCounterMap(w, "nenya_pipeline_preview_total",
+		"Pipeline preview outcomes (ok|denied|error).", &m.pipelinePreviewEvents)
+	m.writeCounterMap(w, "nenya_request_frame_policy_total",
+		"Request-frame policy actions (strip|block) — audit mode changes nothing.", &m.framePolicyEvents)
+	m.writeCounterMap(w, "nenya_package_advisory_total",
+		"Advised package-install sightings by ecosystem (hallucination-risk surface).", &m.packageAdvisoryEvents)
+}
+
+// RecordFramePolicy records one request-frame policy verdict — the
+// mode and the action taken (strip|block) — NENYA-365. Nil-safe.
+func (m *Metrics) RecordFramePolicy(action string) {
+	if m == nil || action == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.framePolicyEvents, map[string]string{"action": action})
+	e.value.Add(1)
+}
+
+// RecordPackageAdvisory records one advised package sighting by
+// ecosystem — NENYA-366. Nil-safe.
+func (m *Metrics) RecordPackageAdvisory(ecosystem string) {
+	if m == nil || ecosystem == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.packageAdvisoryEvents, map[string]string{"ecosystem": ecosystem})
+	e.value.Add(1)
+}
+
+// writeToolEgress emits the tool-egress policy counters.
+func (m *Metrics) writeToolEgress(w io.Writer) {
+	m.writeCounterMap(w, "nenya_tool_egress_events_total",
+		"Tool-capability egress policy firings by applied action (log|strip|block).", &m.toolEgressEvents)
+	m.writeCounterAtomic(w, "nenya_tool_egress_tools_stripped_total",
+		"Networked tool declarations removed from dispatches by the strip action.", m.toolEgressStripped.Load())
 }
 
 // RecordExfilDetection records an egress violation with its reason —
@@ -2077,10 +2249,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 
 	m.writeHandlerPanics(w)
 	m.writeRedactions(w)
+	m.writePseudonym(w)
 	m.writeInjectionMetrics(w)
 	m.writeJudgments(w)
 	m.writeSpotlighted(w)
 	m.writeExfilDetections(w)
+	m.writeToolEgress(w)
+	m.writeInvisibleText(w)
+	m.writePrivacyWaveCounters(w)
 	m.writeExfilEvents(w)
 	m.writePipelineMetrics(w)
 	m.writeCounterMap(w, "nenya_ratelimit_rejected_total",

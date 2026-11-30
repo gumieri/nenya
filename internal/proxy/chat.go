@@ -1373,6 +1373,16 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 		}
 		gw.Logger.Warn("content pipeline failed, proceeding with interceptor output", "err", err)
 	}
+	// NENYA-353: the tool-capability egress policy runs BEFORE the token
+	// recount so a strip shrinks the payload the guards and token
+	// accounting actually judge. Sensitive = the chain's redaction
+	// signals fired on this request (secret patterns or entropy spans);
+	// a strip also prunes the injected-MCP execution bookkeeping (the
+	// loop's gate keys on those names — NENYA-162).
+	if !p.applyToolEgressOutcome(gw, w, req, pipelineOutcome) {
+		return
+	}
+
 	// NENYA-70: the interceptor chain/trim may have shrunk the payload after
 	// the estimate was taken at request build. Pre-dispatch guards (TPM, cost)
 	// and token accounting must judge the payload that is actually dispatched,
@@ -1520,6 +1530,23 @@ func primaryTargetProvider(targets []routing.UpstreamTarget) string {
 // — and never weakens a deterministic verdict.
 func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, target routing.UpstreamTarget, agentName string, responseMap map[string]interface{}, egress bufferedEgressOpts) bool {
 	guardFired := false
+	// NENYA-351: the invisible-text guard runs FIRST — stripping hidden
+	// characters normalizes the surfaces the exfil guard and canary scan
+	// match against (detection-improving, never weakening).
+	if gw.Config.Governance.EffectiveInvisibleTextEnabled() {
+		guard := stream.NewInvisibleGuard(
+			gw.Config.Governance.EffectiveInvisibleTextAction() == config.InvisibleActionStrip,
+			gw.Config.Governance.EffectiveInvisibleTextSet() == config.InvisibleSetExtended,
+			gw.Metrics)
+		stripInvisibleTexts(guard, responseMap)
+	}
+	// NENYA-357: the buffered pseudonym restore — see
+	// restoreResponseTexts for the ordering contract.
+	if len(gw.PseudonymRestoreMap) > 0 {
+		if n := restoreResponseTexts(responseMap, gw.PseudonymRestoreMap); n > 0 {
+			gw.Metrics.RecordPseudonymRestored(n)
+		}
+	}
 	if guard := exfilGuardFor(gw, agentName); guard != nil {
 		hits := inspectResponseTexts(guard, responseMap)
 		guardFired = hits.fired
@@ -1531,6 +1558,15 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 			p.handleExfilBlock(gw, w, target.Model, hits.reason)
 			return true
 		}
+	}
+	// NENYA-366: the package-hallucination advisory (observe-only,
+	// opt-in) over the buffered body.
+	if gw.Config.Governance.EffectivePackageAdvisoryEnabled() {
+		advisory := packageAdvisoryFor(gw, agentName)
+		walkResponseText(responseMap, func(text string) string {
+			advisory.ObserveText(text)
+			return text // advisory: never mutates
+		})
 	}
 	canaryHit, terminal := p.bufferedCanaryScan(gw, w, r, target, agentName, responseMap, egress.Canary)
 	if terminal {
@@ -1704,24 +1740,43 @@ func anthropicFormatTarget(gw *gateway.NenyaGateway, providerName string) bool {
 	return false
 }
 
-func (p *Proxy) buildUpstreamRequest(gw *gateway.NenyaGateway, ctx context.Context, method, url string, body []byte, providerName, modelName, preselectedCredential string, srcHeaders http.Header) (*http.Request, error) {
+// applyAnthropicBetaHeader forwards a client Anthropic-Beta flag onto an
+// Anthropic-format dispatch (NENYA-171) — extracted from
+// buildUpstreamRequest (its second branch pushed the function over the
+// complexity gate when the NENYA-363 verification hook landed).
+func applyAnthropicBetaHeader(gw *gateway.NenyaGateway, providerName string, srcHeaders, dst http.Header) {
+	if anthropicFormatTarget(gw, providerName) {
+		if beta := srcHeaders.Get("Anthropic-Beta"); beta != "" {
+			dst.Set("Anthropic-Beta", beta)
+		}
+	}
+}
+
+// buildUpstreamRequest assembles the upstream request. NENYA-363: the
+// final body passes the dispatch verification pass first — the returned
+// body is what actually went into the request (the redact action
+// rewrites spans in place), so callers logging the body log the
+// verified bytes, not the pre-verification ones. agentName feeds the
+// audit-log identity on dispatch-surface entries ("" on utility paths
+// that have no agent).
+func (p *Proxy) buildUpstreamRequest(gw *gateway.NenyaGateway, ctx context.Context, method, url string, body []byte, providerName, modelName, agentName, preselectedCredential string, srcHeaders http.Header) (*http.Request, []byte, error) {
+	body, verifyErr := p.verifyDispatchBody(gw, agentName, modelName, body)
+	if verifyErr != nil {
+		return nil, body, verifyErr
+	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewBuffer(body))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create upstream request: %w", err)
+		return nil, body, fmt.Errorf("failed to create upstream request: %w", err)
 	}
 	if err := routing.InjectAPIKeyWithGatewayCtx(ctx, providerName, modelName, gw, req.Header, preselectedCredential); err != nil {
-		return nil, fmt.Errorf("API key injection failed: %w", err)
+		return nil, body, fmt.Errorf("API key injection failed: %w", err)
 	}
 	// Anthropic beta flags (the extended-cache-TTL class among others) are
 	// request options the upstream honors per flag: forward them only on
 	// Anthropic-format dispatches (an OpenAI-compatible endpoint would not
 	// know the header), so an explicit client cache option is not silently
 	// downgraded (NENYA-171).
-	if anthropicFormatTarget(gw, providerName) {
-		if beta := srcHeaders.Get("Anthropic-Beta"); beta != "" {
-			req.Header.Set("Anthropic-Beta", beta)
-		}
-	}
+	applyAnthropicBetaHeader(gw, providerName, srcHeaders, req.Header)
 
 	// Idempotency-Key forwarding (NENYA-165): only a provider that declares
 	// the capability is handed the key, so a provider whose API has no
@@ -1790,7 +1845,7 @@ func (p *Proxy) buildUpstreamRequest(gw *gateway.NenyaGateway, ctx context.Conte
 	// flags, tracing, and the injected auth), so a configured filter can
 	// reach every header it names.
 	applyProviderHeaderFilters(gw, providerName, req.Header)
-	return req, nil
+	return req, body, nil
 }
 
 // handleNonStreamingResponse buffers the full upstream response and returns it as a complete JSON object.

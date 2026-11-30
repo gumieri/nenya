@@ -150,6 +150,12 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateTelemetryExposure(cfg, logger)...)
 	errors = append(errors, validateNetworkPolicy(cfg)...)
 	errors = append(errors, validateExfilGuardConfig(cfg)...)
+	errors = append(errors, validatePseudonymConfig(cfg)...)
+	errors = append(errors, validateToolEgressConfig(cfg)...)
+	errors = append(errors, validateInvisibleTextConfig(cfg)...)
+	errors = append(errors, validateRedactionAuditConfig(cfg)...)
+	errors = append(errors, validateDispatchVerifyConfig(cfg)...)
+	errors = append(errors, validateRequestFrameConfig(cfg)...)
 	errors = append(errors, validateCanaryConfig(cfg)...)
 	errors = append(errors, validateMCPGuardConfig(cfg)...)
 	errors = append(errors, validateModelRegistryErrors(logger)...)
@@ -1156,6 +1162,7 @@ func ValidateConfigReferences(cfg *Config, secrets *SecretsConfig, logger *slog.
 	errs = append(errs, validateAgentSlowCallThresholds(cfg.Agents)...)
 	errs = append(errs, validateAgentMCPReferences(cfg)...)
 	errs = append(errs, validateSecretAgentScopes(cfg, secrets, logger)...)
+	errs = append(errs, validateSecretValues(secrets)...)
 	errs = append(errs, validateMCPServerConfigs(cfg, logger)...)
 	errs = append(errs, validateAPIKeyToolGrants(cfg, secrets)...)
 	return errs
@@ -1923,6 +1930,9 @@ func validateExfilGuardConfig(cfg *Config) []string {
 		if g.MaxQueryChars < 0 {
 			errs = append(errs, "governance.exfil_guard.max_query_chars must be >= 0")
 		}
+		if d := g.DNSCheck; d != nil && d.TimeoutMs != 0 && (d.TimeoutMs < 1 || d.TimeoutMs > MaxExfilDNSTimeoutMs) {
+			errs = append(errs, fmt.Sprintf("governance.exfil_guard.dns_check.timeout_ms must be between 1 and %d (0 applies the default %d)", MaxExfilDNSTimeoutMs, DefaultExfilDNSTimeoutMs))
+		}
 		for i, host := range g.AllowedHosts {
 			if strings.ContainsAny(host, "/ :") {
 				errs = append(errs, fmt.Sprintf("governance.exfil_guard.allowed_hosts[%d]: %q is not a bare hostname (scheme, path, port, or space)", i, host))
@@ -1940,6 +1950,217 @@ func validateExfilGuardConfig(cfg *Config) []string {
 		case "", ExfilActionLog, ExfilActionStrip, ExfilActionBlock:
 		default:
 			errs = append(errs, fmt.Sprintf("agents.%s.exfil_guard.action: invalid value %q", name, agent.ExfilGuard.Action))
+		}
+	}
+	return errs
+}
+
+// MaxSecretValues caps the secrets.secret_values literal list (a list
+// beyond this size is a misconfiguration — literal scans cost O(list ×
+// text)).
+const MaxSecretValues = 256
+
+// MinSecretValueLength is the shortest literal secret_values entry that
+// compiles into a redaction pattern (shorter values redact noise, not
+// secrets).
+const MinSecretValueLength = 8
+
+// validateSecretValues checks the literal-value redaction list
+// (NENYA-350): bounded count, no empty entries, and a minimum length —
+// the list feeds verbatim-pattern matching on every redacted surface,
+// so a junk entry is config error territory (fail closed), unlike a
+// weak PROVIDER key which the strength validator handles separately.
+// It runs TWICE: on the raw document (where env:/file: REFERENCES are
+// exempt from the length check — a short REF name is not a short
+// secret) and post-resolution inside validateSecretsResult, where the
+// resolved — actually serving — values are length-gated (NENYA-350
+// round-1 review).
+func validateSecretValues(secrets *SecretsConfig) []string {
+	if secrets == nil || len(secrets.SecretValues) == 0 {
+		return nil
+	}
+	var errs []string
+	if len(secrets.SecretValues) > MaxSecretValues {
+		errs = append(errs, fmt.Sprintf("secrets.secret_values: %d entries exceeds the %d cap", len(secrets.SecretValues), MaxSecretValues))
+	}
+	for i, v := range secrets.SecretValues {
+		switch {
+		case strings.TrimSpace(v) == "":
+			errs = append(errs, fmt.Sprintf("secrets.secret_values[%d]: empty entry", i))
+		case len(v) < MinSecretValueLength && !IsSecretReference(v):
+			errs = append(errs, fmt.Sprintf("secrets.secret_values[%d]: shorter than the %d-byte minimum (a short literal redacts noise, not secrets)", i, MinSecretValueLength))
+		}
+	}
+	return errs
+}
+
+// validateToolEgressConfig checks the tool-capability egress policy knob
+// (NENYA-353): the action must be a known verb, and a pattern list that
+// is present must contain only non-empty globs (an empty ENTRY would
+// silently match nothing and read as a misconfiguration).
+func validateToolEgressConfig(cfg *Config) []string {
+	var errs []string
+	g := cfg.Governance.ToolEgress
+	if g == nil {
+		return nil
+	}
+	switch strings.ToLower(g.Action) {
+	case "", DefaultToolEgressAction, ExfilActionStrip, ExfilActionBlock:
+	default:
+		errs = append(errs, fmt.Sprintf("governance.tool_egress.action: invalid value %q, must be empty, \"log\", \"strip\", or \"block\"", g.Action))
+	}
+	for i, pat := range g.NetworkedPatterns {
+		if strings.TrimSpace(pat) == "" {
+			errs = append(errs, fmt.Sprintf("governance.tool_egress.networked_patterns[%d]: empty pattern", i))
+		}
+	}
+	return errs
+}
+
+// validateInvisibleTextConfig checks the outbound invisible-text guard
+// knob (NENYA-351): the action must be log|strip and the set
+// narrow|extended.
+func validateInvisibleTextConfig(cfg *Config) []string {
+	g := cfg.Governance.InvisibleText
+	if g == nil {
+		return nil
+	}
+	var errs []string
+	switch strings.ToLower(g.Action) {
+	case "", InvisibleActionLog, InvisibleActionStrip:
+	default:
+		errs = append(errs, fmt.Sprintf("governance.invisible_text.action: invalid value %q, must be empty, \"log\", or \"strip\"", g.Action))
+	}
+	switch strings.ToLower(g.Set) {
+	case "", InvisibleSetNarrow, InvisibleSetExtended:
+	default:
+		errs = append(errs, fmt.Sprintf("governance.invisible_text.set: invalid value %q, must be empty, \"narrow\", or \"extended\"", g.Set))
+	}
+	return errs
+}
+
+// validateRedactionAuditConfig checks the tamper-evident audit log
+// config (NENYA-362): enabling requires an explicit file path — the
+// writer refuses to guess a location for a tamper-evidence artifact,
+// and a silent no-op would hide a security-observability surface the
+// operator believed was armed.
+func validateRedactionAuditConfig(cfg *Config) []string {
+	g := cfg.Governance.RedactionAudit
+	if g == nil {
+		return nil
+	}
+	var errs []string
+	if g.EffectiveEnabled() && strings.TrimSpace(g.Path) == "" {
+		errs = append(errs, "governance.redaction_audit.path: must be set when enabled")
+	}
+	return errs
+}
+
+// pseudonymMinSaltChars is the minimum salt length when pseudonymization
+// is enabled: the salt is the pseudonym space's key material (with it,
+// pseudonyms map back to every declared value), so a too-short value is
+// brute-forceable term-guessing protection.
+const pseudonymMinSaltChars = 16
+
+// pseudonymKinds is the closed kind vocabulary the pseudonym renderer
+// knows (mirrors internal/pseudonym's Kind constants; config cannot import
+// internal packages — it is the shared foundation they all sit right of).
+var pseudonymKinds = map[string]bool{
+	"company":    true,
+	"person":     true,
+	"domain":     true,
+	"identifier": true,
+	"custom":     true,
+}
+
+// validatePseudonymConfig checks the pseudonymization config (NENYA-357):
+// enabling requires declared terms, a stable salt of usable length, and
+// kinds the pseudonym renderer knows.
+func validatePseudonymConfig(cfg *Config) []string {
+	g := cfg.Governance.Pseudonym
+	if g == nil || !g.EffectiveEnabled() {
+		return nil
+	}
+	var errs []string
+	if len(g.Terms) == 0 {
+		errs = append(errs, "governance.pseudonym.terms: must declare at least one term when enabled")
+	}
+	for i, t := range g.Terms {
+		if strings.TrimSpace(t.Value) == "" {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].value: must not be blank", i))
+		}
+		if strings.ContainsAny(t.Value, "\"\\") || strings.ContainsFunc(t.Value, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].value: must not contain quotes, backslashes, or control characters (the canonical term splices into JSON-encoded tool-call arguments on restore — a JSON-special value would corrupt them)", i))
+		}
+		if t.Kind != "" && !pseudonymKinds[strings.ToLower(t.Kind)] {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].kind: %q is not a declared kind (company, person, domain, identifier, custom)", i, t.Kind))
+		}
+	}
+	if strings.TrimSpace(g.Salt) == "" {
+		errs = append(errs, "governance.pseudonym.salt: must be set when enabled (it scopes the pseudonym space; rotation re-keys every pseudonym)")
+	} else if len(g.Salt) < pseudonymMinSaltChars {
+		errs = append(errs, fmt.Sprintf("governance.pseudonym.salt: must be at least %d characters when enabled (it is key material — treat it like a credential)", pseudonymMinSaltChars))
+	}
+	return errs
+}
+
+// validateDispatchVerifyConfig checks the dispatch verification pass
+// config (NENYA-363): the action vocabulary is closed, and a redact
+// action requires a redaction label that cannot break the marshaled
+// JSON it is spliced into (no quote, no backslash — the replacement
+// lands inside JSON string literals).
+func validateDispatchVerifyConfig(cfg *Config) []string {
+	g := cfg.Governance.DispatchVerify
+	if g == nil {
+		return nil
+	}
+	var errs []string
+	switch strings.ToLower(g.Action) {
+	case "", DispatchActionLog, DispatchActionRedact, DispatchActionBlock:
+	default:
+		errs = append(errs, fmt.Sprintf("governance.dispatch_verify.action: invalid value %q, must be empty, \"log\", \"redact\", or \"block\"", g.Action))
+	}
+	if strings.ToLower(g.Action) == DispatchActionRedact {
+		if strings.ContainsAny(cfg.Bouncer.RedactionLabel, "\"\\") {
+			errs = append(errs, "governance.dispatch_verify.action=redact: bouncer.redaction_label must not contain quotes or backslashes (the label is spliced into marshaled JSON)")
+		}
+	}
+	return errs
+}
+
+// frameProtectedFields are the fields a chat request cannot dispatch
+// without: denying them is a validation error, not a misconfiguration
+// the operator can mean.
+var frameProtectedFields = map[string]struct{}{
+	"model":    {},
+	"messages": {},
+}
+
+// validateRequestFrameConfig checks the request-frame field policy
+// (NENYA-365): the mode vocabulary is closed, a field cannot be both
+// allowed and denied, and the two fields every dispatch requires
+// (model, messages) cannot be denied.
+func validateRequestFrameConfig(cfg *Config) []string {
+	g := cfg.Governance.RequestFrame
+	if g == nil {
+		return nil
+	}
+	var errs []string
+	switch strings.ToLower(g.Mode) {
+	case "", RequestFrameModeAudit, RequestFrameModeStrip, RequestFrameModeBlock:
+	default:
+		errs = append(errs, fmt.Sprintf("governance.request_frame.mode: invalid value %q, must be empty, \"audit\", \"strip\", or \"block\"", g.Mode))
+	}
+	allow := map[string]bool{}
+	for _, f := range g.Allow {
+		allow[f] = true
+	}
+	for _, f := range g.Deny {
+		if allow[f] {
+			errs = append(errs, fmt.Sprintf("governance.request_frame: field %q is both allowed and denied", f))
+		}
+		if _, protected := frameProtectedFields[f]; protected {
+			errs = append(errs, fmt.Sprintf("governance.request_frame.deny: %q cannot be denied (every dispatch requires it)", f))
 		}
 	}
 	return errs

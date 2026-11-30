@@ -818,6 +818,9 @@ func convertToResponsesFormat(deps TransformDeps, payload map[string]interface{}
 type RequestTelemetry struct {
 	UnknownFieldsAudited bool
 	CapNormalizeRecorded bool
+	// FramePolicyLogged gates the once-per-request frame-policy warn
+	// (NENYA-365); the strip/block actions themselves re-run per attempt.
+	FramePolicyLogged bool
 }
 
 // TransformParams groups the per-target parameters
@@ -875,6 +878,15 @@ func TransformRequestForUpstream(deps TransformDeps, params TransformParams, pay
 	if !ok {
 		restoreOriginalModel(payload, origModel)
 		return nil, "", nil
+	}
+
+	// NENYA-365: the request-frame field policy runs before anything
+	// reads or mutates the frame — a strip deletes violating fields
+	// before the conversion, a block returns the typed sentinel (never
+	// the transform-failure fallback that would dispatch the original
+	// body).
+	if err := applyRequestFramePolicy(deps, payload); err != nil {
+		return nil, "", err
 	}
 
 	finalModel := resolveModelMapping(deps, payload, providerName, modelName)

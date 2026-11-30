@@ -210,7 +210,21 @@ type SSETransformingReader struct {
 	ttftIncludeReasoning bool
 	observer             SSEObserver
 	streamFilter         *StreamFilter
+	packageAdvisory      *PackageAdvisory
 	exfilGuard           *ExfilGuard
+	invisibleGuard       *InvisibleGuard
+	// argsRestore (NENYA-357/C030): the streamed tool-call argument
+	// pseudonym restorer (nil = disabled) plus the wire shape the stage
+	// saw first (openai|anthropic|responses) — the shape the synthesized
+	// tail frames blend into.
+	argsRestore      *ArgsRestorer
+	argsRestoreShape string
+	// argsRestoreTails holds flushed held tails awaiting their synthesized
+	// frames at the terminal composition (key -> tail).
+	argsRestoreTails map[string]string
+	// argsRestoreSynthPass gates the stage while a synthesized tail frame
+	// re-enters the pipeline (see applyArgsRestoreStage).
+	argsRestoreSynthPass bool
 	// dropPrivateEvents (NENYA-174): when set, SSE frames whose parsed
 	// event type names a provider-private/telemetry channel are suppressed
 	// before any downstream surface.
@@ -268,10 +282,24 @@ type SSETransformingReader struct {
 	// pre-terminal exfil drain requires before honoring a message_stop
 	// (AUD-02: a spoofed bare message_stop must not drain early).
 	sawRawAnthropicDelta bool
-	injectedError        bool
-	ctx                  context.Context
-	poolBuf              *[]byte
-	logger               *slog.Logger
+	// sawRawResponsesDelta records that a raw Responses-format TEXT delta
+	// was seen — the evidence twin for the drain on a Responses terminal
+	// (NENYA-346; same spoofing guard as the Anthropic cell).
+	sawRawResponsesDelta bool
+	// sawResponsesTerminal records that a raw Responses-format terminal
+	// event (completed/failed/incomplete, the NENYA-337 taxonomy) was
+	// seen — the clean-end classification for a passthrough stream that
+	// ends through its own terminal instead of [DONE] (NENYA-346).
+	sawResponsesTerminal bool
+	// sawResponsesFrame records that ANY Responses-format frame was seen
+	// (a `response.`-typed event) — the injection routing gate: a
+	// nil-transformer passthrough whose client parses by event name gets
+	// Responses-native injected terminals (NENYA-346).
+	sawResponsesFrame bool
+	injectedError     bool
+	ctx               context.Context
+	poolBuf           *[]byte
+	logger            *slog.Logger
 
 	// last* fields track token usage between consecutive usage chunks.
 	// They are accessed only from the single goroutine calling Read().
@@ -300,6 +328,12 @@ type SSETransformingReader struct {
 
 	// tcState tracks tool call state across stream chunks.
 	tcState toolCallState
+
+	// toolArgs, when set, reassembles streamed tool-call names and
+	// argument fragments across chunks (NENYA-344) so the egress guard
+	// phases can observe them whole; it observes only and never mutates
+	// the chunk. Accessed only from the single goroutine calling Read().
+	toolArgs *ToolCallAssembler
 
 	// transformedBytes tracks accumulated output size across the stream.
 	// When it exceeds maxTransformedBytes, discarding is set to true.
@@ -486,14 +520,40 @@ func (r *SSETransformingReader) SetOnUsage(cb UsageCallback) {
 	r.onUsage = cb
 }
 
+// SetArgsRestorer arms the streamed tool-call argument pseudonym restorer
+// (NENYA-357/C030). Called from the reader setup, before the stream is
+// read.
+func (r *SSETransformingReader) SetArgsRestorer(ar *ArgsRestorer) {
+	r.argsRestore = ar
+}
+
 // SetStreamFilter sets a stream filter for content filtering.
 func (r *SSETransformingReader) SetStreamFilter(sf *StreamFilter) {
 	r.streamFilter = sf
 }
 
+// SetToolArgsAssembler registers the streamed tool-call argument assembler
+// (NENYA-344). The assembler observes the raw chunk in applyStreamFilters —
+// before provider transformers — and drives its observer with hold-bounded
+// reassembled argument slices; it never mutates the chunk.
+func (r *SSETransformingReader) SetToolArgsAssembler(a *ToolCallAssembler) {
+	r.toolArgs = a
+}
+
 // SetExfilGuard sets the output egress guard for URL policy enforcement.
 func (r *SSETransformingReader) SetExfilGuard(g *ExfilGuard) {
 	r.exfilGuard = g
+}
+
+// SetPackageAdvisory sets the NENYA-366 advisory watcher (observe-only:
+// install instructions in model output are surfaced, never mutated).
+func (r *SSETransformingReader) SetPackageAdvisory(a *PackageAdvisory) {
+	r.packageAdvisory = a
+}
+
+// SetInvisibleGuard sets the outbound invisible-text guard (NENYA-351).
+func (r *SSETransformingReader) SetInvisibleGuard(g *InvisibleGuard) {
+	r.invisibleGuard = g
 }
 
 // SetCanaryWatcher sets the per-request canary tripwire.
@@ -740,8 +800,10 @@ func (r *SSETransformingReader) trackProgressLine(line []byte) {
 }
 
 // progressContent reports whether one parsed frame carries generation text:
-// the OpenAI delta spelling, or (AUD-12) an Anthropic-shaped converted frame's
-// content_block_delta text.
+// the OpenAI delta spelling, (AUD-12) an Anthropic-shaped converted frame's
+// content_block_delta text, or (NENYA-346) a Responses-format top-level
+// string delta on the passthrough relay — so a mid-cut stream that delivered
+// text classifies as a cut, not as empty.
 func (r *SSETransformingReader) progressContent(parsed map[string]interface{}) bool {
 	if content := ExtractDeltaContentFromMap(parsed); content != "" {
 		return true
@@ -751,6 +813,9 @@ func (r *SSETransformingReader) progressContent(parsed map[string]interface{}) b
 			s, _ := delta["text"].(string)
 			return s != ""
 		}
+	}
+	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
+		return true
 	}
 	return false
 }
@@ -944,6 +1009,13 @@ func (r *SSETransformingReader) releaseLineBuffer() {
 // outlive the stream (the pool is process-wide; keeping a buffer alive past the
 // stream would waste it, and recycling it early would corrupt live output).
 func (r *SSETransformingReader) finishWithError(err error) (int, error) {
+	// NENYA-344: the assembler's held tails and completions are delivered
+	// even on the early-termination funnels (guard block, injected error,
+	// context cancel) — the scanner-done path never runs on those. Flush
+	// is idempotent, so the double flush at a normal end is a no-op.
+	if r.toolArgs != nil {
+		r.toolArgs.Flush()
+	}
 	r.releaseLineBuffer()
 	buf := r.poolBuf
 	r.poolBuf = nil

@@ -1,12 +1,15 @@
 package stream
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nenya/config"
@@ -46,6 +49,10 @@ const (
 	exfilReasonHostNotAllowed = "host_not_allowed"
 	exfilReasonQueryLength    = "query_length"
 	exfilReasonQueryEntropy   = "query_entropy"
+	// exfilReasonDNSUnresolvable (NENYA-354, optional dns_check): the
+	// hostname failed to resolve within the configured timeout — a
+	// fabricated host.
+	exfilReasonDNSUnresolvable = "dns_unresolvable"
 )
 
 // Markdown image ![alt](url) and link [text](url) constructs, plus bare
@@ -74,6 +81,20 @@ type ExfilGuard struct {
 	maxQueryChars   int
 	allowIPLiterals bool
 
+	// DNS-reachability check (NENYA-354, optional, default off): when
+	// enabled, a hostname that fails to resolve within dnsTimeout is
+	// flagged `dns_unresolvable` (fabricated host). resolveHost is the
+	// seam the tests stub; production uses net.DefaultResolver. The
+	// lookup context is bounded ONLY by dnsTimeout (Background-derived):
+	// the guard's evaluation methods carry no request context, and a
+	// bounded fire-and-forget probe is the documented allowance.
+	dnsEnabled  bool
+	dnsTimeout  time.Duration
+	resolveHost func(ctx context.Context, host string) ([]string, error)
+	// dnsMemo caches per-HOST verdicts ("" = resolved) so N unique URLs
+	// on one host cost one resolution; bounded like the URL memo.
+	dnsMemo map[string]string
+
 	window     []rune
 	windowSize int
 	windowLen  int
@@ -94,6 +115,27 @@ type ExfilGuard struct {
 
 	blocked       bool
 	blockedReason string
+
+	// urlPolicyDisabled (NENYA-357 pseudonym-only mode): the guard serves
+	// purely as the hold-back engine for split pseudonym restoration — no
+	// URL targets are extracted or evaluated, so no egress detections are
+	// counted and nothing is stripped or blocked. The hold/flush machinery
+	// (which keeps whitespace-free runs whole across deltas) still runs.
+	urlPolicyDisabled bool
+
+	// pseudonymRestore (NENYA-357): the DERIVED pseudonym -> canonical
+	// term replacement armed by the proxy when pseudonymization is on.
+	// Composed FIRST in FilterContent — on the merged fresh, where a
+	// pseudonym split across deltas is whole — so every downstream stage
+	// (window, URL policy, hold, splice) evaluates the text the client
+	// will receive, and at Flush for the held tail. The pending tail is
+	// whitespace-free-run-whole, so whole pseudonyms are guaranteed except
+	// across a force-floor split (a pseudonym spanning the window-size
+	// floor of a longer whitespace-free run): such a head slips through
+	// un-restored — a cosmetic loss (the pseudonym shape reaches the
+	// client), never a real-value leak (real values never went upstream).
+	pseudonymRestore *strings.Replacer
+	pseudonymMapping map[string]string
 }
 
 // NewExfilGuard builds an egress guard from the effective config. The
@@ -121,12 +163,68 @@ func NewExfilGuard(cfg config.ExfilGuardConfig, metrics *infra.Metrics) *ExfilGu
 		allowedHosts:    hosts,
 		maxQueryChars:   maxQueryChars,
 		allowIPLiterals: allowIPLiterals,
-		window:          make([]rune, 0, exfilWindowRunes),
-		windowSize:      exfilWindowRunes,
-		memo:            make(map[string]string),
-		metrics:         metrics,
+		dnsEnabled:      cfg.EffectiveDNSCheckEnabled(),
+		dnsTimeout:      cfg.DNSCheck.EffectiveTimeout(),
+		resolveHost: func(ctx context.Context, host string) ([]string, error) {
+			return net.DefaultResolver.LookupHost(ctx, host)
+		},
+		window:     make([]rune, 0, exfilWindowRunes),
+		windowSize: exfilWindowRunes,
+		memo:       make(map[string]string),
+		dnsMemo:    make(map[string]string),
+		metrics:    metrics,
 	}
 }
+
+// SetPseudonymRestore arms the guard with the derived pseudonym ->
+// canonical-term map (NENYA-357). A nil or empty map arms nothing (the
+// guard behaves exactly as before). Called at construction time by the
+// proxy wiring; the guard serves one request, so no synchronization is
+// needed beyond the caller's assembly.
+func (g *ExfilGuard) SetPseudonymRestore(mapping map[string]string) {
+	if len(mapping) == 0 {
+		return
+	}
+	pairs := make([]string, 0, len(mapping)*2)
+	for pseudo, canonical := range mapping {
+		pairs = append(pairs, pseudo, canonical)
+	}
+	g.pseudonymRestore = strings.NewReplacer(pairs...)
+	g.pseudonymMapping = mapping
+}
+
+// restorePseudonyms rewrites armed pseudonyms to their canonical terms,
+// counting occurrences into the metrics receiver. Text without known
+// pseudonyms passes through untouched. Cost note: the occurrence count is
+// one strings.Count per declared term per delta — O(terms) scanning per
+// SSE frame, accepted at realistic term counts (tens); a table in the
+// hundreds should re-measure before deploying (the replacement itself is
+// a single replacer pass either way). The RUNTIME restore deliberately
+// uses strings.Replacer over the derived map (zero per-request setup,
+// no cross-package import); the package's own Restorer (restorer.go)
+// remains the harness's run-mapping tool — the two must stay semantics-
+// equivalent (single-pass, longest-span-safe replacement), so a change
+// to one is a change to the other.
+func (g *ExfilGuard) restorePseudonyms(text string) string {
+	if g.pseudonymRestore == nil {
+		return text
+	}
+	restored := 0
+	for pseudo := range g.pseudonymMapping {
+		restored += strings.Count(text, pseudo)
+	}
+	if restored == 0 {
+		return text
+	}
+	g.metrics.RecordPseudonymRestored(restored)
+	return g.pseudonymRestore.Replace(text)
+}
+
+// DisableURLPolicy turns the guard into a pure hold-back engine (NENYA-357
+// pseudonym-only mode): no URL targets are extracted or evaluated — no
+// egress detections counted, nothing stripped or blocked — while the
+// hold/flush machinery keeps pseudonym restoration split-safe.
+func (g *ExfilGuard) DisableURLPolicy() { g.urlPolicyDisabled = true }
 
 // FilterContent evaluates one SSE delta against the policy. It returns
 // the client-visible content for this delta, the resulting filter action
@@ -154,13 +252,37 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 		return content, ActionPass, ""
 	}
 
-	fresh := string(g.pending) + content
+	pendingStr := string(g.pending)
+	fresh := pendingStr + content
 	g.pending = nil
+	// The pseudonym restore (NENYA-357) composes FIRST, on the merged
+	// fresh: pending + content is contiguous, so a pseudonym split across
+	// deltas is whole here, and every downstream stage — window, URL
+	// policy, hold, splice — evaluates the text the client will receive.
+	// The window must stay a byte-suffix of the evaluated text, so the
+	// delta's restored contribution is computed by slicing the restored
+	// fresh at the restored pending head's length (the head is already in
+	// the window from its arrival round).
+	windowAppend := content
+	if g.pseudonymRestore != nil {
+		if restored := g.restorePseudonyms(fresh); restored != fresh {
+			headLen := len(g.restorePseudonyms(pendingStr))
+			if headLen > len(restored) {
+				// A cross-boundary match shrank the text below the
+				// restored head's length: contribute nothing to the
+				// window this round (the span clip tolerates a window
+				// longer than fresh — start clamps to 0).
+				headLen = len(restored)
+			}
+			windowAppend = restored[headLen:]
+			fresh = restored
+		}
+	}
 
 	// Only the NEW bytes join the window: the held tail was absorbed on
 	// arrival (it is a suffix of the window — holdCut bounds it by the
 	// window size), so appending fresh would duplicate it.
-	g.windowLen = AppendRuneWindow(&g.window, &g.windowLen, g.windowSize, content)
+	g.windowLen = AppendRuneWindow(&g.window, &g.windowLen, g.windowSize, windowAppend)
 	windowStr := string(g.window)
 	// Byte offset of fresh's start inside windowStr: the window head
 	// before fresh is already-emitted text. Negative when the chunk
@@ -178,13 +300,16 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 	cut := holdCut(fresh, spans, g.windowSize)
 	g.pending = []rune(fresh[cut:])
 	emit := fresh[:cut]
+	if len(spans) > 0 {
+		emit = spliceSpans(emit, clipSpansWithin(spans, cut), exfilStripPlaceholder)
+	}
 	if len(spans) == 0 {
 		// Log mode (or nothing strippable): the proven-complete prefix
 		// passes untouched, the reason carries the violation for
 		// observability.
 		return emit, ActionPass, reason
 	}
-	return spliceSpans(emit, clipSpansWithin(spans, cut), exfilStripPlaceholder), ActionRedact, reason
+	return emit, ActionRedact, reason
 }
 
 // Flush emits the guard's withheld tail at stream end (NENYA-205): the
@@ -207,6 +332,12 @@ func (g *ExfilGuard) Flush() (string, FilterAction) {
 	}
 	if g.blocked {
 		return out, ActionBlock
+	}
+	// The held tail is client-visible text: restore it before the
+	// EOF-terminated URL evaluation, matching FilterContent's order —
+	// the policy sees the restored text (NENYA-357).
+	if g.pseudonymRestore != nil {
+		out = g.restorePseudonyms(out)
 	}
 	// The window is `out` itself plus a padding byte standing in for the
 	// URL terminator; prevWindowBytes is 0 because EVERY byte of out is
@@ -327,6 +458,7 @@ func clipSpansWithin(spans []windowSpan, cut int) []windowSpan {
 type exfilSurface struct {
 	anthropic bool   // content_block_delta (top-level delta) vs OpenAI chunk
 	gemini    bool   // candidates[].content.parts[].text (Gemini-native chunk)
+	responses bool   // Responses-format top-level string delta (NENYA-346)
 	key       string // the model-text field the content was read from
 	index     int    // Anthropic content-block index
 	hasIndex  bool
@@ -346,6 +478,12 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 			}
 			return s
 		}
+	}
+	// Responses-format text delta (NENYA-346): the text is a top-level
+	// STRING delta. Function-call argument deltas carry tool arguments,
+	// not model text, and are never claimed (responsesArgsDelta).
+	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
+		return exfilSurface{responses: true, key: "delta"}
 	}
 	if s, ok := openAIDeltaSurface(parsed); ok {
 		return s
@@ -403,6 +541,14 @@ func exfilDeltaKey(delta map[string]interface{}) (string, bool) {
 func buildExfilFlushChunk(s exfilSurface, text string) []byte {
 	payload := map[string]interface{}{}
 	switch {
+	case s.responses:
+		// Responses-format text delta (NENYA-346): the synthetic frame is
+		// a Responses event, so a nil-transformer passthrough forwards it
+		// verbatim and the Responses→chat transformer converts it for a
+		// chat client. item_id/output_index are deliberately omitted —
+		// the converters key on the type and delta fields.
+		payload["type"] = "response.output_text.delta"
+		payload["delta"] = text
 	case s.anthropic && s.key == "thinking":
 		payload["type"] = "content_block_delta"
 		if s.hasIndex {
@@ -507,7 +653,9 @@ var exfilContentKeys = []string{"content", "text", "thinking", "reasoning_conten
 // carries no model text so non-content events (pings, tool_calls,
 // usage) skip evaluation. Gemini-native chunks are handled per part by
 // forEachFilterableTextPart (AUD-04) — every text part is scanned, not
-// just the first.
+// just the first. Responses-format deltas (NENYA-346) carry the text as
+// a TOP-LEVEL STRING delta (response.output_text.delta and friends) and
+// are covered too.
 func extractExfilContent(parsed map[string]interface{}) string {
 	if parsed == nil {
 		return ""
@@ -519,7 +667,19 @@ func extractExfilContent(parsed map[string]interface{}) string {
 			}
 		}
 	}
+	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
+		return text
+	}
 	return ""
+}
+
+// responsesArgsDelta reports whether the chunk is a Responses function-call
+// argument delta — its top-level string delta carries TOOL ARGUMENTS, which
+// the assembler and the tool-args guards own; the text surfaces must skip
+// it (a mid-argument secret redaction would corrupt the reassembled JSON).
+func responsesArgsDelta(parsed map[string]interface{}) bool {
+	typ, _ := parsed["type"].(string)
+	return typ == "response.function_call_arguments.delta"
 }
 
 // sseDelta locates the delta object in either wire format: Anthropic
@@ -556,6 +716,11 @@ func setExfilContent(parsed map[string]interface{}, newContent string) bool {
 			}
 		}
 	}
+	// Responses-format deltas (NENYA-346): the text is a top-level STRING.
+	if _, ok := parsed["delta"].(string); ok && !responsesArgsDelta(parsed) {
+		parsed["delta"] = newContent
+		return true
+	}
 	return false
 }
 
@@ -566,6 +731,10 @@ func setExfilContent(parsed map[string]interface{}, newContent string) bool {
 // in block mode the first violation terminates: the guard flips to
 // blocked and the caller observes it via IsBlocked.
 func (g *ExfilGuard) scanWindow(windowStr string, prevWindowBytes, contentLen int) ([]windowSpan, string) {
+	if g.urlPolicyDisabled {
+		// Pseudonym-only hold-back mode: no URL policy runs.
+		return nil, ""
+	}
 	var spans []windowSpan
 	reason := ""
 	for _, hit := range g.extractTargets(windowStr, prevWindowBytes) {
@@ -709,7 +878,8 @@ func (g *ExfilGuard) evaluate(rawURL string) string {
 		return g.evaluateQuery(u.RawQuery)
 	}
 	// An explicitly allowed host wins over the built-in deny set.
-	if !hostAllowed(host, g.allowedHosts) {
+	allowed := hostAllowed(host, g.allowedHosts)
+	if !allowed {
 		// A special-use name or localhost variant (NENYA-147): the same
 		// definition the MCP argument policy uses, so "http://db.internal/"
 		// cannot pass as an ordinary hostname.
@@ -720,7 +890,50 @@ func (g *ExfilGuard) evaluate(rawURL string) string {
 			return exfilReasonHostNotAllowed
 		}
 	}
-	return g.evaluateQuery(u.RawQuery)
+	// Cheap checks first: the (optional, potentially blocking) DNS
+	// reachability probe runs only when everything else passed. IP
+	// literals returned above — there is no name to resolve.
+	if v := g.evaluateQuery(u.RawQuery); v != "" {
+		return v
+	}
+	return g.evaluateDNS(host, allowed)
+}
+
+// evaluateDNS applies the optional DNS-reachability check (NENYA-354):
+// a hostname that fails to resolve within the configured timeout gets
+// reason `dns_unresolvable` — a fabricated host, the signature of a
+// hallucinated link (or a deliberately bogus destination). Verdicts are
+// memoized per host (evicting one entry on overflow) so N unique URLs
+// on one host cost one bounded lookup. Allowlisted hosts are TRUSTED
+// and never resolved: the operator's allowlist is an explicit statement
+// that the host is legitimate (often internal — unresolvable against a
+// public resolver), so probing it would both risk a false flag and leak
+// the internal namespace to the resolver. No-op when disabled.
+func (g *ExfilGuard) evaluateDNS(host string, allowlisted bool) string {
+	if !g.dnsEnabled || allowlisted {
+		return ""
+	}
+	if v, cached := g.dnsMemo[host]; cached {
+		return v
+	}
+	verdict := ""
+	ctx, cancel := context.WithTimeout(context.Background(), g.dnsTimeout)
+	defer cancel()
+	_, err := g.resolveHost(ctx, host)
+	if err != nil {
+		verdict = exfilReasonDNSUnresolvable
+	}
+	if len(g.dnsMemo) >= exfilMaxTrackedURLs {
+		// Bounded-but-refreshing: evict one entry so per-host cost stays
+		// one resolution per stream instead of degrading to
+		// per-occurrence lookups past the cap.
+		for k := range g.dnsMemo {
+			delete(g.dnsMemo, k)
+			break
+		}
+	}
+	g.dnsMemo[host] = verdict
+	return verdict
 }
 
 // evaluateQuery applies the data-smuggling checks: query length and
