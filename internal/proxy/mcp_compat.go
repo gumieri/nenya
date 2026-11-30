@@ -101,13 +101,14 @@ func (a proxyHost) ArmClientWriteDeadline(w http.ResponseWriter, timeout time.Du
 
 func (a proxyHost) CalculateBackoff(attempt int) time.Duration { return calculateBackoff(attempt) }
 
-func (a proxyHost) ExfilGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuard {
+func (a proxyHost) ExfilGuardFor(gw *gateway.NenyaGateway, agentName string, stemMap map[string]string) *stream.ExfilGuard {
 	// The MCP loop's guard filters CLIENT-VISIBLE model text (the buffered
-	// SSE replay) — it carries the pseudonym restore like the chat text
-	// path (NENYA-357). The loop's tool-call parsing reads the raw
-	// upstream frames, so response tool-call arguments keep pseudonyms
-	// (C030's scope) regardless of this arming.
-	return pseudonymRestoreGuardFor(gw, agentName)
+	// SSE replay) — it carries the merged restore (derived declared terms
+	// + the request's C050 stem renderings, NENYA-357/360) like the chat
+	// text path. The loop's tool-call parsing reads the raw upstream
+	// frames, so response tool-call arguments restore through the
+	// ArgsRestorer (C030) regardless of this arming.
+	return pseudonymRestoreGuardFor(gw, agentName, stemMap)
 }
 
 func (a proxyHost) HandleUpstreamError(gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action mcpproxy.UpstreamAction) (mcpproxy.RetrySignal, time.Duration, bool) {

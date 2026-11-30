@@ -292,19 +292,19 @@ func TestStreamThroughEligibility(t *testing.T) {
 		{"gemini", false},
 		{"openai-responses", false},
 	} {
-		if got := mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", tc.sourceFormat, ""); got != tc.want {
+		if got := mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", tc.sourceFormat, "", nil); got != tc.want {
 			t.Fatalf("StreamThroughEligible(sourceFormat=%q) = %v, want %v", tc.sourceFormat, got, tc.want)
 		}
 	}
 	// Opt-out: stream_through disabled is never eligible.
 	gw.Config.Agents["test-agent"].MCP.StreamThrough = config.PtrTo(false)
-	if mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", "openai", "") {
+	if mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", "openai", "", nil) {
 		t.Fatal("disabled stream_through must not be eligible")
 	}
 	// Canary-active requests keep the buffered loop (the tripwire needs the
 	// full-buffer verdict before the first byte).
 	gw.Config.Agents["test-agent"].MCP.StreamThrough = config.PtrTo(true)
-	if mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", "openai", "canary-token") {
+	if mcpproxy.StreamThroughEligible(host, gw, agent, "test-agent", "openai", "canary-token", nil) {
 		t.Fatal("canary-active request must not be eligible")
 	}
 }

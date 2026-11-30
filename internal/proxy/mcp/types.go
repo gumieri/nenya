@@ -165,6 +165,18 @@ type ForwardOptions struct {
 	// buffered-response checkpoint (the tool-args checkpoint triggers
 	// off its own canary/guard signals).
 	EntropyRedacted bool
+	// StemRestoreMap is the request-scoped C050 cloak rendering map
+	// (rendering -> restored identifier) discovered by the interceptor's
+	// stem-cloak stage. Non-nil exactly when the cloak stage ran, so the
+	// MCP loop's rescan can merge newly discovered renderings INTO it (a
+	// shared map reference — mutations propagate to every holder) and the
+	// response path merges it with the gateway's derived declared-term
+	// map at the arming sites. Nil costs nothing.
+	StemRestoreMap map[string]string
+	// PreChainEstimate is the token estimate taken just before the
+	// interceptor chain ran (NENYA-157's composed measure): the baseline
+	// the C050 token-inflation histogram observes against.
+	PreChainEstimate int
 }
 
 // DispatchParams groups the per-dispatch parameters PrepareAndSend consumes
@@ -182,6 +194,12 @@ type DispatchParams struct {
 	SourceFormat         string
 	WindowCompacted      bool
 	UnknownFieldsAudited *routing.RequestTelemetry
+	// StemRestoreMap carries the request-scoped C050 cloak rendering map
+	// (NENYA-360): the stream's restore surfaces arm with the merged
+	// derived + stem map; the chat retry loop also reads PreChainEstimate
+	// for the inflation histogram.
+	StemRestoreMap   map[string]string
+	PreChainEstimate int
 }
 
 // StreamFailoverReason distinguishes why a stream attempt handed the dispatch

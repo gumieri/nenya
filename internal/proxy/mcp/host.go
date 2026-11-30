@@ -38,7 +38,7 @@ type Host interface {
 	// CalculateBackoff computes the exponential backoff with jitter.
 	CalculateBackoff(attempt int) time.Duration
 	// ExfilGuardFor resolves the per-agent ExfilGuard policy.
-	ExfilGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuard
+	ExfilGuardFor(gw *gateway.NenyaGateway, agentName string, stemMap map[string]string) *stream.ExfilGuard
 	// HandleUpstreamError classifies one upstream error and returns the
 	// retry signal, the parsed retry delay, and the quota flag.
 	HandleUpstreamError(gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction) (RetrySignal, time.Duration, bool)

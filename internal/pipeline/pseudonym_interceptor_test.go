@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -40,11 +41,13 @@ func setMessages(req *InterceptRequest, msgs []map[string]any) {
 	req.Payload["messages"] = anyMsgs
 }
 
-// NENYA-357 pins: the pseudonym interceptor patches declared terms in
-// message text so the model never sees the real values, while tool-call
-// argument surfaces stay untouched (restore-in-args is a later phase —
-// patching args would break JSON structure the way flat matching would).
-func TestPseudonymInterceptorPatchesBodyLeavesArgs(t *testing.T) {
+// NENYA-357 pins, updated by C050 (NENYA-360): the pseudonym interceptor
+// patches declared terms in message body text AND inside JSON argument
+// string values (the C020 flat-args boundary closed for
+// decode-re-encodeable JSON — the same channel C030 already restores);
+// non-JSON arguments take the flat patch. The C050 cloak owns Go code
+// surfaces (cloak_test.go pins that half).
+func TestPseudonymInterceptorPatchesBodyAndArgsStrings(t *testing.T) {
 	req := pseudonymTestRequest()
 	setMessages(req, []map[string]any{
 		{"role": "system", "content": "You help Acme Corp staff."},
@@ -82,13 +85,15 @@ func TestPseudonymInterceptorPatchesBodyLeavesArgs(t *testing.T) {
 	if !strings.Contains(sys, "ORG-") || !strings.Contains(user, "PER-") || !strings.Contains(user, "ORG-") {
 		t.Fatalf("pseudonym shapes missing: sys=%q user=%q", sys, user)
 	}
-	// Tool-call ARGUMENTS (the JSON-encoded surface) untouched —
-	// restore-in-args is a later phase's scope. Tool-role CONTENT is
-	// request text: it patches (and the interceptor joins the MCP rescan
-	// subset so appended tool results get the same scrub).
+	// Tool-call ARGUMENTS: JSON string values take the declared patch
+	// through a proper decode/re-encode (structure preserved, still
+	// valid JSON) — C050 closed the C020 boundary.
 	args := msgs[2].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"].(string)
-	if !strings.Contains(args, "Maria Silva") {
-		t.Fatalf("tool-call arguments were patched (out of C020 scope): %q", args)
+	if strings.Contains(args, "Maria Silva") {
+		t.Fatalf("declared term survived inside JSON argument string values: %q", args)
+	}
+	if !strings.Contains(args, "PER-") || !json.Valid([]byte(args)) {
+		t.Fatalf("argument string values must patch with valid JSON preserved: %q", args)
 	}
 	tool := msgs[3].(map[string]any)["content"].(string)
 	if strings.Contains(tool, "Maria Silva") {

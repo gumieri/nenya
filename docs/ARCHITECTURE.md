@@ -493,6 +493,68 @@ chat-routed traffic or accept the passthrough exposure explicitly (the
 CONFIGURATION row documents the boundary alongside the sibling
 `tool_egress` knob).
 
+**Identifier-stem cloaking (C050, NENYA-360).** Beyond declared terms,
+`governance.pseudonym.code` (default OFF, requires the section's salt;
+declared terms are optional when only code cloaking is wanted) cloaks
+PROJECT-SPECIFIC IDENTIFIER STEMS inside Go code surfaces, so the source
+the model reads carries the project's names nowhere: fenced blocks tagged
+`go`/`golang`, whole message content identified as a Go file (a
+conservative head scan — comments, build lines, then a `package <name>`
+clause before any other code line; a bare snippet needs a fence), and
+string values inside tool-call `arguments` that pass the same test. The
+scanner is `go/scanner` run with mode 0 — the standard library's own Go
+lexer, so comments and string/rune literals are never tokenized (their
+content can never cloak), keywords are distinct token kinds, and
+fragments/diffs still scan. Exemptions: predeclared identifiers, the
+package clause name, PACKAGE QUALIFIERS — an identifier whose successor
+is a selector dot AND that names an import the surface declares
+(collected in a first pass; the only reliable signal at token level, so
+`strings.Builder` keeps `strings` while a receiver chain like
+`p.exactRe.FindAllStringIndex` still cloaks both `p`'s non-import
+qualifiers and the members) — stems of three runes or fewer, the
+`err`/`ctx`/`buf` stop-list plus the operator `stop_list`, and already
+cloaked output. Shape preservation: underscore affixes and conventional
+`Get/Set/Is/Has/New/Err` prefixes (stripped only at a case boundary —
+`ErrNoProvider` splits, `Errorf`/`Errno`/`island` do not, and only at
+conventional casing: `NEWX` is a constant, not a constructor) survive
+around a deterministic stem rendering: `zz`+12-hex in the occurrence's
+case class — `zz<hex>`, `Zz<hex>`, `zz_<hex>`, `ZZ_<HEX>`, `ZZ<HEX>` —
+a reserved, LEGAL-IDENTIFIER shape that makes the pass idempotent
+(re-sent history and the MCP rescan recognize their own output) and the
+model's reasoning surface compilable. Renderings are pure functions of
+(salt, lowercase stem, case class) — the C010 cache-stability property —
+with same-hex collisions resolved by deterministic re-probing. The
+emitted renderings ride a REQUEST-SCOPED map (`InterceptRequest
+.StemMapping` → `ForwardOptions.StemRestoreMap`) merged with the derived
+declared map at the three restore arming sites (egress hold-back guard,
+`ArgsRestorer`, buffered walk): the response side cannot re-derive it,
+but nothing persists — restart with the same salt and re-send the same
+code and the same renderings re-derive byte-identically. Restore renders
+the first-seen stem spelling back in the occurrence's case class, so
+exported/unexported never flips; the cloak occurrence count is
+`nenya_cloak_stems_total`, and `nenya_cloak_token_inflation` histograms
+the dispatched-vs-pre-chain estimate delta (NENYA-157's two measures) on
+cloaked requests — the honest whole-chain delta, negative on trimming
+requests, canary-inclusive. Measured: ~9 MB/s and ~5.6k allocs per 16 KiB
+fixture (the C020 scanner's band) — cloak cost scales with Go surface
+area, not prompt size. Honest limits, documented in the CONFIGURATION
+row: the model loses API knowledge for renamed external members (no
+stdlib symbol table — `strings.Builder` reads `strings.Zz…`; the
+`stop_list` is the operator's lever for kept names); NEW code the model
+writes may redeclare a real (cloaked, hence invisible) project name;
+naming-convention drift (unconventional names cloak wholesale); a
+cloak-shaped real identifier (`zz`+12 hex) would be skipped as already
+cloaked; an invented case-class variant of a rendering restores as an
+unmatched suffix; and the response-path restore tables must scale with
+the rendering count (the guard counts via one alternation pass, the
+`ArgsRestorer` indexes keys by first byte — both measured at thousands
+of renderings). The C020 flat-args boundary CLOSED with this phase:
+JSON-decodeable arguments now take the declared-term patch on their
+string values through the decode/re-encode pass (the same channel C030
+already restores), with `json.Number` values byte-verbatim — a declared
+domain inside an argument's Go source no longer ships raw while the
+identifiers next to it are cloaked.
+
 ## Output-Side Defenses (Stream Path)
 
 The upstream SSE stream flows through pluggable egress filters before reaching

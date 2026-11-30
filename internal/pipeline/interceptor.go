@@ -87,6 +87,14 @@ type InterceptRequest struct {
 	// the strong half of the tool-egress policy's sensitivity signal.
 	SecretsRedacted bool
 
+	// StemMapping is set in place by the pseudonym interceptor's C050
+	// stem-cloak stage: the cloak renderings emitted for THIS request
+	// (rendering -> restored identifier). The response path merges it
+	// with the gateway's derived declared-term map so cloaked identifiers
+	// in the model's reply restore to their originals. Nil when the cloak
+	// stage did not run (feature off or nothing cloaked).
+	StemMapping map[string]string
+
 	// SkipTFIDFPrune is set by the proxy when the per-agent cache_aware policy
 	// is active for a cache-rich provider and the payload fits the hard limit:
 	// the TF-IDF tail prune is skipped so the provider prefix cache can do the

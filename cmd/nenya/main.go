@@ -487,8 +487,12 @@ func buildInterceptorChain(gw *gateway.NenyaGateway, cfg *config.Config, logger 
 	// NENYA-357: reversible declared-term pseudonymization (priority 11 —
 	// after redaction, before spotlighting) when the governance section is
 	// enabled; the gateway carries the derived table/salt/restore map.
-	if gw.PseudonymTable != nil {
-		chain.Register(pipeline.NewPseudonymInterceptor(gw.PseudonymTable, gw.PseudonymSalt, gw.Metrics))
+	// NENYA-360: a code-only operator enables the C050 stem cloak without
+	// declared terms — the section gate is the salt requirement either way.
+	if gw.PseudonymTable != nil || gw.StemCloaker != nil {
+		pseudonymInterceptor := pipeline.NewPseudonymInterceptor(gw.PseudonymTable, gw.PseudonymSalt, gw.Metrics)
+		pseudonymInterceptor.SetCodeCloaker(gw.StemCloaker)
+		chain.Register(pseudonymInterceptor)
 	}
 
 	escalationDeps := &pipeline.InjectionEscalationDeps{

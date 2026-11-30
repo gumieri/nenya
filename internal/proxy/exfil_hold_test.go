@@ -43,7 +43,7 @@ func TestApplyExfilToBufferedSSEHeldTailDrained(t *testing.T) {
 		"",
 	}, "\n"))}
 
-	mcpproxy.ApplyExfilToBufferedSSE((&Proxy{}).mcpHost(), gw, buf, "agent")
+	mcpproxy.ApplyExfilToBufferedSSE((&Proxy{}).mcpHost(), gw, buf, "agent", nil)
 
 	out := string(buf.RawBytes)
 	if strings.Contains(out, "127.0.0.1:8080") {
@@ -79,7 +79,7 @@ func TestApplyExfilToBufferedSSEBenignIdentity(t *testing.T) {
 	}, "\n")
 	buf := &bufferedSSE{RawBytes: []byte(raw)}
 
-	mcpproxy.ApplyExfilToBufferedSSE((&Proxy{}).mcpHost(), gw, buf, "agent")
+	mcpproxy.ApplyExfilToBufferedSSE((&Proxy{}).mcpHost(), gw, buf, "agent", nil)
 
 	if text := bufferedWireText(t, string(buf.RawBytes)); text != "Hello world!" {
 		t.Fatalf("benign buffered replay corrupted: %q", text)

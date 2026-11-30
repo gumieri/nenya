@@ -512,6 +512,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 			reuse:        attemptStall,
 			canary:       opts.canary,
 			sigCache:     sigCache,
+			stemMap:      opts.stemMap,
 			dispatchAt:   ttftDispatchAtFor(attempt, opts.dispatchAt),
 			slowCall:     slowCall,
 			upstreamErr:  upstreamErr,
@@ -696,6 +697,9 @@ type transformReaderOpts struct {
 	reuse        *stallReader
 	canary       pipeline.CanarResult
 	sigCache     infra.ThoughtSignatureKV
+	// stemMap is the request-scoped C050 cloak rendering map (NENYA-360):
+	// the restore surfaces arm with the merged derived + stem map.
+	stemMap map[string]string
 	// dispatchAt starts the TTFT clock (NENYA-178).
 	dispatchAt time.Time
 	// slowCall receives the measured first-token latency of the logical request
@@ -760,15 +764,16 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 			gw.Config.Governance.EffectiveInvisibleTextSet() == config.InvisibleSetExtended,
 			gw.Metrics))
 	}
-	if guard := pseudonymRestoreGuardFor(gw, o.agentName); guard != nil {
+	if guard := pseudonymRestoreGuardFor(gw, o.agentName, o.stemMap); guard != nil {
 		transformingReader.SetExfilGuard(guard)
 	}
 	// NENYA-357/C030: the streamed tool-call argument restorer — the wire
 	// carries restored argument bytes so the executing client never sees
 	// pseudonym values (the egress guard's text-path restore does not
-	// reach argument deltas).
-	if len(gw.PseudonymRestoreMap) > 0 {
-		transformingReader.SetArgsRestorer(stream.NewArgsRestorer(gw.PseudonymRestoreMap))
+	// reach argument deltas). The map merges the derived declared terms
+	// with the request-scoped C050 stem renderings (NENYA-360).
+	if mapping := mergedRestoreMap(gw, o.stemMap); len(mapping) > 0 {
+		transformingReader.SetArgsRestorer(stream.NewArgsRestorer(mapping))
 	}
 	// NENYA-366: the package-hallucination advisory (observe-only,
 	// opt-in) — install instructions in model output are surfaced.

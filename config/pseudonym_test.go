@@ -86,3 +86,88 @@ func TestEffectivePseudonymDefaults(t *testing.T) {
 		t.Fatal("default must be OFF")
 	}
 }
+
+// NENYA-360 pins: the C050 Go identifier-stem cloak config surface. The
+// cloak requires the pseudonym section's salt, waives the declared-terms
+// requirement for code-only operators, and bounds its budget.
+func TestValidatePseudonymCodeConfig(t *testing.T) {
+	on := true
+	base := func() *PseudonymConfig {
+		return &PseudonymConfig{
+			Enabled: &on,
+			Terms:   []PseudonymTermConfig{{Value: "Acme Corp", Kind: "company"}},
+			Salt:    "stable-salt-0123456789abcdef",
+			Code:    &PseudonymCodeConfig{Enabled: &on},
+		}
+	}
+	tests := []struct {
+		name    string
+		cfg     func() *PseudonymConfig
+		wantErr string
+	}{
+		{"code off with terms only is valid", func() *PseudonymConfig {
+			c := base()
+			c.Code = nil
+			return c
+		}, ""},
+		{"code enabled with terms is valid", base, ""},
+		{"code enabled code-only (terms waived) is valid", func() *PseudonymConfig {
+			c := base()
+			c.Terms = nil
+			return c
+		}, ""},
+		{"code enabled without section enabled rejected", func() *PseudonymConfig {
+			c := base()
+			off := false
+			c.Enabled = &off
+			return c
+		}, "governance.pseudonym.code.enabled: requires governance.pseudonym.enabled"},
+		{"code enabled without salt rejected", func() *PseudonymConfig {
+			c := base()
+			c.Salt = ""
+			return c
+		}, "governance.pseudonym.salt: must be set when enabled"},
+		{"negative max_stems rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.MaxStems = -1
+			return c
+		}, "governance.pseudonym.code.max_stems: must be between 0 and"},
+		{"oversized max_stems rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.MaxStems = 1 << 20
+			return c
+		}, "governance.pseudonym.code.max_stems: must be between 0 and"},
+		{"blank stop_list entry rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.StopList = []string{"gateway", "  "}
+			return c
+		}, "governance.pseudonym.code.stop_list[1]: must not be blank"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Governance: GovernanceConfig{Pseudonym: tt.cfg()}}
+			errs := validatePseudonymConfig(cfg)
+			if tt.wantErr == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0], tt.wantErr) {
+				t.Fatalf("errs = %v, want one containing %q", errs, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The code-cloak default is OFF, nil-safe.
+func TestEffectiveCodeDefaults(t *testing.T) {
+	var g GovernanceConfig
+	if g.EffectiveCodeEnabled() {
+		t.Fatal("default must be OFF")
+	}
+	var p *PseudonymConfig
+	if p.EffectiveCodeEnabled() {
+		t.Fatal("nil section must be OFF")
+	}
+}

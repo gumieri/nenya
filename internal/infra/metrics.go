@@ -43,6 +43,12 @@ type Metrics struct {
 	// and pseudonym restorations on response text.
 	pseudonymTermsPatched atomic.Uint64
 	pseudonymRestored     atomic.Uint64
+	// cloakStems counts C050 identifier-stem cloak substitutions applied
+	// to request text.
+	cloakStems atomic.Uint64
+	// cloakInflation histograms the per-request token delta the cloak
+	// requests carry (dispatched estimate minus pre-chain estimate).
+	cloakInflation sync.Map
 	// tfidfRescues counts content blocks rescued by the advisory TF-IDF
 	// rerank judgment (strengthen-only keeps).
 	tfidfRescues atomic.Uint64
@@ -656,12 +662,48 @@ func (m *Metrics) RecordPseudonymRestored(n int) {
 	m.pseudonymRestored.Add(uint64(n))
 }
 
-// writePseudonym emits the pseudonymizer counter family (NENYA-357).
+// CloakTokenInflationBuckets bound the observed per-request token delta
+// the C050 cloak introduced (dispatched estimate minus pre-chain
+// estimate, NENYA-157's two measures). The negative tail is real: on
+// requests where trim/window saved more than the cloak inflated, the
+// net delta lands below zero — the histogram reports the whole-chain
+// delta honestly rather than the cloak's isolated share.
+var CloakTokenInflationBuckets = []float64{-2000, -1000, -500, -200, -50, 0, 50, 100, 200, 500, 1000, 2500, 5000, 10000}
+
+// RecordCloakStems records n identifier-stem cloak substitutions applied
+// to request text (NENYA-360). Nil-safe; non-positive n is ignored.
+func (m *Metrics) RecordCloakStems(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.cloakStems.Add(uint64(n))
+}
+
+// ObserveCloakTokenInflation observes the per-request token delta between
+// the dispatched estimate and the pre-chain estimate on requests where
+// stems were cloaked (NENYA-360; the estimates are NENYA-157's composed
+// measure). Labels mirror the TTFT histogram. Nil-safe.
+func (m *Metrics) ObserveCloakTokenInflation(agent, model, provider string, deltaTokens int) {
+	if m == nil {
+		return
+	}
+	h := getOrCreateHist(&m.cloakInflation, map[string]string{
+		"model": model, "agent": agent, "provider": provider,
+	}, CloakTokenInflationBuckets)
+	h.Observe(float64(deltaTokens))
+}
+
+// writePseudonym emits the pseudonymizer counter family (NENYA-357) and
+// the C050 cloak series (NENYA-360).
 func (m *Metrics) writePseudonym(w io.Writer) {
 	m.writeCounterAtomic(w, "nenya_pseudonym_terms_patched_total",
 		"Declared-term substitutions applied to request text by the pseudonymizer.", m.pseudonymTermsPatched.Load())
 	m.writeCounterAtomic(w, "nenya_pseudonym_restored_total",
 		"Pseudonyms restored to declared terms on response text.", m.pseudonymRestored.Load())
+	m.writeCounterAtomic(w, "nenya_cloak_stems_total",
+		"Identifier-stem cloak substitutions applied to Go code surfaces (NENYA-360).", m.cloakStems.Load())
+	m.writeHistogramMap(w, "nenya_cloak_token_inflation",
+		"Per-request token delta (dispatched minus pre-chain estimate) on requests where Go identifier stems were cloaked (NENYA-360).", &m.cloakInflation)
 }
 
 // writeExfilEvents emits the canary tripwire counter.

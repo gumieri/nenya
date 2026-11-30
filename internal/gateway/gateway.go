@@ -95,6 +95,11 @@ type NenyaGateway struct {
 	PseudonymTable      *pseudonym.Table
 	PseudonymSalt       []byte
 	PseudonymRestoreMap map[string]string
+	// StemCloaker is the C050 Go identifier-stem cloak state (NENYA-360);
+	// nil when governance.pseudonym.code is disabled. It keys on
+	// PseudonymSalt and emits the request-scoped renderings the response
+	// path merges with PseudonymRestoreMap.
+	StemCloaker *pipeline.StemCloaker
 	// RedactionAudit receives structure-only redaction events for the
 	// tamper-evident audit log (NENYA-362); nil when disabled. The
 	// concrete writer is opened once by the process entrypoint and
@@ -270,11 +275,11 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	secretPatterns, blockedPatterns := compilePatterns(cfg, logger)
 	secretPatterns = append(secretPatterns, compileSecretValuePatterns(secrets, logger)...)
 	entropyFilter := createEntropyFilter(cfg, logger)
-	pseudonymTable, pseudonymSalt, pseudonymRestoreMap := buildPseudonymState(cfg)
+	pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker := buildPseudonymState(cfg)
 
 	gw := buildGateway(cfg, secrets, secureClient, ollamaClient, providers,
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
-		pseudonymTable, pseudonymSalt, pseudonymRestoreMap)
+		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -627,11 +632,13 @@ func createEntropyFilter(cfg config.Config, logger *slog.Logger) *pipeline.Entro
 // the config (NENYA-357): nil/empty when disabled (the default), else the
 // declared-term table, the salt, and the DERIVED restore map (the C020
 // mapping-store answer — the mapping is a pure function of the salt and
-// the table, never persisted anywhere).
-func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[string]string) {
+// the table, never persisted anywhere). The C050 code cloak (NENYA-360)
+// keys on the same salt; declared terms are optional when only code
+// cloaking is wanted.
+func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[string]string, *pipeline.StemCloaker) {
 	p := cfg.Governance.Pseudonym
 	if !cfg.Governance.EffectivePseudonymEnabled() || p == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	terms := make([]pseudonym.Term, 0, len(p.Terms))
 	for _, t := range p.Terms {
@@ -643,10 +650,19 @@ func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[strin
 	terms = pseudonym.ExpandIdentities(terms)
 	table := pseudonym.NewTable(terms)
 	salt := []byte(p.Salt)
-	return table, salt, pseudonym.DeriveMapping(table, salt).Entries()
+	restore := pseudonym.DeriveMapping(table, salt).Entries()
+	var cloaker *pipeline.StemCloaker
+	if cfg.Governance.EffectiveCodeEnabled() {
+		cloaker = pipeline.NewStemCloaker(pipeline.StemCloakConfig{
+			Salt:     salt,
+			StopList: p.Code.StopList,
+			MaxStems: p.Code.MaxStems,
+		})
+	}
+	return table, salt, restore, cloaker
 }
 
-func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string) *NenyaGateway {
+func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string, pseudonymCloaker *pipeline.StemCloaker) *NenyaGateway {
 	var rpm, tpm int
 	if cfg.Governance.RatelimitMaxRPM != nil {
 		rpm = *cfg.Governance.RatelimitMaxRPM
@@ -683,6 +699,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 		PseudonymTable:      pseudonymTable,
 		PseudonymSalt:       pseudonymSalt,
 		PseudonymRestoreMap: pseudonymRestoreMap,
+		StemCloaker:         pseudonymCloaker,
 		Stats:               infra.NewUsageTracker(),
 		Metrics:             nil,
 		Logger:              logger,

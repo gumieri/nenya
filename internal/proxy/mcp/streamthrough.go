@@ -43,7 +43,7 @@ const maxHeldBytes = 1 << 20 // 1 MiB
 // stream-through path. Conservative by construction: every ineligible
 // combination keeps the proven buffered behavior. Exported so the
 // proxy-level pins exercise the real gate.
-func StreamThroughEligible(h Host, gw *gateway.NenyaGateway, agent config.AgentConfig, agentName, sourceFormat, canaryToken string) bool {
+func StreamThroughEligible(h Host, gw *gateway.NenyaGateway, agent config.AgentConfig, agentName, sourceFormat, canaryToken string, stemMap map[string]string) bool {
 	if !agent.MCP.EffectiveStreamThrough() {
 		return false
 	}
@@ -66,7 +66,7 @@ func StreamThroughEligible(h Host, gw *gateway.NenyaGateway, agent config.AgentC
 	// The egress guard needs the full-buffer verdict before the first byte
 	// reaches the client; guarded agents keep buffering (the guard runs in
 	// HandleBufferedStream exactly as before).
-	if h.ExfilGuardFor(gw, agentName) != nil {
+	if h.ExfilGuardFor(gw, agentName, stemMap) != nil {
 		return false
 	}
 	return true
@@ -86,7 +86,7 @@ func newLiveTap(h Host, gw *gateway.NenyaGateway, w http.ResponseWriter, toolInd
 // eligible (NENYA-370) and the writer can stream. Nil keeps the buffered
 // loop.
 func newStreamThroughTap(h Host, gw *gateway.NenyaGateway, opts ForwardOptions, w http.ResponseWriter) *liveTap {
-	if !StreamThroughEligible(h, gw, opts.Agent, opts.AgentName, opts.SourceFormat, opts.Canary.Token) {
+	if !StreamThroughEligible(h, gw, opts.Agent, opts.AgentName, opts.SourceFormat, opts.Canary.Token, opts.StemRestoreMap) {
 		return nil
 	}
 	tap := newLiveTap(h, gw, w, gw.MCPToolIndex)
@@ -454,7 +454,11 @@ func (t *liveTap) applyRoundOutcome(h Host, gw *gateway.NenyaGateway, buf *Buffe
 		}
 		return
 	}
-	ApplyExfilToBufferedSSE(h, gw, buf, agentName)
+	// The stream-through path carries no egress guard (eligibility gates
+	// on it), so the stem-map half of the restore is nil here; a guarded
+	// agent keeps buffering and takes the map through
+	// HandleBufferedStream instead.
+	ApplyExfilToBufferedSSE(h, gw, buf, agentName, nil)
 	ApplyCanaryToBufferedSSE(h, gw, buf, agentName, canary)
 	if buf.ExfilBlocked || buf.CanaryBlocked {
 		// A policy block is not a provider failure: record no outcome (a
@@ -488,7 +492,7 @@ func (t *liveTap) applyRoundOutcome(h Host, gw *gateway.NenyaGateway, buf *Buffe
 // chat format — a non-OpenAI-format target's raw frames cannot be forwarded
 // to a passthrough client (the conversion happens over the whole buffer in
 // the buffered path), so that round buffers and converts exactly as before.
-func streamThroughStep(h Host, ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, canary pipeline.CanarResult, tap *liveTap) (*BufferedSSE, bufferedOutcome, bool) {
+func streamThroughStep(h Host, ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, canary pipeline.CanarResult, tap *liveTap, stemMap map[string]string) (*BufferedSSE, bufferedOutcome, bool) {
 	if tap == nil || action.Kind != actionStream {
 		return nil, bufferedOutcome{}, false
 	}

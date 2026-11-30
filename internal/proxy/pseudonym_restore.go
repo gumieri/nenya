@@ -1,6 +1,10 @@
 package proxy
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/nenya/internal/gateway"
+)
 
 // restoreResponseTexts rewrites armed pseudonyms back to their declared
 // terms across every model-produced text surface of a buffered response
@@ -40,6 +44,30 @@ func restoreResponseTexts(responseMap map[string]interface{}, mapping map[string
 	// values (NENYA-357/C030).
 	restored += restoreAnthropicToolUseInputs(responseMap, replacer, mapping)
 	return restored
+}
+
+// mergedRestoreMap merges the gateway's derived declared-term restore map
+// with the request-scoped C050 stem-cloak map (NENYA-360). The declared
+// map covers every declared-term pseudonym; the stem map covers the cloak
+// renderings discovered for THIS request — both arm the same restore
+// surfaces (egress hold-back guard, ArgsRestorer, buffered walk). The
+// derived map is never mutated by the merge.
+func mergedRestoreMap(gw *gateway.NenyaGateway, stemMap map[string]string) map[string]string {
+	derived := gw.PseudonymRestoreMap
+	switch {
+	case len(stemMap) == 0:
+		return derived
+	case len(derived) == 0:
+		return stemMap
+	}
+	merged := make(map[string]string, len(derived)+len(stemMap))
+	for k, v := range derived {
+		merged[k] = v
+	}
+	for k, v := range stemMap {
+		merged[k] = v
+	}
+	return merged
 }
 
 // restoreAnthropicToolUseInputs restores pseudonyms in string values of
