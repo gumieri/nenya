@@ -152,23 +152,25 @@ type cloakSession struct {
 	// stemCanon holds the first-seen spelling PER (stem, shape class):
 	// the restore renders the class's own canonical, so a stem seen in
 	// spellings of different classes (`DEFAULTTIMEOUT` and
-	// `defaultTimeout`) restores each class exactly. Keyed by
-	// canonicalKey(key, shape).
-	stemCanon map[string]string
+	// `defaultTimeout`) restores each class exactly. Keyed by canonKey.
+	stemCanon map[canonKey]string
 	usedHex   map[string]bool // hex ids assigned this request (collision probes)
 	stems     int             // distinct stems so far (the cap counter)
 	maxStems  int
 	// canonicalSeen records which (stem, class) canonicals are already
 	// first-seen-locked (the dup-keep rule that makes the canonical
 	// independent of Go's randomized map iteration in the args walker).
-	canonicalSeen map[string]bool
+	canonicalSeen map[canonKey]bool
 	identifiers   int
 	cloaked       int
 }
 
-// canonicalKey composes the per-class canonical map key.
-func canonicalKey(key string, shape stemShape) string {
-	return key + "\x00" + strconv.Itoa(int(shape))
+// canonicalKey identifies one (stem, shape class) canonical cell.
+// Struct-keyed: the hot path composes it without per-occurrence string
+// allocation.
+type canonKey struct {
+	key   string
+	shape stemShape
 }
 
 // newSession opens a per-request cloak session accumulating renderings
@@ -182,9 +184,9 @@ func (c *StemCloaker) newSession(mapping map[string]string) *cloakSession {
 		c:             c,
 		mapping:       mapping,
 		stemHex:       map[string]string{},
-		stemCanon:     map[string]string{},
+		stemCanon:     map[canonKey]string{},
 		usedHex:       map[string]bool{},
-		canonicalSeen: map[string]bool{},
+		canonicalSeen: map[canonKey]bool{},
 		maxStems:      maxStems,
 	}
 }
@@ -401,8 +403,18 @@ func (s *cloakSession) cloakIdentifier(id string) (rendering, restored string, e
 	}
 	shape := stemShapeOf(stem)
 	canonical := s.canonicalFor(key, shape, stem)
+	// A same-class canonical restores verbatim (the identity transform):
+	// the docs promise the class's first-seen canonical, and only snake's
+	// ToLower would differ from it when the canonical itself carries
+	// inner caps (`foo_Bar` must come back as `foo_Bar`). A DIFFERENT-
+	// class occurrence keeps the class-normalized transform (the
+	// recorded fidelity trade for exotic variants).
+	restoredStem := canonical
+	if stemShapeOf(canonical) != shape {
+		restoredStem = renderRestoredStem(shape, canonical)
+	}
 	rendering = lead + prefix + renderCloakStem(shape, hexID) + trail
-	restored = lead + prefix + renderRestoredStem(shape, canonical) + trail
+	restored = lead + prefix + restoredStem + trail
 	return rendering, restored, nil
 }
 
@@ -435,7 +447,7 @@ func (s *cloakSession) assignStem(key, stem string) (string, error) {
 // visits values in, and a stem seen as `DEFAULTTIMEOUT` and later as
 // `defaultTimeout` restores each spelling exactly.
 func (s *cloakSession) canonicalFor(key string, shape stemShape, stem string) string {
-	ck := canonicalKey(key, shape)
+	ck := canonKey{key: key, shape: shape}
 	if s.canonicalSeen[ck] {
 		return s.stemCanon[ck]
 	}

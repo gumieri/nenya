@@ -397,6 +397,30 @@ func TestCloakStemsDanglingFenceCloaks(t *testing.T) {
 	}
 }
 
+// Round-2 review pin (LOW): a snake canonical WITH inner caps restores
+// verbatim — the class's first-seen canonical is the documented restore
+// target, and snake's ToLower transform would have returned `foo_bar`
+// for the user's `foo_Bar`. A different-class occurrence keeps the
+// class-normalized transform (the recorded fidelity trade).
+func TestCloakStemsExoticSnakeCanonicalRestores(t *testing.T) {
+	c := NewStemCloaker(StemCloakConfig{Salt: []byte("snake-pin-salt-012345678abc")})
+	sess := c.newSession(map[string]string{})
+	_, _, err := sess.cloakCode("var foo_Bar = 4\n")
+	if err != nil {
+		t.Fatalf("cloakCode: %v", err)
+	}
+	found := false
+	for rendering, restored := range sess.mapping {
+		found = true
+		if restored != "foo_Bar" {
+			t.Errorf("rendering %q restored %q, want the canonical verbatim %q", rendering, restored, "foo_Bar")
+		}
+	}
+	if !found {
+		t.Fatal("nothing was cloaked")
+	}
+}
+
 // Every emitted rendering is a legal Go identifier whose stripped core
 // matches the reserved cloak shape (the idempotency marker).
 func TestCloakRenderingsAreIdentifiers(t *testing.T) {
