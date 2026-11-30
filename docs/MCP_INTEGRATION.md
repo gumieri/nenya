@@ -45,8 +45,8 @@ Client Request (model: "build")
 2. For each referenced server, transforms MCP tools into OpenAI function tool format
 3. Tools are namespaced as `server__tool_name` (e.g., `memory__memory_search`)
 4. Tools are appended to the request's existing `tools[]` array
-5. A system prompt is injected instructing the LLM to use the MCP tools for memory/knowledge retrieval
-6. The `prefix_cache.stable_tools` optimization sorts all tools (including MCP) for deterministic ordering
+5. A system prompt is injected listing the injected tools with neutral usage wording, composed per server (NENYA-371): an agent-level `agents.<x>.mcp.instructions` replaces the per-server sections and server-provided text (trusted, verbatim; the neutral tool-list base is always kept); otherwise each contributing server contributes a section under the precedence chain `mcp_servers.<name>.instructions` (operator override, verbatim) > the server's own `initialize` instructions (remote-controlled text — enveloped as untrusted content when `governance.spotlight.enabled`, **dropped** when it is off, and verbatim only with `mcp_servers.<name>.trust_instructions: true`) > no section. The default path carries no memory-server wording
+6. The `prefix_cache.stable_tools` optimization sorts all tools (including MCP) for deterministic ordering; the prompt itself composes deterministically (config order, no timestamps) so it is byte-stable across requests with unchanged config — except that a reconnecting server may announce new `initialize` instructions, which changes the prompt from that point
 
 ### Multi-Turn Tool Execution (Per-Request)
 

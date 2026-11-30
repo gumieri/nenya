@@ -2106,6 +2106,20 @@ type MCPServerConfig struct {
 	// all (nothing was injected).
 	ToolInclude []string `json:"tool_include,omitempty"`
 	ToolExclude []string `json:"tool_exclude,omitempty"`
+	// Instructions is an operator-authored per-server usage guidance for
+	// the injected tool prompt (NENYA-371). Trusted content: injected
+	// verbatim, replacing whatever the server announced in its initialize
+	// result. Empty or whitespace-only = fall through the precedence
+	// chain (agent override > this > server-provided > neutral base).
+	Instructions string `json:"instructions,omitempty"`
+	// TrustInstructions opts the server's OWN initialize instructions out
+	// of the untrusted-content posture (NENYA-371): default false wraps
+	// them in the spotlight envelope (or drops them when spotlight is
+	// disabled — they never enter the system prompt raw); true injects
+	// them verbatim. Only set it for servers whose initialize text you
+	// control: it is remote-controlled input to every request's system
+	// prompt.
+	TrustInstructions *bool `json:"trust_instructions,omitempty"`
 }
 
 // MCPGuardConfig controls the Nenya-managed MCP tool-call argument
@@ -2170,6 +2184,13 @@ type AgentMCPConfig struct {
 	// some configured server of this agent actually exposes. Empty when
 	// ToolSearch is off.
 	ToolSearchFloor []string `json:"tool_search_floor,omitempty"`
+	// Instructions is an agent-level override for the injected MCP tool
+	// prompt (NENYA-371): when set, it replaces the per-server sections
+	// and any server-provided instructions with this text (trusted,
+	// verbatim). The neutral tool-list base is always kept. Empty or
+	// whitespace-only = unset. Precedence: agent > per-server override >
+	// server-provided > base only.
+	Instructions string `json:"instructions,omitempty"`
 	// StreamThrough enables the stream-through MCP tool loop (NENYA-370):
 	// upstream frames are forwarded to the client as they arrive instead of
 	// being withheld until the loop ends. The first MCP-named tool-call delta

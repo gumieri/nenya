@@ -24,8 +24,9 @@ import (
 // a Host carrying a nil proxy must not be used for dispatching paths.
 // Some interface methods accept the host for signature uniformity with
 // their call sites while never dereferencing it (GuardBufferedLine,
-// CanaryBufferedLine, InjectMCPSystemPrompt, the auto-search helpers) —
-// implementations must not read hidden state from that fact.
+// CanaryBufferedLine, the auto-search helpers) — implementations must not
+// read hidden state from that fact. (injectMCPSystemPrompt is a free
+// function, not a method; listed here only as call-site context.)
 type Host interface {
 	// APIKeyName renders an API key's safe logging/metric name.
 	APIKeyName(apiKey *config.ApiKey) string

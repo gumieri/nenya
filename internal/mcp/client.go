@@ -41,6 +41,9 @@ type Client struct {
 	// where Close lands while in-flight CallTools still recover).
 	closed     atomic.Bool
 	serverInfo ImplementationInfo
+	// instructions is the initialize result's usage guidance (NENYA-371),
+	// guarded by mu like serverInfo.
+	instructions string
 	// recoveryGen counts completed session recoveries; recoverMu makes
 	// recovery single-flight so concurrent broken-session callers trigger
 	// exactly one rebuild and then each replay their call once.
@@ -186,6 +189,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		return fmt.Errorf("client closed during initialization")
 	}
 	c.serverInfo = initResult.ServerInfo
+	c.instructions = initResult.Instructions
 	c.initialized.Store(true)
 	c.mu.Unlock()
 	c.logger.Info("MCP client initialized",
@@ -303,6 +307,17 @@ func (c *Client) ServerName() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.serverInfo.Name
+}
+
+// Instructions returns the usage guidance the server announced in its
+// initialize result (NENYA-371). Empty until initialized; refreshed by the
+// handshake on every session recovery. Remote-controlled text — callers
+// must apply the untrusted-content posture before composing it anywhere
+// privileged.
+func (c *Client) Instructions() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.instructions
 }
 
 func (c *Client) Ready() bool {
