@@ -1027,6 +1027,20 @@ func validateMCPServerConfigs(cfg *Config, logger *slog.Logger) []string {
 					"server", name, "header", header)
 			}
 		}
+		// NENYA-372: a malformed {secret:...} reference is an operator typo
+		// (unclosed, empty path, nested braces) — fail the load loudly.
+		// Well-formed references pass here; whether they RESOLVE is decided
+		// at transport construction, fail-closed per server.
+		headerNames := make([]string, 0, len(server.Headers))
+		for header := range server.Headers {
+			headerNames = append(headerNames, header)
+		}
+		slices.Sort(headerNames)
+		for _, header := range headerNames {
+			if err := ValidateHeaderSecretRefs(header, server.Headers[header]); err != nil {
+				errs = append(errs, fmt.Sprintf("mcp_servers[%q].headers: malformed secret reference: %v", name, err))
+			}
+		}
 	}
 	return errs
 }

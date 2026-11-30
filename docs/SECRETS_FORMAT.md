@@ -430,6 +430,43 @@ is operator-managed and outside the secret store; treat it as a secret file
 local authenticating proxy. `api_keys[].allowed_tools` (see below) caps which
 tools a key may invoke regardless of the server's own credentials.
 
+**Referencing the secrets document from MCP headers (NENYA-372).** A header
+value may embed `{secret:<path>}` references instead of carrying a plaintext
+credential:
+
+```json
+"mcp_servers": {
+  "zread": {
+    "url": "https://api.z.ai/api/mcp/zread/sse",
+    "headers": { "Authorization": "Bearer {secret:provider_keys.zai-coding-plan}" },
+    "required_headers": ["Authorization"]
+  }
+}
+```
+
+The path names an entry in the resolved secrets document — the closed set is
+`provider_keys.<name>`, `api_keys.<name>.token`, and `client_token`. The
+credential is substituted at **transport construction** (startup, SIGHUP
+reload, and session rebuild): the header the gateway stores for diagnostics
+keeps the reference text (which is not secret), while the wire carries the
+resolved value — which never appears in logs, metrics, or diagnostics.
+Composition is explicit: a value may mix literal text and several references
+(`"team-{secret:provider_keys.team}"`). Resolution is fail-closed: a
+reference that names a missing entry, resolves to an empty value, or is
+malformed (`{secret:}` — rejected at load as a typo — or left unresolvable by
+a vanished secret at reload) takes the server out of service exactly like a
+missing `required_headers` entry (`503 error_kind=mcp_unavailable`), never an
+unauthenticated call. A malformed reference (unclosed, empty path, nested
+braces) fails the whole config load; a well-formed one that cannot resolve
+fails only its server, without wedging the reload. Two continuity notes: if
+the referenced `provider_keys` entry ALSO backs a still-configured LLM
+provider, its disappearance is caught earlier by the NENYA-166 reload
+continuity guard, which rejects the whole reload (the previous gateway keeps
+serving with its last-known-good credentials — the MCP server is not
+individually taken out of service, and no unauthenticated call happens on
+either side); and `nenya config set` remains the supported way to rotate the
+underlying entry without either effect.
+
 #### Upgrading from earlier versions
 
 Installs whose credentials are placeholders or old quick-start literals will

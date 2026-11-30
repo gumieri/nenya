@@ -549,7 +549,7 @@ func TestExtractInputJSONFromPart_MissingField(t *testing.T) {
 func TestBuildMCPClients_EmptyConfig(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPServers = map[string]config.MCPServerConfig{}
-	clients, _ := buildMCPClients(cfg, testLogger())
+	clients, _ := buildMCPClients(cfg, testSecrets(), testLogger())
 
 	if clients == nil {
 		t.Fatal("expected non-nil clients map")
@@ -565,7 +565,7 @@ func TestBuildMCPClients_SkipsEmptyURL(t *testing.T) {
 		"empty-url": {URL: ""},
 		"valid-url": {URL: "http://localhost:3000/sse"},
 	}
-	clients, _ := buildMCPClients(cfg, testLogger())
+	clients, _ := buildMCPClients(cfg, testSecrets(), testLogger())
 
 	if len(clients) != 1 {
 		t.Errorf("expected 1 client (empty URL skipped), got %d", len(clients))
@@ -584,7 +584,7 @@ func TestBuildMCPClients_MultipleServers(t *testing.T) {
 		"server-a": {URL: "http://localhost:3000/sse"},
 		"server-b": {URL: "http://localhost:3001/sse", Timeout: 30, KeepAliveInterval: 60},
 	}
-	clients, _ := buildMCPClients(cfg, testLogger())
+	clients, _ := buildMCPClients(cfg, testSecrets(), testLogger())
 
 	if len(clients) != 2 {
 		t.Errorf("expected 2 clients, got %d", len(clients))
@@ -877,7 +877,7 @@ func TestBuildMCPClientsRequiresDeclaredHeaders(t *testing.T) {
 		},
 	}
 
-	clients, unavailable := buildMCPClients(cfg, logger)
+	clients, unavailable := buildMCPClients(cfg, testSecrets(), logger)
 	if _, ok := clients["ok"]; !ok {
 		t.Error("server with its required header must be connected")
 	}
