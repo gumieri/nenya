@@ -45,6 +45,22 @@ func TestVerhoeffTableClosure(t *testing.T) {
 	}
 }
 
+// verhoeffCheckDigit computes the Verhoeff check digit for the given
+// digit string (per Wikipedia: append a 0, run the checksum, the
+// correct digit is inv(c) — the appended 0 consumes permutation index 0,
+// so the real digits start at p index 1). Test-only fixture generator:
+// production only VALIDATES (verhoeffValid), so this lives in the test
+// file to stay invisible to the dead-code ratchet (NENYA-334 — a
+// production-dead symbol fails CI even when a test calls it).
+func verhoeffCheckDigit(num string) int {
+	d := digits(num + "0")
+	c := 0
+	for i, digit := range reversed(d) {
+		c = verhoeffD[c][verhoeffP[i%8][digit]]
+	}
+	return verhoeffInv[c]
+}
+
 // TestVerhoeffVectors checks the validators against published vectors —
 // "236" → check digit 3 and "2363" validates (Wikipedia's worked
 // example). The Aadhaar-shaped fixture is DERIVED with the fixed tables

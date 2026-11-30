@@ -88,19 +88,6 @@ var verhoeffP = [8][10]int{
 // verhoeffInv is the Verhoeff inversion table.
 var verhoeffInv = [10]int{0, 4, 3, 2, 1, 5, 6, 7, 8, 9}
 
-// verhoeffCheckDigit computes the Verhoeff check digit for the given
-// digit string (per Wikipedia: append a 0, run the checksum, the
-// correct digit is inv(c) — the appended 0 consumes permutation index 0,
-// so the real digits start at p index 1).
-func verhoeffCheckDigit(num string) int {
-	d := digits(num + "0")
-	c := 0
-	for i, digit := range reversed(d) {
-		c = verhoeffD[c][verhoeffP[i%8][digit]]
-	}
-	return verhoeffInv[c]
-}
-
 // verhoeffValid reports whether s (digits only, separators stripped) is
 // a valid Verhoeff-protected number — the Aadhaar checksum. An empty
 // digit sequence is invalid.
