@@ -828,6 +828,14 @@ func (acc *SSEAccumulator) Result() *BufferedSSE {
 }
 
 func bufferStreamResponse(ctx context.Context, r io.Reader, logger *slog.Logger, servingModel string, servingTarget routing.UpstreamTarget) (*bufferedSSE, error) {
+	return bufferStreamResponseWithTap(ctx, r, logger, servingModel, servingTarget, nil)
+}
+
+// bufferStreamResponseWithTap is bufferStreamResponse with an optional
+// live-forwarding tap (NENYA-370): when tap is non-nil, every consumed frame
+// is classified and — when the classification allows — written to the client
+// while the accumulation proceeds unchanged (RawBytes, tool calls, usage).
+func bufferStreamResponseWithTap(ctx context.Context, r io.Reader, logger *slog.Logger, servingModel string, servingTarget routing.UpstreamTarget, tap *liveTap) (*bufferedSSE, error) {
 	acc := NewSSEAccumulator(logger)
 	// AUD-10 (NENYA-218): tool-call extraction follows the serving target's
 	// wire format — an Anthropic/Gemini-format target's tool calls must be
@@ -845,7 +853,15 @@ func bufferStreamResponse(ctx context.Context, r io.Reader, logger *slog.Logger,
 		default:
 		}
 
-		if acc.ProcessLine(scanner.Text()) {
+		line := scanner.Text()
+		done := acc.ProcessLine(line)
+		if tap != nil {
+			// Observe AFTER ProcessLine: the accumulator state (tool-call
+			// names, finish reason) is current, and the tap forwards the
+			// same canonical frame shape ProcessLine wrote to Raw.
+			tap.observe(acc, line)
+		}
+		if done {
 			break
 		}
 	}

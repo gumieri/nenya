@@ -2170,6 +2170,22 @@ type AgentMCPConfig struct {
 	// some configured server of this agent actually exposes. Empty when
 	// ToolSearch is off.
 	ToolSearchFloor []string `json:"tool_search_floor,omitempty"`
+	// StreamThrough enables the stream-through MCP tool loop (NENYA-370):
+	// upstream frames are forwarded to the client as they arrive instead of
+	// being withheld until the loop ends. The first MCP-named tool-call delta
+	// stops forwarding (the loop executes and re-dispatches; the client sees
+	// the content prefix followed by the next round). Ineligible combinations
+	// keep the buffered loop: egress-guard/canary-active agents (the guard
+	// verdict needs the full buffer before the first byte), Anthropic/Gemini/
+	// Responses client formats (their replay is a format conversion, not a
+	// passthrough), and non-OpenAI-format serving targets. Default off.
+	StreamThrough *bool `json:"stream_through,omitempty"`
+}
+
+// EffectiveStreamThrough reports the resolved stream-through state
+// (nil-safe; default off).
+func (m *AgentMCPConfig) EffectiveStreamThrough() bool {
+	return m != nil && m.StreamThrough != nil && *m.StreamThrough
 }
 
 // DiscoveryConfig controls dynamic model discovery from upstream

@@ -463,6 +463,13 @@ func ForwardToUpstreamWithMCP(h Host, gw *gateway.NenyaGateway,
 	totalToolCalls := 0
 	actualIter := 0
 
+	// NENYA-370: stream-through eligibility is request-scoped — the agent
+	// opt-in, an OpenAI-family client format, no canary marker (the tripwire
+	// needs the full-buffer verdict), and no egress guard. The tap forwards
+	// frames live while the loop keeps buffering; every ineligible
+	// combination keeps the buffered loop.
+	live := newStreamThroughTap(h, gw, opts, w)
+
 	// NENYA-140: the whole tool loop is one traced stage; thread the loop
 	// span back into r so re-dispatches parent to it, not the root.
 	// Gateway-rooted: the multi-turn loop is work the gateway initiates, so
@@ -500,6 +507,7 @@ loop:
 			LastBuf:         &lastBuf,
 			ActualIter:      &actualIter,
 			TotalToolCalls:  &totalToolCalls,
+			Live:            live,
 		}
 		switch mcpIteration(h, in) {
 		case mcpIterContinue:
@@ -513,8 +521,15 @@ loop:
 	if lastBuf != nil {
 		gw.Logger.Warn("MCP loop exhausted, replaying last response",
 			"max_iterations", maxIter, "agent", opts.AgentName)
-		ReplayGuardedBufferedWithProvider(mcpLoopCtx, h, gw, w, lastBuf, lastBufProviderName(lastBuf), opts.AgentName, opts.SourceFormat, opts.APIKey)
 		RecordMCPUsage(h, gw, lastBuf, opts.AgentName)
+		// Stream-through (NENYA-370): the last round's frames are already on
+		// the wire — replaying would duplicate them, so the stream ends with
+		// an in-band terminator instead.
+		if lastBuf.StreamedToClient {
+			writeStreamThroughTerminator(live, infra.ErrorKindInternal, fmt.Sprintf("MCP loop exhausted after %d iterations", maxIter))
+		} else {
+			ReplayGuardedBufferedWithProvider(mcpLoopCtx, h, gw, w, lastBuf, lastBufProviderName(lastBuf), opts.AgentName, opts.SourceFormat, opts.APIKey)
+		}
 		return
 	}
 
@@ -526,6 +541,70 @@ const (
 	mcpIterReturn
 	mcpIterStop
 )
+
+// serveLastBuffered replays the last good buffer, or — when the
+// stream-through tap already put its frames on the wire — ends the stream
+// with an in-band terminator instead (NENYA-370; a replay would duplicate
+// the bytes).
+func serveLastBuffered(h Host, in mcpIterInput, termKind infra.ErrorKind, termMsg string) {
+	last := *in.LastBuf
+	if last.StreamedToClient {
+		writeStreamThroughTerminator(in.Live, termKind, termMsg)
+		return
+	}
+	ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, last, lastBufProviderName(last), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
+}
+
+// finishWithBuffered terminates the loop with buf as the served response:
+// replays it unless the stream-through tap already put its frames on the
+// wire — a round that streamed to its NATURAL end needs nothing (the
+// client already has content, finish, and [DONE]) — then claims the usage
+// (idempotent for a buffer whose iteration already claimed it —
+// NENYA-193). Failure terminals after a streamed round use
+// failTerminalWithBuffered instead.
+func finishWithBuffered(h Host, in mcpIterInput, buf *BufferedSSE) {
+	if !buf.StreamedToClient {
+		ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, buf, lastBufProviderName(buf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
+	}
+	RecordMCPUsage(h, in.GW, buf, in.Opts.AgentName)
+}
+
+// failTerminalWithBuffered is the FAILURE terminal for a round whose frames
+// already streamed (NENYA-370): the in-band error terminator ends the
+// stream (a replay would duplicate; silence would strand the client
+// mid-JSON), then claims the usage.
+func failTerminalWithBuffered(h Host, in mcpIterInput, buf *BufferedSSE, message string) {
+	if buf.StreamedToClient {
+		writeStreamThroughTerminator(in.Live, infra.ErrorKindInternal, message)
+	} else {
+		ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, buf, lastBufProviderName(buf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
+	}
+	RecordMCPUsage(h, in.GW, buf, in.Opts.AgentName)
+}
+
+// executeMCPIntercepted executes the round's MCP tool calls and appends the
+// results to the working payload. Returns false when the loop must return —
+// execution failed, or the updated payload could not be marshaled (the
+// terminal response is handled here either way).
+func executeMCPIntercepted(h Host, in mcpIterInput, working map[string]interface{}, buf *BufferedSSE, mcpCalls []MCPToolCall) bool {
+	in.GW.Logger.Info("MCP tool calls intercepted",
+		"mcp_calls", len(mcpCalls),
+		"iteration", in.Iteration+1,
+		"agent", in.Opts.AgentName)
+
+	if !ExecuteAndAppendMCPResults(h, in, working, mcpCalls, buf) {
+		return false
+	}
+
+	updatedPayload, err := json.Marshal(working)
+	if err != nil {
+		in.GW.Logger.Error("failed to marshal updated payload for MCP loop", "err", err)
+		failTerminalWithBuffered(h, in, buf, "MCP loop: failed to persist tool results")
+		return false
+	}
+	*in.OriginalPayload = updatedPayload
+	return true
+}
 
 type MCPIterInput struct {
 	// H is carried for signature uniformity with the per-iteration helpers
@@ -542,6 +621,9 @@ type MCPIterInput struct {
 	LastBuf         **BufferedSSE
 	ActualIter      *int
 	TotalToolCalls  *int
+	// Live carries the stream-through tap (NENYA-370); nil keeps the
+	// buffered loop.
+	Live *liveTap
 }
 
 // handleMCPBufferOutcome resolves a buffered upstream outcome that
@@ -579,12 +661,20 @@ func mcpIteration(h Host, in mcpIterInput) int {
 			// usage was claimed by recordMCPIterationUsage at its own
 			// iteration, so this call is an idempotent no-op (NENYA-193).
 			RecordMCPUsage(h, in.GW, *in.LastBuf, in.Opts.AgentName)
-			ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, *in.LastBuf, lastBufProviderName(*in.LastBuf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
+			serveLastBuffered(h, in, infra.ErrorKindInternal, "MCP loop deadline exceeded")
 		} else {
 			h.WriteSSEError(in.GW, in.W, http.StatusRequestTimeout, "MCP loop deadline exceeded")
 		}
 		return mcpIterReturn
 	default:
+	}
+	// Stream-through (NENYA-370): the client write failed — the peer is
+	// gone. Stop the loop instead of dispatching further rounds (each would
+	// bill upstream and execute side-effecting tools for nobody).
+	if in.Live != nil && in.Live.err != nil {
+		in.GW.Logger.Info("MCP loop: client disconnected mid-stream, stopping",
+			"agent", in.Opts.AgentName, "iterations", *in.ActualIter)
+		return mcpIterReturn
 	}
 
 	in.GW.Metrics.RecordMCPLoopIteration(in.Opts.AgentName)
@@ -611,6 +701,7 @@ func mcpIteration(h Host, in mcpIterInput) int {
 		Canary:          in.Opts.Canary,
 		SourceFormat:    in.Opts.SourceFormat,
 		WindowCompacted: in.Opts.WindowCompacted,
+		Live:            in.Live,
 	})
 	// NENYA-135: each loop iteration dispatched one upstream request whose
 	// cl100k estimate was recorded at dispatch — record this iteration's
@@ -631,7 +722,7 @@ func mcpIteration(h Host, in mcpIterInput) int {
 		in.GW.Logger.Warn("MCP loop: upstream failed, streaming last response",
 			"iteration", in.Iteration, "err", err)
 		if *in.LastBuf != nil {
-			ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, *in.LastBuf, lastBufProviderName(*in.LastBuf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
+			serveLastBuffered(h, in, infra.ErrorKindInternal, "All upstream providers failed")
 			return mcpIterReturn
 		}
 		h.WriteSSEError(in.GW, in.W, http.StatusBadGateway, "All upstream providers failed")
@@ -644,8 +735,7 @@ func mcpIteration(h Host, in mcpIterInput) int {
 			"has_content", buf.HasContent,
 			"finish_reason", buf.FinishReason,
 			"raw_bytes_len", len(buf.RawBytes))
-		ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, buf, lastBufProviderName(buf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
-		RecordMCPUsage(h, in.GW, buf, in.Opts.AgentName)
+		finishWithBuffered(h, in, buf)
 		return mcpIterReturn
 	}
 
@@ -653,32 +743,20 @@ func mcpIteration(h Host, in mcpIterInput) int {
 	*in.TotalToolCalls += len(mcpCalls)
 
 	if len(mcpCalls) > 0 {
-		in.GW.Logger.Info("MCP tool calls intercepted",
-			"mcp_calls", len(mcpCalls),
-			"non_mcp_calls", len(nonMcpCalls),
-			"iteration", in.Iteration+1,
-			"agent", in.Opts.AgentName)
-
-		if !ExecuteAndAppendMCPResults(h, in, working, mcpCalls, buf) {
+		if !executeMCPIntercepted(h, in, working, buf, mcpCalls) {
 			return mcpIterReturn
 		}
-
-		updatedPayload, err := json.Marshal(working)
-		if err != nil {
-			in.GW.Logger.Error("failed to marshal updated payload for MCP loop", "err", err)
-			RecordMCPUsage(h, in.GW, buf, in.Opts.AgentName)
-			ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, buf, lastBufProviderName(buf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
-			return mcpIterReturn
-		}
-		*in.OriginalPayload = updatedPayload
 	}
 
 	if len(mcpCalls) == 0 && len(nonMcpCalls) > 0 {
 		in.GW.Logger.Debug("MCP loop: non-MCP tool calls only, replaying",
 			"non_mcp_calls", len(nonMcpCalls),
 			"raw_bytes_len", len(buf.RawBytes))
-		ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, buf, lastBufProviderName(buf), in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
-		RecordMCPUsage(h, in.GW, buf, in.Opts.AgentName)
+		// Stream-through: the client tool call held until its round resolved
+		// and delivered complete (or — if the round spliced on an MCP call —
+		// withheld; the re-dispatch re-emits it), so nothing is left to
+		// replay.
+		finishWithBuffered(h, in, buf)
 		return mcpIterReturn
 	}
 
@@ -820,13 +898,56 @@ func RescanAppendedMessages(h Host, in mcpIterInput, working map[string]any, app
 func handleRescanFailure(h Host, in mcpIterInput, err error) {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		if in.LastBuf != nil && *in.LastBuf != nil {
-			ReplayGuardedBufferedWithProvider(in.MCPLoopCtx, h, in.GW, in.W, *in.LastBuf, (*in.LastBuf).ProviderName, in.Opts.AgentName, in.Opts.SourceFormat, in.Opts.APIKey)
+			serveLastBuffered(h, in, infra.ErrorKindInternal, "MCP loop deadline exceeded")
 			return
 		}
 		h.WriteSSEError(in.GW, in.W, http.StatusRequestTimeout, "MCP loop deadline exceeded")
 		return
 	}
+	// Stream-through: a pipeline rejection after frames are on the wire must
+	// render as an in-band SSE error event with the CURATED message and kind
+	// (mirroring writePipelineRejection's errors.As resolution — the raw
+	// err.Error() is the underlying failure, not the client-facing text),
+	// not a raw JSON body (the response writer already committed 200 + SSE).
+	if in.LastBuf != nil && (*in.LastBuf).StreamedToClient {
+		kind, message := pipelineRejectionKindMessage(err)
+		writeStreamThroughTerminator(in.Live, kind, message)
+		return
+	}
 	h.WritePipelineRejection(in.GW, in.W, err)
+}
+
+// pipelineRejectionKindMessage resolves a pipeline failure to its curated
+// client-facing kind and message (the terminator twin of
+// writePipelineRejection's errors.As ladder). The fallback — an error that
+// is neither StrictError nor RejectError — is the class writePipelineRejection
+// deliberately fails open on: it never surfaces raw internal error text.
+func pipelineRejectionKindMessage(err error) (infra.ErrorKind, string) {
+	var strict *pipeline.StrictError
+	if errors.As(err, &strict) {
+		kind := strict.Kind
+		if kind == "" {
+			kind = infra.ErrorKindInternal
+		}
+		message := strict.Message
+		if message == "" {
+			message = pipeline.StrictAbortMessage
+		}
+		return kind, message
+	}
+	var reject *pipeline.RejectError
+	if errors.As(err, &reject) {
+		kind := reject.Kind
+		if kind == "" {
+			kind = infra.ErrorKindInternal
+		}
+		message := reject.Message
+		if message == "" {
+			message = "request rejected by pipeline policy"
+		}
+		return kind, message
+	}
+	return infra.ErrorKindInternal, pipeline.StrictAbortMessage
 }
 
 // bufferedDispatch groups forwardBuffered's request-scoped parameters
@@ -844,6 +965,10 @@ type bufferedDispatch struct {
 	Canary          pipeline.CanarResult
 	SourceFormat    string
 	WindowCompacted bool
+	// Live carries the stream-through tap (NENYA-370). Nil keeps the
+	// buffered behavior; non-nil forwards frames to the client as they are
+	// consumed while the buffering proceeds unchanged.
+	Live *liveTap
 }
 
 // ForwardBuffered dispatches a non-streaming request and buffers the whole
@@ -876,7 +1001,7 @@ sweep:
 		// max_retries bounds the retry budget; the forward sweep continues
 		// while it does not matter, but once the budget is spent the
 		// request ends rather than sweeping further.
-		if maxRetries > 0 && attempt > maxRetries {
+		if retryBudgetSpent(maxRetries, attempt) {
 			gw.Logger.Warn("max retries reached in buffered mode",
 				"attempt", attempt, "max", maxRetries, "agent", agentName)
 			break
@@ -908,6 +1033,19 @@ sweep:
 		if action.Kind == actionError {
 			attempt++
 		}
+		// Stream-through (NENYA-370): a live tap consumes the streaming
+		// action with per-frame forwarding. The outcome semantics mirror
+		// HandleBufferedAction's actionStream branch (the only branch the
+		// tap can take — it exists precisely for streaming actions).
+		if result, outcome, handled := streamThroughStep(h, ctx, gw, target, cooldownDuration, agentName, action, canary, d.Live); handled {
+			if result != nil {
+				return result, nil
+			}
+			if outcome.Step == BufferedStepNext {
+				continue
+			}
+			break sweep
+		}
 		result, outcome := HandleBufferedAction(h, ctx, gw, i, targets, target, cooldownDuration, agentName, action, attempt, sameTargetRetries, maxRetries, canary)
 		if result != nil {
 			return result, nil
@@ -919,9 +1057,7 @@ sweep:
 			// Same-target retry when no later target remains dispatchable and
 			// the same-target budget allows it (mirrors the chat loop: 413 is
 			// failover-only, and backoff applies only before the repeat).
-			if outcome.Status == http.StatusRequestEntityTooLarge ||
-				hasLaterDispatchableTarget(gw, targets, i) ||
-				sameTargetRetries >= maxSameTargetRetries {
+			if retryAdvance(gw, targets, i, outcome, sameTargetRetries, maxSameTargetRetries) {
 				continue
 			}
 			sameTargetRetries++
@@ -936,6 +1072,21 @@ sweep:
 	}
 
 	return nil, fmt.Errorf("all %d upstream targets exhausted", len(targets))
+}
+
+// retryAdvance decides whether a BufferedStepRetry outcome advances to the
+// next target (true) instead of repeating this one: 413 is failover-only, a
+// later dispatchable target wins, and the same-target budget caps repeats.
+func retryAdvance(gw *gateway.NenyaGateway, targets []routing.UpstreamTarget, i int, outcome bufferedOutcome, sameTargetRetries, maxSameTargetRetries int) bool {
+	return outcome.Status == http.StatusRequestEntityTooLarge ||
+		hasLaterDispatchableTarget(gw, targets, i) ||
+		sameTargetRetries >= maxSameTargetRetries
+}
+
+// retryBudgetSpent reports whether the retry budget is exhausted: the sweep
+// ends rather than sweeping further. A disabled budget (<= 0) never spends.
+func retryBudgetSpent(maxRetries, attempt int) bool {
+	return maxRetries > 0 && attempt > maxRetries
 }
 
 // hasLaterDispatchableTarget reports whether any target after index i can be

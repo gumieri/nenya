@@ -115,6 +115,7 @@ MCP integration is enabled per-agent:
 |-------|------|---------|-------------|
 | `servers` | []string | (none) | Names of MCP servers from the top-level `mcp_servers` config |
 | `max_iterations` | int | `10` | Maximum MCP tool call rounds per request |
+| `stream_through` | bool | `false` | Stream-through tool loop (NENYA-370): upstream frames are forwarded to the client as they arrive instead of being withheld until the loop ends. The first MCP-named tool-call delta stops forwarding (the loop executes and re-dispatches; the client sees the content prefix followed by the next round — the splice is documented, not hidden). Ineligible requests keep the buffered loop: egress-guard- or canary-active agents, Anthropic/Gemini/Responses client formats (their replay is a format conversion), and rounds served by non-OpenAI-format targets. |
 | `auto_search` | bool | `false` | Automatically search MCP servers for relevant context before forwarding |
 | `auto_save` | bool | `false` | Automatically store assistant responses to MCP server after streaming |
 | `search_tool` | string | (auto) | MCP tool name for auto-search. Auto-discovers a tool prefixed with `search` if not set. |
