@@ -87,6 +87,14 @@ type InterceptRequest struct {
 	// the strong half of the tool-egress policy's sensitivity signal.
 	SecretsRedacted bool
 
+	// StemMapping is set in place by the pseudonym interceptor's C050
+	// stem-cloak stage: the cloak renderings emitted for THIS request
+	// (rendering -> restored identifier). The response path merges it
+	// with the gateway's derived declared-term map so cloaked identifiers
+	// in the model's reply restore to their originals. Nil when the cloak
+	// stage did not run (feature off or nothing cloaked).
+	StemMapping map[string]string
+
 	// SkipTFIDFPrune is set by the proxy when the per-agent cache_aware policy
 	// is active for a cache-rich provider and the payload fits the hard limit:
 	// the TF-IDF tail prune is skipped so the provider prefix cache can do the
@@ -322,7 +330,9 @@ func (c *InterceptorChain) List() []Interceptor {
 
 // deterministicSecurityInterceptor marks the fail-closed deterministic
 // security interceptors that make up the MCP loop's rescan subset
-// (redaction, entropy, tier-1 injection). Membership is opt-in by
+// (redaction, entropy, tier-1 injection, and — since NENYA-357 — the
+// declared-term pseudonym interceptor whose C050 stage also cloaks
+// appended tool results' Go code). Membership is opt-in by
 // construction: a new security stage only joins the rescan by implementing
 // the marker — review every new strict security interceptor for marker
 // membership (spotlighting is a deliberate non-member: the MCP path

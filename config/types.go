@@ -212,6 +212,8 @@ type PseudonymConfig struct {
 	// every declared value — so treat it like a credential and keep it
 	// stable across restarts.
 	Salt string `json:"salt,omitempty"`
+	// Code configures the C050 Go identifier-stem cloak (default off).
+	Code *PseudonymCodeConfig `json:"code,omitempty"`
 }
 
 // EffectivePseudonymEnabled reports whether pseudonymization is on
@@ -220,9 +222,49 @@ func (g *GovernanceConfig) EffectivePseudonymEnabled() bool {
 	return g.Pseudonym != nil && g.Pseudonym.EffectiveEnabled()
 }
 
+// EffectiveCodeEnabled reports whether the C050 Go identifier-stem cloak
+// is on (nil-safe; default OFF).
+func (g *GovernanceConfig) EffectiveCodeEnabled() bool {
+	return g.Pseudonym != nil && g.Pseudonym.EffectiveCodeEnabled()
+}
+
 // EffectiveEnabled reports whether the pseudonym section is on (nil-safe).
 func (p *PseudonymConfig) EffectiveEnabled() bool {
 	return p != nil && p.Enabled != nil && *p.Enabled
+}
+
+// PseudonymCodeConfig configures the C050 identifier-stem cloak for Go
+// code surfaces (default off): identifiers inside fenced Go blocks,
+// Go-file-shaped message content, and tool-call argument string values
+// are replaced with shape-preserving deterministic cloaks. It keys on the
+// same salt as the declared terms and requires governance.pseudonym to
+// carry it.
+type PseudonymCodeConfig struct {
+	// Enabled turns Go identifier-stem cloaking on (requires the
+	// pseudonym section's salt; the declared-terms requirement is waived
+	// when only code cloaking is wanted).
+	Enabled *bool `json:"enabled,omitempty"`
+	// StopList lists full identifiers (matched case-insensitively) that
+	// are never cloaked, on top of the built-in exemptions (keywords,
+	// predeclared identifiers, package qualifiers, stems of three
+	// characters or fewer, err/ctx/buf).
+	StopList []string `json:"stop_list,omitempty"`
+	// MaxStems caps the distinct stems one request may cloak (default
+	// 8192); a breach is a fail-closed 503 rather than a half-cloaked
+	// dispatch.
+	MaxStems int `json:"max_stems,omitempty"`
+}
+
+// MaxPseudonymCodeStems bounds the operator-declared per-request stem
+// budget for the C050 Go identifier-stem cloak (governance.pseudonym
+// .code.max_stems). It lives left of internal/pipeline, which aliases it
+// for its own default handling.
+const MaxPseudonymCodeStems = 1 << 16
+
+// EffectiveCodeEnabled reports whether Go identifier-stem cloaking is on
+// (nil-safe; default OFF).
+func (p *PseudonymConfig) EffectiveCodeEnabled() bool {
+	return p != nil && p.Code != nil && p.Code.Enabled != nil && *p.Code.Enabled
 }
 
 // ExfilGuardConfig configures deterministic output-side egress control:

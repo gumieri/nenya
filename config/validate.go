@@ -2075,16 +2075,42 @@ var pseudonymKinds = map[string]bool{
 
 // validatePseudonymConfig checks the pseudonymization config (NENYA-357):
 // enabling requires declared terms, a stable salt of usable length, and
-// kinds the pseudonym renderer knows.
+// kinds the pseudonym renderer knows. The C050 code cloak (NENYA-360)
+// requires the section's salt, waives the declared-terms requirement for
+// code-only operators, and bounds its budget.
 func validatePseudonymConfig(cfg *Config) []string {
 	g := cfg.Governance.Pseudonym
-	if g == nil || !g.EffectiveEnabled() {
+	if g == nil {
 		return nil
 	}
 	var errs []string
-	if len(g.Terms) == 0 {
+	if !g.EffectiveEnabled() {
+		// Diagnose a code-only misconfiguration at load: the cloak keys
+		// on the section's salt, so it cannot run without the section.
+		if g.EffectiveCodeEnabled() {
+			return []string{"governance.pseudonym.code.enabled: requires governance.pseudonym.enabled (the salt scopes the cloak space)"}
+		}
+		return validatePseudonymCode(g)
+	}
+	codeEnabled := g.EffectiveCodeEnabled()
+	if len(g.Terms) == 0 && !codeEnabled {
 		errs = append(errs, "governance.pseudonym.terms: must declare at least one term when enabled")
 	}
+	errs = append(errs, validatePseudonymTerms(g)...)
+	// The code sub-section validates whenever present, enabled or not —
+	// inert-at-runtime is no excuse for loading an invalid budget.
+	errs = append(errs, validatePseudonymCode(g)...)
+	if strings.TrimSpace(g.Salt) == "" {
+		errs = append(errs, "governance.pseudonym.salt: must be set when enabled (it scopes the pseudonym space; rotation re-keys every pseudonym)")
+	} else if len(g.Salt) < pseudonymMinSaltChars {
+		errs = append(errs, fmt.Sprintf("governance.pseudonym.salt: must be at least %d characters when enabled (it is key material — treat it like a credential)", pseudonymMinSaltChars))
+	}
+	return errs
+}
+
+// validatePseudonymTerms checks the declared-term list.
+func validatePseudonymTerms(g *PseudonymConfig) []string {
+	var errs []string
 	for i, t := range g.Terms {
 		if strings.TrimSpace(t.Value) == "" {
 			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].value: must not be blank", i))
@@ -2096,10 +2122,24 @@ func validatePseudonymConfig(cfg *Config) []string {
 			errs = append(errs, fmt.Sprintf("governance.pseudonym.terms[%d].kind: %q is not a declared kind (company, person, domain, identifier, custom)", i, t.Kind))
 		}
 	}
-	if strings.TrimSpace(g.Salt) == "" {
-		errs = append(errs, "governance.pseudonym.salt: must be set when enabled (it scopes the pseudonym space; rotation re-keys every pseudonym)")
-	} else if len(g.Salt) < pseudonymMinSaltChars {
-		errs = append(errs, fmt.Sprintf("governance.pseudonym.salt: must be at least %d characters when enabled (it is key material — treat it like a credential)", pseudonymMinSaltChars))
+	return errs
+}
+
+// validatePseudonymCode checks the C050 code-cloak sub-section (NENYA-360)
+// whenever it is present — inert-at-runtime is no excuse for loading an
+// invalid budget.
+func validatePseudonymCode(g *PseudonymConfig) []string {
+	if g.Code == nil {
+		return nil
+	}
+	var errs []string
+	if g.Code.MaxStems < 0 || g.Code.MaxStems > MaxPseudonymCodeStems {
+		errs = append(errs, fmt.Sprintf("governance.pseudonym.code.max_stems: must be between 0 and %d (0 uses the built-in default)", MaxPseudonymCodeStems))
+	}
+	for i, s := range g.Code.StopList {
+		if strings.TrimSpace(s) == "" {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.stop_list[%d]: must not be blank", i))
+		}
 	}
 	return errs
 }

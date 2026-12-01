@@ -1420,27 +1420,31 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 			EntropyRedacted:  pipelineOutcome.EntropyRedacted,
 			WindowCompacted:  pipelineOutcome.WindowCompacted,
 			InjectedMCPTools: req.InjectedMCPTools,
+			StemRestoreMap:   pipelineOutcome.StemMapping,
+			PreChainEstimate: pipelineOutcome.PreChainEstimate,
 		})
 		return
 	}
 
 	p.forwardToUpstream(gw, w, r, forwardOptions{
-		Targets:         req.Targets,
-		Payload:         req.Payload,
-		Stream:          req.Stream,
-		Cooldown:        req.Cooldown,
-		TokenCount:      req.TokenCount,
-		AgentName:       req.AgentName,
-		Agent:           req.Agent,
-		MaxRetries:      req.MaxRetries,
-		CacheKey:        req.CacheKey,
-		KeyRef:          req.KeyRef,
-		SourceFormat:    req.SourceFormat,
-		APIKey:          apiKey,
-		Canary:          canaryResult,
-		Screen:          screen,
-		EntropyRedacted: pipelineOutcome.EntropyRedacted,
-		WindowCompacted: pipelineOutcome.WindowCompacted,
+		Targets:          req.Targets,
+		Payload:          req.Payload,
+		Stream:           req.Stream,
+		Cooldown:         req.Cooldown,
+		TokenCount:       req.TokenCount,
+		AgentName:        req.AgentName,
+		Agent:            req.Agent,
+		MaxRetries:       req.MaxRetries,
+		CacheKey:         req.CacheKey,
+		KeyRef:           req.KeyRef,
+		SourceFormat:     req.SourceFormat,
+		APIKey:           apiKey,
+		Canary:           canaryResult,
+		Screen:           screen,
+		EntropyRedacted:  pipelineOutcome.EntropyRedacted,
+		WindowCompacted:  pipelineOutcome.WindowCompacted,
+		StemRestoreMap:   pipelineOutcome.StemMapping,
+		PreChainEstimate: pipelineOutcome.PreChainEstimate,
 	})
 }
 
@@ -1541,9 +1545,11 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 		stripInvisibleTexts(guard, responseMap)
 	}
 	// NENYA-357: the buffered pseudonym restore — see
-	// restoreResponseTexts for the ordering contract.
-	if len(gw.PseudonymRestoreMap) > 0 {
-		if n := restoreResponseTexts(responseMap, gw.PseudonymRestoreMap); n > 0 {
+	// restoreResponseTexts for the ordering contract. The map merges the
+	// gateway's derived declared terms with the request-scoped C050 stem
+	// renderings (NENYA-360).
+	if mapping := mergedRestoreMap(gw, egress.StemRestoreMap); len(mapping) > 0 {
+		if n := restoreResponseTexts(responseMap, mapping); n > 0 {
 			gw.Metrics.RecordPseudonymRestored(n)
 		}
 	}

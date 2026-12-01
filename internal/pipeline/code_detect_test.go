@@ -82,3 +82,48 @@ func searchString(s, sub string) bool {
 	}
 	return false
 }
+
+// C050: the interior bounds exclude the fence lines themselves — the
+// region the stem cloaker scans.
+func TestCodeSpanInteriorOffsets(t *testing.T) {
+	text := "before\n```go\nfunc main() {\n\tbody()\n}\n```\nafter"
+	spans := DetectCodeFences(text)
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	span := spans[0]
+	interior := text[span.InteriorStart:span.InteriorEnd]
+	if interior != "func main() {\n\tbody()\n}\n" {
+		t.Errorf("interior mismatch: %q", interior)
+	}
+	if strings.Contains(text[span.InteriorStart:span.InteriorEnd], "```") {
+		t.Errorf("interior must exclude the fence lines: %q", interior)
+	}
+}
+
+// C050: whole-content Go-file identification — the head of the text must
+// carry a package clause after optional comments/build lines; prose that
+// merely contains the word "package" is not a Go file.
+func TestLooksLikeGoFile(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"plain package clause", "package telemetry\n\nfunc F() {}\n", true},
+		{"build tag and comments", "//go:build linux\n\n// Package telemetry does things.\npackage telemetry\n\nfunc F() {}\n", true},
+		{"block comment header", "/*\nCopyright header.\n*/\npackage main\n", true},
+		{"crlf", "package main\r\n\r\nfunc F() {}\r\n", true},
+		{"prose mentioning package", "To package things, run:\n\n1. step one\n2. step two\n", false},
+		{"snippet without clause", "func F() {\n\treturn\n}\n", false},
+		{"empty", "", false},
+		{"package mid-file only", "log line\nsome output\npackage reference in prose\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := LooksLikeGoFile(tt.text); got != tt.want {
+				t.Errorf("LooksLikeGoFile = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

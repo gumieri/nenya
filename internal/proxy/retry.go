@@ -130,6 +130,10 @@ type bufferedEgressOpts struct {
 	// SigCache is the caller-namespaced thought-signature view (NENYA-189).
 	// A nil view fails closed: the buffered path records no signature state.
 	SigCache infra.ThoughtSignatureKV
+	// StemRestoreMap is the request-scoped C050 cloak rendering map
+	// (NENYA-360) — the buffered restore merges it with the gateway's
+	// derived declared-term map.
+	StemRestoreMap map[string]string
 }
 
 // retryLoop encapsulates the state and logic for retrying upstream requests.
@@ -337,6 +341,7 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 		tokenCount:      rl.opts.TokenCount,
 		apiKey:          rl.opts.APIKey,
 		canary:          rl.opts.Canary,
+		stemMap:         rl.opts.StemRestoreMap,
 		dispatchAt:      action.DispatchAt,
 	}, action)
 	if result.Terminal {
@@ -368,6 +373,18 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 	return actionOutcome{handled: true}
 }
 
+// observeCloakTokenInflation observes the C050 token-inflation histogram
+// (NENYA-360): the dispatched estimate against the pre-chain estimate,
+// ONLY on requests whose stems were cloaked. The delta is the whole
+// chain's — documented: on a trimming request it can land negative, and
+// the canary marker rides post-chain so it is inside the dispatched
+// estimate.
+func observeCloakTokenInflation(gw *gateway.NenyaGateway, dp dispatchParams, agentName string, target routing.UpstreamTarget, inputEstimate int) {
+	if len(dp.StemRestoreMap) > 0 && dp.PreChainEstimate > 0 {
+		gw.Metrics.ObserveCloakTokenInflation(agentName, target.Model, target.Provider, inputEstimate-dp.PreChainEstimate)
+	}
+}
+
 // handleNonStreamingActionOutcome maps a non-streaming attempt result to a
 // loop outcome (the actionResponse case plus the defensive default).
 func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
@@ -379,6 +396,7 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 		Screen:          rl.opts.Screen,
 		EntropyRedacted: rl.opts.EntropyRedacted,
 		SigCache:        scopedThoughtSigCache(rl.gw, rl.opts.APIKey),
+		StemRestoreMap:  rl.opts.StemRestoreMap,
 	}
 	result := rl.p.handleNonStreamingResponse(rl.gw, rl.w, rl.r, target, rl.opts.AgentName, rl.opts.SourceFormat, action, rl.opts.CacheKey, rl.opts.Cooldown, egress)
 	if result.Terminal {
@@ -961,6 +979,8 @@ func (rl *retryLoop) prepareAndSend(idx int, target routing.UpstreamTarget, payl
 		SourceFormat:         rl.opts.SourceFormat,
 		WindowCompacted:      rl.opts.WindowCompacted,
 		UnknownFieldsAudited: &rl.telemetry,
+		StemRestoreMap:       rl.opts.StemRestoreMap,
+		PreChainEstimate:     rl.opts.PreChainEstimate,
 	})
 }
 
@@ -1256,6 +1276,7 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 	inputEstimate := gw.CountRequestTokens(payload)
 	gw.Calibration.RecordEstimate(target.Model, inputEstimate)
 	gw.Metrics.RecordTokens("input", target.Model, agentName, target.Provider, inputEstimate)
+	observeCloakTokenInflation(gw, dp, agentName, target, inputEstimate)
 
 	req, verifiedBody, err := p.buildUpstreamRequest(gw, r.Context(), r.Method, target.URL, transformedBody, target.Provider, target.Model, agentName, target.Credential, r.Header)
 	if err != nil {

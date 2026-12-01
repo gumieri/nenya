@@ -493,6 +493,96 @@ chat-routed traffic or accept the passthrough exposure explicitly (the
 CONFIGURATION row documents the boundary alongside the sibling
 `tool_egress` knob).
 
+**Identifier-stem cloaking (C050, NENYA-360).** Beyond declared terms,
+`governance.pseudonym.code` (default OFF, requires the section's salt;
+declared terms are optional when only code cloaking is wanted) cloaks
+PROJECT-SPECIFIC IDENTIFIER STEMS inside Go code surfaces, so the source
+the model reads carries the project's names nowhere: fenced blocks tagged
+`go`/`golang`, whole message content identified as a Go file (a
+conservative head scan — comments, build lines, then a `package <name>`
+clause before any other code line; a bare snippet needs a fence), and
+string values inside tool-call `arguments` that pass the same test. The
+scanner is `go/scanner` run with mode 0 — the standard library's own Go
+lexer, so comments and string/rune literals are never tokenized (their
+content can never cloak), keywords are distinct token kinds, and
+fragments/diffs still scan. Fence pairing is cloak-local and starts at
+the first fence line: a dangling trailing open fence (a truncated tool
+result ending mid-block) extends to EOF and still cloaks, instead of
+silently disabling fence coverage; a fence line with trailing tokens
+(```go x) is not a fence line and its code does not cloak. Exemptions:
+predeclared identifiers, the package clause name, PACKAGE QUALIFIERS —
+an identifier whose successor is a selector dot AND that names an import
+the surface declares (collected in a first pass; the only reliable
+signal at token level, so `strings.Builder` keeps `strings` while a
+receiver chain like `p.exactRe.FindAllStringIndex` still cloaks both the
+non-import qualifiers and the members) — stems of three runes or fewer,
+the `err`/`ctx`/`buf` stop-list plus the operator `stop_list`, and
+already cloaked output. Shape preservation: underscore affixes and
+conventional `Get/Set/Is/Has/New/Err` prefixes (stripped only at a case
+boundary AND only at conventional casing — `ErrNoProvider` splits,
+`Errorf`/`Errno`/`island` do not, `NEWX` is a constant, not a
+constructor) survive around a deterministic stem rendering: `zz`+12-hex
+in the occurrence's case class, SIX mutually distinct classes matching
+the common Go casing families — `zz<hex>` (all-lower), `zZ<hex>`
+(lower-camel), `Zz<hex>` (upper-camel), `zz_<hex>` (snake), `ZZ_<HEX>`
+(screaming), `ZZ<HEX>` (all caps) — a reserved, LEGAL-IDENTIFIER shape
+that makes the pass idempotent (re-sent history and the MCP rescan
+recognize their own output) and the model's reasoning surface
+compilable. The canonical restore spelling locks PER (stem, class), so a
+stem seen as `DEFAULTTIMEOUT`, `defaultTimeout`, and `DefaultTimeout`
+restores each spelling exactly (round-1 review fix — a single per-stem
+canonical restored one class's spelling for every occurrence, producing
+nonexistent identifiers). Renderings are pure functions of (salt,
+lowercase stem, case class) — the C010 cache-stability property — with
+same-hex collisions resolved by deterministic re-probing. Exotic
+spellings WITHIN one class (a snake with inner caps, `foo_Bar`) share
+the class rendering and restore to its first-seen canonical — the same
+recorded fidelity trade as the declared patcher's case variants. The
+emitted renderings ride a REQUEST-SCOPED map (`InterceptRequest
+.StemMapping` → `ForwardOptions.StemRestoreMap`) merged with the derived
+declared map at the three restore arming sites (egress hold-back guard,
+`ArgsRestorer`, buffered walk): the response side cannot re-derive it,
+but nothing persists — restart with the same salt and re-send the same
+code and the same renderings re-derive byte-identically. Restore renders
+the class's first-seen spelling in the occurrence's case class, so
+exported/unexported never flips. The MCP STREAM-THROUGH path stands
+down whenever the cloak stage armed (the renderings map grows mid-loop
+as the rescan cloaks appended tool results — a request-start snapshot
+cannot see that, so those requests keep the guarded buffered loop).
+Recorded route boundary: the MCP loop's model-produced CLIENT-executable
+tool-call arguments (the non-MCP partition) replay with the raw upstream
+frames — pseudonyms and cloak renderings there reach the executing
+client unrestored (the gateway cannot rewrite frames client tools
+execute from without desynchronizing them; the chat funnel restores that
+channel through the ArgsRestorer). The cloak occurrence count is
+`nenya_cloak_stems_total`, and `nenya_cloak_token_inflation` histograms
+the dispatched-vs-pre-chain estimate delta (NENYA-157's two measures) on
+cloaked requests on BOTH the chat funnel and the MCP loop's dispatches —
+the honest whole-chain delta, negative on trimming requests,
+canary-inclusive. Measured: ~8.0 MB/s and ~5.3k allocs per ~16 KiB
+fixture with the session rebuilt per request (first-seen assignment
+included — `BenchmarkCloakStems`), the C020 scanner's band. Honest
+limits, documented in the CONFIGURATION row: the model loses API
+knowledge for renamed external members (no stdlib symbol table —
+`strings.Builder` reads `strings.Zz…`; the `stop_list` is the operator's
+lever for kept names); NEW code the model writes may redeclare a real
+(cloaked, hence invisible) project name; naming-convention drift
+(unconventional names cloak wholesale); a cloak-shaped real identifier
+(`zz`+12 hex) would be skipped as already cloaked; an invented
+case-class variant of a rendering restores as an unmatched suffix; the
+restore tables scale with the rendering count (the guard counts via one
+alternation pass above 16 keys — metric-skewed against the per-key
+counter on nested renderings, replacement unaffected — the ArgsRestorer
+indexes keys by first byte). The C020 flat-args boundary CLOSED with
+this phase: JSON-decodeable arguments now take the declared-term patch
+on their string values through the decode/re-encode pass (the same
+channel C030 already restores), with `json.Number` values byte-verbatim
+— a declared domain inside an argument's Go source no longer ships raw
+while the identifiers next to it are cloaked. Non-UTF-8 or non-JSON
+arguments degrade to the flat patch (a re-encode would persist decoder
+U+FFFD repairs into untouched values); non-string `arguments`
+(already-object form) skip both passes.
+
 ## Output-Side Defenses (Stream Path)
 
 The upstream SSE stream flows through pluggable egress filters before reaching

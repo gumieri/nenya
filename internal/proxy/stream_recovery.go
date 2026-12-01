@@ -48,6 +48,11 @@ type streamResponseOpts struct {
 	// dispatchAt is when the upstream request was sent (NENYA-178): the start
 	// of the TTFT clock recorded for this target on streaming paths.
 	dispatchAt time.Time
+
+	// stemMap is the request-scoped C050 cloak rendering map (NENYA-360):
+	// the stream's restore surfaces arm with the merged derived + stem
+	// map. A continuation re-dispatch carries it unchanged.
+	stemMap map[string]string
 }
 
 // streamContinuation carries the state for transparent stream continuation:
@@ -278,6 +283,7 @@ func (p *Proxy) tryContinueStream(gw *gateway.NenyaGateway, w http.ResponseWrite
 		Streaming:       true,
 		SourceFormat:    opts.sourceFormat,
 		WindowCompacted: opts.windowCompacted,
+		StemRestoreMap:  opts.stemMap,
 	})
 	if newAction.Kind != actionStream {
 		gw.Metrics.RecordStreamContinuation(target.Model, target.Provider, "gave_up_redispatch")

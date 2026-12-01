@@ -26,6 +26,9 @@ type PseudonymInterceptor struct {
 	enabled  bool
 	table    *pseudonym.Table
 	patcher  *pseudonym.Patcher
+	// cloaker is the C050 stem cloaker (nil = the feature is off and the
+	// stage costs nothing). Set after construction via SetCodeCloaker.
+	cloaker *StemCloaker
 	// patchMu serializes Patch calls: the shared patcher accumulates its
 	// occurrence mapping across requests, and the map write is not
 	// concurrent-safe. Patching is fast (one fused regex pass), so
@@ -44,13 +47,28 @@ type PseudonymInterceptor struct {
 // pseudonym (and, measured in the C010 spike, busts the upstream prompt
 // cache completely).
 func NewPseudonymInterceptor(table *pseudonym.Table, salt []byte, metrics *infra.Metrics) *PseudonymInterceptor {
+	if table == nil {
+		// Code-cloak-only wiring (C050): no declared terms, but the salt
+		// still scopes the cloak space.
+		table = pseudonym.NewTable(nil)
+	}
 	return &PseudonymInterceptor{
 		name:     "pseudonym",
 		priority: 11,
-		enabled:  table != nil && len(table.Terms()) > 0,
+		enabled:  len(table.Terms()) > 0,
 		table:    table,
 		patcher:  pseudonym.NewPatcher(table, salt),
 		metrics:  metrics,
+	}
+}
+
+// SetCodeCloaker arms the C050 Go identifier-stem cloak stage (NENYA-360).
+// A nil cloaker disables the stage. Called at chain assembly time, before
+// the interceptor serves.
+func (p *PseudonymInterceptor) SetCodeCloaker(c *StemCloaker) {
+	p.cloaker = c
+	if c != nil {
+		p.enabled = true
 	}
 }
 
@@ -76,17 +94,25 @@ func (p *PseudonymInterceptor) CanHandle(_ context.Context, req *InterceptReques
 	return p.enabled && len(req.Messages) > 0
 }
 
-// Process patches declared terms in message text. Mutations are applied
-// in place, preserving the payload's original []interface{} message slice
-// type for downstream consumers. Tool-call argument surfaces are
-// deliberately untouched: the arguments are JSON-ENCODED documents where
-// flat term matching would corrupt structure (pseudonyms inside tool
-// arguments, and the matching restore there, are a later phase's scope).
+// Process patches declared terms in message text and cloaks Go identifier
+// stems in Go code surfaces (C050, when the code cloaker is armed).
+// Mutations are applied in place, preserving the payload's original
+// []interface{} message slice type for downstream consumers.
+//
+// Surfaces: message body text (system/user/assistant/tool content) takes
+// the flat declared-term pass; tool-call arguments decode as JSON and
+// every string value takes the declared patch plus — when the value reads
+// as Go source — the identifier-stem cloak, re-encoding canonically when
+// changed (the C020 flat-args boundary closes for decode-re-encodeable
+// JSON; non-JSON arguments degrade to the flat declared patch). Go
+// identifier tokens inside Go surfaces are owned by the cloak (identifier
+// shapes preserved); declared terms own prose, comments, and literals.
 func (p *PseudonymInterceptor) Process(_ context.Context, req *InterceptRequest) (*InterceptResult, error) {
 	patched := 0
 	modified := false
-	// The arguments surface stays untouched (see Process's contract above);
-	// a no-op keeps the walker from treating args as body text.
+	// The declared walker's arguments fn stays a no-op: the C050 stage
+	// owns the arguments surface (decode/re-encode — flat matching would
+	// corrupt JSON structure the way it would break code).
 	noop := func(content string) string { return content }
 	patch := func(content string) string {
 		res := p.patcher.Patch(content)
@@ -99,6 +125,33 @@ func (p *PseudonymInterceptor) Process(_ context.Context, req *InterceptRequest)
 	// request on a gateway-lifetime mutex.
 	p.patchMu.Lock()
 	defer p.patchMu.Unlock()
+	// C050 stage: cloak project-specific identifier stems in Go code
+	// surfaces before the declared-term pass — the cloak owns identifier
+	// tokens (rendered in identifier-safe shapes); the declared pass owns
+	// prose, comments, and string-literal occurrences. The arguments
+	// surface (decode/re-encode with the declared patch on string values)
+	// runs regardless of the cloak being armed; the emitted renderings
+	// ride req.StemMapping to the response path.
+	var sess *cloakSession
+	if p.cloaker != nil {
+		if req.StemMapping == nil {
+			req.StemMapping = map[string]string{}
+		}
+		sess = p.cloaker.newSession(req.StemMapping)
+	}
+	for _, msg := range req.Messages {
+		cloakedSubs, argsChanged, err := processMessageCodeAndArgs(msg, sess, patch)
+		if err != nil {
+			return nil, err
+		}
+		if cloakedSubs > 0 {
+			p.metrics.RecordCloakStems(cloakedSubs)
+			modified = true
+		}
+		if argsChanged {
+			modified = true
+		}
+	}
 	for _, msg := range req.Messages {
 		if WalkMessageTextArgs(msg, patch, noop) {
 			modified = true

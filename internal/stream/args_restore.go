@@ -31,7 +31,10 @@ type ArgsRestorer struct {
 	// can never shadow the longer key.
 	keys   []argsKey
 	maxRaw int
-	// pending holds the raw (unrestored) held tail per call key.
+	// byByte indexes the keys by first byte (C050: a cloak-enabled
+	// conversation arms thousands of renderings — the per-position scan
+	// must touch a bucket, not the whole key set).
+	byByte  map[byte][]argsKey
 	pending map[string]string
 }
 
@@ -62,9 +65,14 @@ func NewArgsRestorer(mapping map[string]string) *ArgsRestorer {
 			keys[j], keys[j-1] = keys[j-1], keys[j]
 		}
 	}
+	byByte := make(map[byte][]argsKey, 8)
+	for _, k := range keys {
+		byByte[k.raw[0]] = append(byByte[k.raw[0]], k)
+	}
 	return &ArgsRestorer{
 		keys:    keys,
 		maxRaw:  maxRaw,
+		byByte:  byByte,
 		pending: make(map[string]string),
 	}
 }
@@ -88,7 +96,7 @@ func (ar *ArgsRestorer) restoreOnce(text string) (string, []argsMatch) {
 	for i := 0; i < len(text); {
 		matched := ""
 		canonical := ""
-		for _, k := range ar.keys {
+		for _, k := range ar.byByte[text[i]] {
 			if i+len(k.raw) <= len(text) && strings.HasPrefix(text[i:], k.raw) {
 				matched = k.raw
 				canonical = k.canonical
@@ -151,7 +159,7 @@ func (ar *ArgsRestorer) RestoreDelta(key, fragment string) (string, bool) {
 	}
 	for s := limit; s > 0; s-- {
 		suffix := fresh[len(fresh)-s:]
-		for _, k := range ar.keys {
+		for _, k := range ar.byByte[suffix[0]] {
 			if len(suffix) < len(k.raw) && strings.HasPrefix(k.raw, suffix) {
 				holdBytes = s
 				break

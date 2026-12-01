@@ -765,17 +765,19 @@ func mcpIteration(h Host, in mcpIterInput) int {
 	}
 
 	buf, err := ForwardBuffered(h, in.GW, in.MCPLoopCtx, in.R, bufferedDispatch{
-		Targets:         in.Opts.Targets,
-		Payload:         working,
-		Cooldown:        in.Opts.Cooldown,
-		TokenCount:      in.Opts.TokenCount,
-		AgentName:       in.Opts.AgentName,
-		MaxRetries:      in.Opts.MaxRetries,
-		APIKey:          in.Opts.APIKey,
-		Canary:          in.Opts.Canary,
-		SourceFormat:    in.Opts.SourceFormat,
-		WindowCompacted: in.Opts.WindowCompacted,
-		Live:            in.Live,
+		Targets:          in.Opts.Targets,
+		Payload:          working,
+		Cooldown:         in.Opts.Cooldown,
+		TokenCount:       in.Opts.TokenCount,
+		AgentName:        in.Opts.AgentName,
+		MaxRetries:       in.Opts.MaxRetries,
+		APIKey:           in.Opts.APIKey,
+		Canary:           in.Opts.Canary,
+		SourceFormat:     in.Opts.SourceFormat,
+		WindowCompacted:  in.Opts.WindowCompacted,
+		Live:             in.Live,
+		StemRestoreMap:   in.Opts.StemRestoreMap,
+		PreChainEstimate: in.Opts.PreChainEstimate,
 	})
 	// NENYA-135: each loop iteration dispatched one upstream request whose
 	// cl100k estimate was recorded at dispatch — record this iteration's
@@ -959,6 +961,20 @@ func RescanAppendedMessages(h Host, in mcpIterInput, working map[string]any, app
 		handleRescanFailure(h, in, err)
 		return err
 	}
+	// NENYA-360: tool results the loop appended may carry Go code whose
+	// stems the cloak just discovered — merge their renderings into the
+	// request's shared restore map so the model's reply restores. The map
+	// reference is shared with the caller's ForwardOptions (chat.go
+	// initializes it when the cloak stage ran), so in-place writes
+	// propagate; a nil map means the cloak stage never ran and there is
+	// nothing to merge into.
+	if len(req.StemMapping) > 0 && in.Opts.StemRestoreMap != nil {
+		for rendering, restored := range req.StemMapping {
+			if _, dup := in.Opts.StemRestoreMap[rendering]; !dup {
+				in.Opts.StemRestoreMap[rendering] = restored
+			}
+		}
+	}
 	return nil
 }
 
@@ -1043,6 +1059,14 @@ type bufferedDispatch struct {
 	// buffered behavior; non-nil forwards frames to the client as they are
 	// consumed while the buffering proceeds unchanged.
 	Live *liveTap
+	// StemRestoreMap is the request-scoped C050 cloak rendering map
+	// (NENYA-360): the buffered guards arm their restore with the merged
+	// derived + stem map.
+	StemRestoreMap map[string]string
+	// PreChainEstimate is the token estimate taken just before the
+	// interceptor chain ran (NENYA-360's inflation-histogram baseline),
+	// threaded so MCP loop dispatches observe the histogram too.
+	PreChainEstimate int
 }
 
 // ForwardBuffered dispatches a non-streaming request and buffers the whole
@@ -1092,17 +1116,19 @@ sweep:
 		// the per-attempt semantics there (each attempt is a distinct
 		// logical dispatch in the multi-turn loop).
 		action := h.PrepareAndSend(gw, r, DispatchParams{
-			Idx:             i,
-			Targets:         targets,
-			Target:          target,
-			Payload:         workingPayload,
-			Cooldown:        cooldownDuration,
-			TokenCount:      tokenCount,
-			AgentName:       agentName,
-			APIKey:          apiKey,
-			Streaming:       false,
-			SourceFormat:    sourceFormat,
-			WindowCompacted: windowCompacted,
+			Idx:              i,
+			Targets:          targets,
+			Target:           target,
+			Payload:          workingPayload,
+			Cooldown:         cooldownDuration,
+			TokenCount:       tokenCount,
+			AgentName:        agentName,
+			APIKey:           apiKey,
+			Streaming:        false,
+			SourceFormat:     sourceFormat,
+			WindowCompacted:  windowCompacted,
+			StemRestoreMap:   d.StemRestoreMap,
+			PreChainEstimate: d.PreChainEstimate,
 		})
 		if action.Kind == actionError {
 			attempt++
@@ -1111,7 +1137,7 @@ sweep:
 		// action with per-frame forwarding. The outcome semantics mirror
 		// HandleBufferedAction's actionStream branch (the only branch the
 		// tap can take — it exists precisely for streaming actions).
-		if result, outcome, handled := streamThroughStep(h, ctx, gw, target, cooldownDuration, agentName, action, canary, d.Live); handled {
+		if result, outcome, handled := streamThroughStep(h, ctx, gw, target, cooldownDuration, agentName, action, canary, d.Live, d.StemRestoreMap); handled {
 			if result != nil {
 				return result, nil
 			}
@@ -1120,7 +1146,7 @@ sweep:
 			}
 			break sweep
 		}
-		result, outcome := HandleBufferedAction(h, ctx, gw, i, targets, target, cooldownDuration, agentName, action, attempt, sameTargetRetries, maxRetries, canary)
+		result, outcome := HandleBufferedAction(h, ctx, gw, i, targets, target, cooldownDuration, agentName, action, attempt, sameTargetRetries, maxRetries, canary, d.StemRestoreMap)
 		if result != nil {
 			return result, nil
 		}
@@ -1219,7 +1245,7 @@ type bufferedOutcome struct {
 // concurrency slot, records cooldown/failure state, and either stops the
 // retry sweep, waits out a cooldown retry, or fails over. Every path frees
 // the per-model slot acquired by prepareAndSend (idempotent release).
-func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, attempt, localRetries, maxRetries int, canary pipeline.CanarResult) (*BufferedSSE, BufferedOutcome) {
+func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, attempt, localRetries, maxRetries int, canary pipeline.CanarResult, stemMap map[string]string) (*BufferedSSE, BufferedOutcome) {
 	// Every path must free the per-model concurrency slot acquired by
 	// prepareAndSend (idempotent release).
 	defer action.ReleaseSlot()
@@ -1288,7 +1314,7 @@ func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway,
 		}
 		return nil, bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
 	case actionStream:
-		buf, err := HandleBufferedStream(h, ctx, action, target, gw, cooldownDuration, agentName, canary)
+		buf, err := HandleBufferedStream(h, ctx, action, target, gw, cooldownDuration, agentName, canary, stemMap)
 		if err != nil {
 			// A buffering failure caused by the client going away is
 			// connection-scoped (NENYA-42): release the probe slot instead of
@@ -1314,7 +1340,7 @@ func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway,
 // HandleBufferedStream consumes a streaming dispatch action into a buffered
 // response (the stream-when-buffered path): applies the exfil/canary guards
 // line-by-line and returns the accumulated buffer or the stream error.
-func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, target routing.UpstreamTarget, gw *gateway.NenyaGateway, cooldownDuration time.Duration, agentName string, canary pipeline.CanarResult) (*BufferedSSE, error) {
+func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, target routing.UpstreamTarget, gw *gateway.NenyaGateway, cooldownDuration time.Duration, agentName string, canary pipeline.CanarResult, stemMap map[string]string) (*BufferedSSE, error) {
 	defer action.Cancel()
 	buf, err := bufferStreamResponse(ctx, action.Resp.Body, gw.Logger, target.Model, target)
 	_ = action.Resp.Body.Close()
@@ -1327,7 +1353,7 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 	// ExfilGuard (Phase 050): the MCP loop replays buffered SSE bytes
 	// verbatim, bypassing the streaming filter pipeline — apply the URL
 	// egress policy over the buffered frames before they reach callers.
-	ApplyExfilToBufferedSSE(h, gw, buf, agentName)
+	ApplyExfilToBufferedSSE(h, gw, buf, agentName, stemMap)
 	ApplyCanaryToBufferedSSE(h, gw, buf, agentName, canary)
 	if buf.ExfilBlocked || buf.CanaryBlocked {
 		// A policy block is not a provider failure: record no outcome (a
@@ -1368,8 +1394,8 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 // A block verdict truncates the buffer to the frames before the
 // violation; callers detect it via buf.ExfilBlocked and terminate with
 // the structured block payload instead of replaying.
-func ApplyExfilToBufferedSSE(h Host, gw *gateway.NenyaGateway, buf *BufferedSSE, agentName string) {
-	guard := h.ExfilGuardFor(gw, agentName)
+func ApplyExfilToBufferedSSE(h Host, gw *gateway.NenyaGateway, buf *BufferedSSE, agentName string, stemMap map[string]string) {
+	guard := h.ExfilGuardFor(gw, agentName, stemMap)
 	if guard == nil || buf == nil || len(buf.RawBytes) == 0 {
 		return
 	}

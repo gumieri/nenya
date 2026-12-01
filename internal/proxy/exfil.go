@@ -47,16 +47,19 @@ type canaryScanHits struct {
 }
 
 // pseudonymRestoreGuardFor builds the TEXT-path egress guard for a request
-// (NENYA-357): the effective exfil guard with the derived restore armed
-// when both features are on; a hold-only guard (URL policy disabled, log
-// action) with restore when pseudonymization is on but exfil is off; the
-// plain exfil guard when pseudonymization is off. The tool-args channel
-// builds its own instance via exfilGuardFor and must NOT carry the
-// restore: response tool arguments pass through with pseudonyms (their
-// restore is a later phase's scope), and rewriting model-produced
-// arguments in flight would desynchronize the client's tool execution.
-func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuard {
-	if len(gw.PseudonymRestoreMap) == 0 {
+// (NENYA-357): the effective exfil guard with the restore armed when
+// either restore source is present — the gateway's derived declared-term
+// map, or the request-scoped C050 stem map — merged when both exist; a
+// hold-only guard (URL policy disabled, log action) with restore when
+// pseudonymization is on but exfil is off; the plain exfil guard when both
+// are absent. The tool-args channel builds its own instance via
+// exfilGuardFor and must NOT carry the restore (its streamed-argument
+// restore is the ArgsRestorer, NENYA-357/C030 — rewriting model-produced
+// arguments in flight here would desynchronize the client's tool
+// execution).
+func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string, stemMap map[string]string) *stream.ExfilGuard {
+	restoreMap := mergedRestoreMap(gw, stemMap)
+	if len(restoreMap) == 0 {
 		return exfilGuardFor(gw, agentName)
 	}
 	guard := exfilGuardFor(gw, agentName)
@@ -64,7 +67,7 @@ func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string) *strea
 		guard = stream.NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, gw.Metrics)
 		guard.DisableURLPolicy()
 	}
-	guard.SetPseudonymRestore(gw.PseudonymRestoreMap)
+	guard.SetPseudonymRestore(restoreMap)
 	return guard
 }
 

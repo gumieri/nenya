@@ -65,6 +65,12 @@ type contentPipelineOutcome struct {
 	// compaction: auto cache-breakpoint anchoring stands down for such a
 	// request (NENYA-185).
 	WindowCompacted bool
+	// StemMapping is the request-scoped C050 cloak map the interceptor's
+	// stem-cloak stage emitted (nil when the stage did not run).
+	StemMapping map[string]string
+	// PreChainEstimate is the token estimate taken just before the chain
+	// ran (the C050 inflation-histogram baseline).
+	PreChainEstimate int
 }
 
 // applyContentPipeline runs the shared preprocessing stages (prefix
@@ -144,9 +150,9 @@ func (p *Proxy) applyContentPipeline(gw *gateway.NenyaGateway, ctx context.Conte
 	}
 
 	if _, err := gw.InterceptorChain.Execute(ctx, req); err != nil {
-		return contentPipelineOutcome{EntropyRedacted: req.EntropyRedacted, SecretsRedacted: req.SecretsRedacted, WindowCompacted: windowed}, err
+		return contentPipelineOutcome{EntropyRedacted: req.EntropyRedacted, SecretsRedacted: req.SecretsRedacted, WindowCompacted: windowed, StemMapping: req.StemMapping, PreChainEstimate: gateTokens}, err
 	}
-	return contentPipelineOutcome{EntropyRedacted: req.EntropyRedacted, SecretsRedacted: req.SecretsRedacted, WindowCompacted: windowed}, nil
+	return contentPipelineOutcome{EntropyRedacted: req.EntropyRedacted, SecretsRedacted: req.SecretsRedacted, WindowCompacted: windowed, StemMapping: req.StemMapping, PreChainEstimate: gateTokens}, nil
 }
 
 // applyWindowStage runs window compaction unless the cache_aware policy skipped
