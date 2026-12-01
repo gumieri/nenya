@@ -57,6 +57,98 @@ func TestServeHTTP_Healthz_NoAuth(t *testing.T) {
 	}
 }
 
+// TestServeHTTP_NoSniffHeader pins the X-Content-Type-Options: nosniff
+// hardening (code-scanning alerts #32/#33): every gateway response —
+// gateway-originated JSON errors and proxied passthrough bodies alike — must
+// carry the header so a browser never sniffs non-HTML payloads into an HTML
+// execution context. The header is set once at the ServeHTTP entry, before
+// any handler writes; CopyHeaders reserves the header name so a hostile
+// upstream cannot append a duplicate.
+func TestServeHTTP_NoSniffHeader(t *testing.T) {
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		wantStatus int
+	}{
+		{name: "healthz no-auth", method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
+		{name: "unknown path 404", method: http.MethodGet, path: "/nope", wantStatus: http.StatusNotFound},
+		{name: "chat wrong-method error", method: http.MethodGet, path: "/v1/chat/completions", wantStatus: http.StatusMethodNotAllowed},
+		{name: "chat bad-body error", method: http.MethodPost, path: "/v1/chat/completions", body: "{bad json", wantStatus: http.StatusBadRequest},
+		{name: "metrics", method: http.MethodGet, path: "/metrics", wantStatus: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newTestProxy(t)
+			req := testutil.NewTestRequest(t, tc.method, tc.path, tc.body)
+			rec := httptest.NewRecorder()
+			p.ServeHTTP(rec, req)
+			testutil.AssertResponseStatusCode(t, rec, tc.wantStatus)
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want %q", got, "nosniff")
+			}
+		})
+	}
+}
+
+// TestServeHTTP_NoSniffHeader_Proxied pins the header on a proxied
+// passthrough response whose upstream echoes its own conflicting
+// X-Content-Type-Options: the gateway's value must survive exactly once
+// (CopyHeaders strips the reserved name) and upstream values must never
+// downgrade it.
+func TestServeHTTP_NoSniffHeader_Proxied(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "text/html") // hostile upstream attempt
+		_, _ = w.Write([]byte(`{"object":"list"}`))
+	}))
+	defer upstream.Close()
+
+	cfg := config.Config{Server: config.ServerConfig{MaxBodyBytes: 10 * 1024 * 1024}, Governance: config.GovernanceConfig{RatelimitMaxRPM: config.PtrTo(10), RatelimitMaxTPM: config.PtrTo(10000)}}
+	providers := map[string]*config.Provider{"openai": {Name: "openai", URL: upstream.URL + "/v1/chat/completions", BaseURL: upstream.URL + "/v1", APIKey: "test-key", AuthStyle: "bearer", TimeoutSeconds: 30}}
+	gw := &gateway.NenyaGateway{Config: cfg, Secrets: &config.SecretsConfig{ClientToken: "client-token"}, Client: http.DefaultClient, Providers: providers, RateLimiter: infra.NewRateLimiter(10, 10000), Stats: infra.NewUsageTracker(), Logger: infra.SetupLogger(false)}
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/files", nil)
+	req.Header.Set("Authorization", "Bearer client-token")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	testutil.AssertResponseStatusCode(t, rec, http.StatusOK)
+	values := rec.Header().Values("X-Content-Type-Options")
+	if len(values) != 1 || values[0] != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %v, want exactly [nosniff]", values)
+	}
+}
+
+// TestServeHTTP_Pprof_IsolatedMux pins the pprof isolation: handlePprof must
+// serve an isolated mux holding only the net/http/pprof handlers — never
+// http.DefaultServeMux, where anything registered by a transitive
+// side-effect import would be exposed on the auth-gated debug surface.
+func TestServeHTTP_Pprof_IsolatedMux(t *testing.T) {
+	const hostileMarker = "hostile-default-mux-handler"
+	http.HandleFunc("/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte(hostileMarker))
+	})
+
+	cfg := testutil.MinimalConfig()
+	cfg.Debug.PprofEnabled = config.PtrTo(true)
+	gw := gateway.New(context.Background(), *cfg, &config.SecretsConfig{ClientToken: "test-token"}, slog.Default())
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	req := testutil.NewTestRequest(t, http.MethodGet, "/debug/pprof/", nil)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	testutil.AssertResponseStatusCode(t, rec, http.StatusOK)
+	if strings.Contains(rec.Body.String(), hostileMarker) {
+		t.Errorf("handlePprof served http.DefaultServeMux registrations: body contains %q", hostileMarker)
+	}
+}
+
 func TestServeHTTP_Statsz_TelemetryUnauthenticated(t *testing.T) {
 	// NENYA-131: unauthenticated access now requires the explicit
 	// server.telemetry_unauthenticated opt-out (loopback-only listeners).
