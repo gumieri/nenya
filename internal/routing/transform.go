@@ -981,9 +981,11 @@ func applyMidConversationVerdict(deps TransformDeps, modelName string, opts *ada
 // reservedTransformHeaders are first-party response headers the gateway
 // populates itself; an upstream must not inject them via CopyHeaders or its
 // value would sit alongside the gateway's own merged annotations
-// (X-Nenya-Dropped-Content, NENYA-176).
+// (X-Nenya-Dropped-Content, NENYA-176) or duplicate the anti-sniffing header
+// set at the ServeHTTP entry.
 var reservedTransformHeaders = map[string]struct{}{
 	strings.ToLower(adapter.HeaderDroppedContent): {},
+	"x-content-type-options":                      {},
 }
 
 // CopyHeaders copies upstream response headers onto the client response,

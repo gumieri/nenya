@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/pprof"
 	"slices"
 	"sort"
 	"strings"
@@ -73,6 +74,15 @@ func (p *Proxy) WaitAutoSave(ctx context.Context) {
 // ServeHTTP handles incoming HTTP requests and routes them to appropriate handlers.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer p.recoverPanic(w)
+
+	// Anti-sniffing hardening (code-scanning #32/#33): the gateway serves
+	// HTML only via the opt-in /debug/pprof surfaces — every other response
+	// is application/json, text/event-stream, or text/plain, relayed
+	// verbatim to non-browser API clients — and nosniff forbids a browser
+	// from content-sniffing a non-HTML payload into an HTML execution
+	// context. Set at the entry so every route (structured errors, metrics,
+	// SSE, passthrough) carries it, before any handler writes headers.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	if p.Shutdown.Load() {
 		// Drain window: the signal arrived and the listener is closing,
@@ -1259,8 +1269,26 @@ func (p *Proxy) handlePprof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	handler := http.DefaultServeMux
-	handler.ServeHTTP(w, r)
+	// Isolated mux, not http.DefaultServeMux: the process-global mux also
+	// serves anything registered by a transitive side-effect import, which
+	// would silently widen this auth-gated debug surface. Only the
+	// net/http/pprof handlers are registered here.
+	pprofMux.ServeHTTP(w, r)
+}
+
+// pprofMux is the isolated mux behind handlePprof, registered exactly as
+// net/http/pprof documents for non-default ServeMux usage (Index dispatches
+// the named profiles for /debug/pprof/<name> paths).
+var pprofMux = newPprofMux()
+
+func newPprofMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
 }
 
 func (p *Proxy) addBillingStats(stats map[string]interface{}, gw *gateway.NenyaGateway) {
