@@ -103,7 +103,7 @@ jobs:
           AUR_KEY: ${{ secrets.AUR_KEY }}
 
       - name: Generate SBOM for archives
-        uses: anchore/sbom-action@v0.24.3
+        uses: anchore/sbom-action@v0.24.4
         with:
           path: dist/
           format: spdx-json
