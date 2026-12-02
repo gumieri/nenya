@@ -8,6 +8,14 @@ All endpoints require `Authorization: Bearer <client_token>`.
 
 ## Endpoints
 
+### Pipeline Preview (NENYA-364, admin-only)
+
+```
+POST /v1/pipeline/preview
+```
+
+Admin-only dry run of the deterministic security pipeline (redact → tier-1 injection → entropy, production priority order) over a ≤1 MiB chat-completions-shaped body. Reports per-stage outcomes (`modified`/`skipped`/`would_reject`) plus the payload that WOULD dispatch — no upstream call is made, no audit entries or counters touched. Strict `would_reject` stops the preview where production aborts; over-cap → 413. Requires `api_keys.roles` to contain `admin` (`read-only`/`user` → 403). Metric: `nenya_pipeline_preview_total{outcome}`. Full contract: `docs/CONFIGURATION.md` §Pipeline preview endpoint.
+
 ### Image Generation
 
 ```
