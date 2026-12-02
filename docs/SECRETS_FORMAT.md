@@ -26,6 +26,11 @@ All JSON files support the same structure. Fields can be split across multiple f
     "deepseek": "sk-<your-real-key>",
     "openai": "sk-proj-<your-real-key>"
   },
+  "secret_values": [
+    "env:ACME_LICENSE_KEY",
+    "file:///etc/nenya/secret-literals.txt",
+    "inline-literal-≥8-bytes"
+  ],
   "api_keys": {
     "dev-user": {
       "name": "dev-user",
@@ -45,6 +50,7 @@ All JSON files support the same structure. Fields can be split across multiple f
 | `client_token` | string | Yes | Admin bearer token for `/v1/*` endpoints |
 | `provider_keys` | object | No | Map of provider name → API key |
 | `api_keys` | object | No | Map of key ID → `ApiKey` config (RBAC) |
+| `secret_values` | array | No | Operator-declared literal values (NENYA-350) redacted VERBATIM from every redacted surface in addition to the presets, without disabling preset expansion. Entries are `env:`/`file:` references (fail-closed resolution at boot and every SIGHUP reload) or inline literals; resolved serving values are length-gated (≥8 bytes, ≤256 entries). |
 
 ## Deployment with systemd
 
