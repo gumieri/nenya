@@ -608,6 +608,27 @@ func TestCloakStemsHeadScanIdiomaticShapes(t *testing.T) {
 	}
 }
 
+// Round-3 review pin (LOW, recorded boundary): package-internal
+// RELATIVE imports do not trip file detection — the module grammar
+// requires a leading identifier, so `from . import base` heads miss the
+// whole-file bonus surface (fences fully cover them; the conservative
+// miss is documented, not accidental).
+func TestCloakStemsPythonRelativeImportBoundary(t *testing.T) {
+	c := newLangCloaker(t, "python")
+	in := "from . import base\nfrom .rel import helper\nvalue = base.load()\n"
+	out, mapping := cloakAll(t, c, in)
+	if out != in || len(mapping) != 0 {
+		t.Fatalf("the relative-import head must miss detection (recorded boundary): %q (%v)", out, mapping)
+	}
+	// The same code inside a fence cloaks — the boundary only concerns
+	// whole-file detection.
+	fenced := "```python\n" + in + "```"
+	outF, mappingF := cloakAll(t, c, fenced)
+	if len(mappingF) == 0 || strings.Contains(outF, "load_index_data") {
+		t.Errorf("the fenced equivalent must cloak: %q (%v)", outF, mappingF)
+	}
+}
+
 // --- cross-language invariants ---
 
 func TestCloakStemsLanguagesDefaultGoOnly(t *testing.T) {

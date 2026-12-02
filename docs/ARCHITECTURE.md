@@ -656,7 +656,11 @@ Recorded detection boundaries: sentence shapes that HAPPEN to match the
 grammar (a line-initial "from <word> import <word>," followed by a
 comma list) still detect; multiline python class bases detect only when
 the paren stays open on the head line; js multiline imports detect via
-the brace-open head.
+the brace-open head; package-internal RELATIVE imports (`from . import
+base`, `from .rel import helper`) do not trip detection — the module
+grammar requires a leading identifier, so those files lose the
+whole-file bonus surface (fences fully cover them; the conservative
+miss is pinned).
 Fence tags map per pack (`python`/`py`/`python3`; `js`/`javascript`/
 `jsx`/`node`/`mjs`/`cjs`/`ts`/`typescript`/`tsx`/`mts`/`cts`; `java`);
 a fence tag whose language is not enabled leaves its interior untouched
