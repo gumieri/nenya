@@ -169,49 +169,78 @@ type fenceRegion struct {
 // cloak-local pairing: paired language-tagged fences, plus a dangling
 // trailing open fence extending to EOF — the truncated-tool-result
 // shape), each with its enabled pack; unknown or disabled tags yield no
-// region.
+// region. Round-1 review fix: a fence line that CARRIES a language tag
+// can never be a close — a truncated ```python block followed by a
+// ```java line re-pairs there (the python interior extends to just
+// before the java line, which opens its own block), instead of the java
+// line silently terminating the python block and disabling the java
+// interior's cloak.
 func fenceRegions(text string, enabled map[string]*langSpec) []fenceRegion {
 	matches := fenceRe.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
 	}
 	var regions []fenceRegion
-	add := func(start, end int, spec *langSpec) {
-		if start < 0 || end > len(text) || spec == nil {
-			return
-		}
-		if len(regions) > 0 && start < regions[len(regions)-1].end {
-			return
-		}
-		regions = append(regions, fenceRegion{region{start, end}, spec})
-	}
-	fenceLang := func(m []int) *langSpec {
+	fenceLine := func(m []int) (*langSpec, bool) {
 		// Submatch index pairs: [0,1] whole match, [2,3] the backtick
-		// run, [4,5] the language word.
+		// run, [4,5] the language word. Tagged: the line names a
+		// language (a fence OPEN — never a close).
 		if m[4] == -1 || m[5] == -1 {
-			return nil
+			return nil, false
 		}
-		return packForFence(strings.ToLower(text[m[4]:m[5]]), enabled)
+		return packForFence(strings.ToLower(text[m[4]:m[5]]), enabled), true
 	}
-	i := 0
-	for ; i+1 < len(matches); i += 2 {
-		open, closeF := matches[i], matches[i+1]
-		if closeF[0] <= open[0] {
+	var pending []int // current open match (nil: none)
+	for _, m := range matches {
+		spec, tagged := fenceLine(m)
+		if !tagged {
+			// A tagless line closes a pending open.
+			if pending != nil {
+				closePending(&regions, text, pending, m[0], enabled)
+				pending = nil
+			}
 			continue
 		}
-		spec := fenceLang(open)
-		if spec == nil {
-			continue
+		// An open line: a pending open is an unterminated block
+		// extending to just before this line.
+		if pending != nil {
+			closePending(&regions, text, pending, m[0], enabled)
 		}
-		add(interiorStart(text, open[1]), closeF[0], spec)
+		if spec != nil {
+			pending = m
+		} else {
+			pending = nil
+		}
 	}
-	// A dangling trailing fence line: its interior extends to EOF.
-	if len(matches)%2 == 1 {
-		if spec := fenceLang(matches[len(matches)-1]); spec != nil {
-			add(interiorStart(text, matches[len(matches)-1][1]), len(text), spec)
-		}
+	// A dangling trailing open fence: its interior extends to EOF.
+	if pending != nil {
+		closePending(&regions, text, pending, len(text), enabled)
 	}
 	return regions
+}
+
+// closePending emits the region for a pending fence open, ending at end.
+func closePending(regions *[]fenceRegion, text string, pending []int, end int, enabled map[string]*langSpec) {
+	if p := packForFenceAt(text, pending, enabled); p != nil {
+		add := func(start, e int, spec *langSpec) {
+			if start < 0 || e > len(text) || spec == nil {
+				return
+			}
+			if len(*regions) > 0 && start < (*regions)[len(*regions)-1].end {
+				return
+			}
+			*regions = append(*regions, fenceRegion{region{start, e}, spec})
+		}
+		add(interiorStart(text, pending[1]), end, p)
+	}
+}
+
+// packForFenceAt resolves the pack for a pending fence-open match.
+func packForFenceAt(text string, m []int, enabled map[string]*langSpec) *langSpec {
+	if m[4] == -1 || m[5] == -1 {
+		return nil
+	}
+	return packForFence(strings.ToLower(text[m[4]:m[5]]), enabled)
 }
 
 // region is one cloakable byte range of a surface.

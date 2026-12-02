@@ -159,6 +159,11 @@ func TestValidatePseudonymCodeConfig(t *testing.T) {
 			c.Code.Languages = []string{"python", "python"}
 			return c
 		}, "governance.pseudonym.code.languages[1]: duplicate language \"python\""},
+		{"blank language entry rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{"go", "  "}
+			return c
+		}, "governance.pseudonym.code.languages[1]: must not be blank"},
 		{"language ids are case-normalized", func() *PseudonymConfig {
 			c := base()
 			c.Code.Languages = []string{"Python", "JavaScript"}

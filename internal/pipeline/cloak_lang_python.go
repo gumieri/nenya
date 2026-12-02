@@ -56,6 +56,7 @@ var pyExempt = mergeSets(
 		"setattr", "slice", "sorted", "staticmethod", "str", "sum",
 		"super", "tuple", "vars", "zip",
 	),
+	setOf(pyExemptDecorators...),
 )
 
 // pyMemberExempt are the common stdlib method names (list/dict/set/str/
@@ -79,6 +80,15 @@ var pyMemberExempt = lowerSet(
 	"lower", "upper", "title", "capitalize", "casefold", "center",
 	"ljust", "rjust", "zfill", "partition", "rpartition", "swapcase",
 )
+
+// pyExemptDecorators are the stdlib decorator names a python file's
+// protocol surface leans on (round-1 review note: `@dataclass` /
+// `@abstractmethod` cloak as bare identifiers — API knowledge the model
+// needs; the honest-costs doc records the trade).
+var pyExemptDecorators = []string{
+	"dataclass", "abstractmethod", "overload", "cached_property",
+	"wraps", "lru_cache", "total_ordering", "runtime_checkable",
+}
 
 // pyDunderRe matches the Python protocol-dunder shape.
 var pyDunderRe = regexp.MustCompile(`^__[^_]+(?:_[^_]+)*__$`)
@@ -195,35 +205,50 @@ func isPyTokenByte(b byte) bool {
 }
 
 var (
-	pyReImport  = regexp.MustCompile(`^import\s+[A-Za-z_]\w*`)
-	pyReFrom    = regexp.MustCompile(`^from\s+[A-Za-z_][\w.]*\s+import\b`)
+	pyReImport  = regexp.MustCompile(`^import\s+[A-Za-z_][\w.]*\s*(?:#.*)?$`)
+	pyReImportP = regexp.MustCompile(`^import\s*\(`)
+	pyReFrom    = regexp.MustCompile(`^from\s+[A-Za-z_][\w.]*\s+import\s+(?:\(|[A-Za-z_*])`)
 	pyReDef     = regexp.MustCompile(`^def\s+[A-Za-z_]\w*\s*\(`)
-	pyReClass   = regexp.MustCompile(`^class\s+[A-Za-z_]\w*\s*[:(]`)
-	pyReDecorat = regexp.MustCompile(`^@[A-Za-z_]\w*`)
+	pyReClass   = regexp.MustCompile(`^class\s+[A-Za-z_]\w*(?:\([^)]*\))?:\s*(?:#.*)?$`)
+	pyReDecorat = regexp.MustCompile(`^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*(?:\(|#.*)?$`)
 )
 
 // looksLikePythonFile reports the conservative Python file head: a python
-// shebang, or — past comments, a leading docstring, and blanks — a first
-// code line that opens with an import, a def, a class, or a decorator
-// (word-boundary anchored so prose lookalikes — "definitely", "classes
-// of" — do not trip detection).
+// shebang, or — past comments, a leading docstring, and blanks — head
+// code lines with import/def/class GRAMMAR (round-1 review hardening:
+// the import line must be a bare dotted path or a parenthesized form, the
+// class line's colon must close the line — prose like "import duties…",
+// "class hierarchy: …", "@alice please…" cannot trip detection; a
+// decorator line requires decorator SHAPE plus a following def/class —
+// python grammar: a decorator is only valid attached to one).
 func looksLikePythonFile(text string) bool {
-	lines := strings.Split(text, "\n")
-	if len(lines) > 0 && strings.HasPrefix(lines[0], "#!") && strings.Contains(lines[0], "python") {
+	lines := strings.Split(headText(text), "\n")
+	if pyShebang(lines) {
 		return true
 	}
-	first := pyFirstCodeLine(lines)
-	if first == "" {
+	code := pyHeadCodeLines(lines)
+	if len(code) == 0 {
 		return false
 	}
-	return pyReImport.MatchString(first) || pyReFrom.MatchString(first) ||
-		pyReDef.MatchString(first) || pyReClass.MatchString(first) ||
-		pyReDecorat.MatchString(first)
+	if pyReDecorat.MatchString(code[0]) {
+		// A decorator only heads a python file attached to a def/class.
+		return len(code) > 1 && (pyReDef.MatchString(code[1]) || pyReClass.MatchString(code[1]))
+	}
+	return pyReImport.MatchString(code[0]) || pyReImportP.MatchString(code[0]) ||
+		pyReFrom.MatchString(code[0]) || pyReDef.MatchString(code[0]) ||
+		pyReClass.MatchString(code[0])
 }
 
-// pyFirstCodeLine returns the first line that is neither blank, a
-// comment, nor (part of) a leading docstring — "" when there is none.
-func pyFirstCodeLine(lines []string) string {
+// pyShebang reports a python shebang line.
+func pyShebang(lines []string) bool {
+	return len(lines) > 0 && strings.HasPrefix(lines[0], "#!") && strings.Contains(lines[0], "python")
+}
+
+// pyHeadCodeLines returns the head's code lines (past blanks, comments,
+// and a leading docstring), capped at two (the decorator rule needs at
+// most two).
+func pyHeadCodeLines(lines []string) []string {
+	var code []string
 	inDoc := ""
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -243,7 +268,30 @@ func pyFirstCodeLine(lines []string) string {
 			inDoc = delim
 			continue
 		}
-		return trimmed
+		code = append(code, trimmed)
+		if len(code) >= 2 {
+			break
+		}
 	}
-	return ""
+	return code
+}
+
+// headText bounds file-head scans (the Go detector's documented shape:
+// at most 4 KiB and 64 lines) so a huge surface never pays a full Split.
+func headText(text string) string {
+	const maxHeadBytes = 4 << 10
+	const maxHeadLines = 64
+	if len(text) > maxHeadBytes {
+		text = text[:maxHeadBytes]
+	}
+	lines := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\n' {
+			lines++
+			if lines >= maxHeadLines {
+				return text[:i+1]
+			}
+		}
+	}
+	return text
 }

@@ -5,9 +5,13 @@ import (
 	"strings"
 )
 
-// javaExemptNames are the java.lang surface the model needs bare
-// (wrappers, collections, Object, System, Math, exceptions) — stored
-// lowercase like every exempt surface.
+// javaExemptNames are the java.lang/java.util surface the model needs
+// bare (wrappers, collections, Object, System, Math, exceptions, the
+// built-in annotation trio, common I/O types) — stored lowercase like
+// every exempt surface. Round-1 review note: the java.util/IO chunk is
+// bigger than Go's predeclared surface; the honest-costs doc records the
+// trade (the stop_list is the lever, and the compiler-facing cost is
+// over-cloaking, never a leak).
 var javaExemptNames = []string{
 	"String", "Object", "Integer", "Long", "Double", "Float", "Boolean",
 	"Character", "Byte", "Short", "Number", "Math", "System",
@@ -16,6 +20,10 @@ var javaExemptNames = []string{
 	"RuntimeException", "IllegalArgumentException", "IllegalStateException",
 	"List", "ArrayList", "Map", "HashMap", "LinkedHashMap", "Set",
 	"HashSet", "TreeMap", "Queue", "Deque", "Optional", "Stream",
+	"Override", "Deprecated", "FunctionalInterface", "SuppressWarnings",
+	"Scanner", "Iterator", "Comparator", "Arrays", "Objects",
+	"IOException", "File", "Files", "Paths", "Pattern", "Matcher",
+	"StringBuilder", "StringBuffer", "BigInteger", "BigDecimal",
 }
 
 // javaMemberExempt are the common collection/string/stream methods —
@@ -75,7 +83,10 @@ var javaKeywords = setOf(
 
 // javaCollectImports parses one package/import declaration: the dotted
 // path's FIRST segment is the qualifier a fully qualified reference uses
-// (`com.foo.Bar` keeps `com`). Java imports carry no alias.
+// (`com.foo.Bar` keeps `com`). Java imports carry no alias. The
+// `static` marker (round-1 review fix: `import static java.util.Map.of`
+// bound the name "static", collapsing the qualifier exemption entirely)
+// contributes nothing — the path's first segment binds.
 func javaCollectImports(stmt string) []string {
 	toks := javaTokens(stmt)
 	if len(toks) < 2 {
@@ -83,8 +94,12 @@ func javaCollectImports(stmt string) []string {
 	}
 	switch toks[0] {
 	case "package", "import":
-		if isPyTokenByte(toks[1][0]) {
-			return []string{toks[1]}
+		seg := toks[1]
+		if seg == "static" && len(toks) > 2 {
+			seg = toks[2]
+		}
+		if isPyTokenByte(seg[0]) {
+			return []string{seg}
 		}
 	}
 	return nil

@@ -308,11 +308,18 @@ func (w *langWalk) spanSkipLexical(i, end int) (int, bool) {
 }
 
 // spanSkipNumber consumes the number run at text[i] (hex, exponents,
-// separators, suffixes, decimal points — one atom whose letters never
-// yield identifier candidates: `1e5`, `0xFF`, `1_000`, `10L`).
+// separators, suffixes — one atom whose letters never yield identifier
+// candidates: `1e5`, `0xFF`, `1_000`, `10L`). A `.` continues the run
+// ONLY when a digit follows (`3.14`), so a decimal literal followed by a
+// method chain (`3.14.projectCompute(x)` — valid JS) leaves the selector
+// to the walk (round-1 review fix: the greedy run swallowed `.member`
+// chains and every chained member escaped the cloak).
 func (w *langWalk) spanSkipNumber(i, end int) int {
 	j := i
 	for j < end && isNumberRunByte(w.text[j]) {
+		if w.text[j] == '.' && (j+1 >= end || !isASCIIDigit(w.text[j+1])) {
+			break
+		}
 		j++
 	}
 	w.prev = prevValue
@@ -342,38 +349,39 @@ func (w *langWalk) walkTemplate(open, end int) (int, error) {
 		if text[j] == quote && strings.HasPrefix(text[j:], closeRun) {
 			return j + qrun, nil
 		}
-		fieldStart, fieldSeen := w.templateFieldAt(j, end)
-		if fieldSeen {
-			if fieldStart < 0 {
-				j += 2 // python's literal {{ escape
-				continue
-			}
-			next, err := w.walkFieldSpan(fieldStart, end)
+		advance, isField := w.templateFieldAt(j, end)
+		if isField {
+			next, err := w.walkFieldSpan(advance, end)
 			if err != nil {
 				return next, err
 			}
 			j = next
 			continue
 		}
-		j++
+		// advance is the next scan position: 1 for an ordinary literal
+		// byte, j+2 for python's literal `{{` escape (round-1 review
+		// fix — the escape contract was inverted and `f"{{name}}"`
+		// cloaked the literal text).
+		j = advance
 	}
 	return end, nil
 }
 
-// templateFieldAt reports whether text[j] opens an interpolation field
-// for the pack: (body start, true), (next-j, false) for the python
-// literal `{{` escape, or (-1, false) for an ordinary literal byte.
+// templateFieldAt classifies text[j] inside a template literal's parts:
+// (body start, true) when it opens an interpolation field, (skip target,
+// false) otherwise — 1 for an ordinary byte, j+2 for python's literal
+// `{{` escape.
 func (w *langWalk) templateFieldAt(j, end int) (int, bool) {
-	switch {
-	case w.spec.id == "javascript" && w.text[j] == '$' && j+1 < end && w.text[j+1] == '{':
+	if w.spec.id == "javascript" && w.text[j] == '$' && j+1 < end && w.text[j+1] == '{' {
 		return j + 2, true
-	case w.spec.id == "python" && w.text[j] == '{':
+	}
+	if w.spec.id == "python" && w.text[j] == '{' {
 		if j+1 < end && w.text[j+1] == '{' {
 			return j + 2, false
 		}
 		return j + 1, true
 	}
-	return -1, false
+	return j + 1, false
 }
 
 // walkFieldSpan walks one interpolation field body [start, ...): the
@@ -496,7 +504,7 @@ func (w *langWalk) prefixStringAt(i, end int, prefix string) (int, error) {
 // identifier stays verbatim (next is the resume position).
 func (w *langWalk) resolvableAt(start, i int, id string, end int) (exempt bool, next int) {
 	// Stdlib method names in member position carry no project identity.
-	if w.atMember(start, 0) {
+	if w.atMember(start) {
 		if _, ok := w.spec.memberExempt[strings.ToLower(id)]; ok {
 			w.prev = prevValue
 			return true, i
@@ -531,15 +539,20 @@ func (w *langWalk) peekDot(i, end int) bool {
 
 // atMember reports whether the identifier starting at start sits in
 // member position: a selector dot behind it (across whitespace — a
-// continuation-line member is still a member). floor is a backward-scan
-// bound (0 = start of surface).
-func (w *langWalk) atMember(start, floor int) bool {
+// continuation-line member is still a member). A dot preceded by a DIGIT
+// is a decimal point (`5.\nindex` — the float's dot is not a selector;
+// round-1 review fix: the bare `index` after a trailing-dot float
+// escaped the cloak via the member-exempt surface).
+func (w *langWalk) atMember(start int) bool {
 	seen := 0
-	for j := start - 1; j >= floor && seen < 64; j-- {
+	for j := start - 1; j >= 0 && seen < 64; j-- {
 		switch w.text[j] {
 		case ' ', '\t', '\n', '\r':
 			seen++
 		case '.':
+			if j > 0 && isASCIIDigit(w.text[j-1]) {
+				return false
+			}
 			return true
 		default:
 			return false
@@ -583,8 +596,11 @@ func (w *langWalk) skipBlockComment(i int) int {
 func (w *langWalk) skipString(i, end int) int {
 	text := w.text
 	quote := text[i]
+	// Triple-quoted runs: Python docstrings and Java text blocks. A
+	// backtick never triples (a ``` in JS code is a fence artifact, not
+	// a template open — round-1 review nit).
 	qrun := 1
-	if i+2 < len(text) && text[i+1] == quote && text[i+2] == quote {
+	if quote != '`' && i+2 < len(text) && text[i+1] == quote && text[i+2] == quote {
 		qrun = 3
 	}
 	if qrun == 3 {
@@ -633,9 +649,13 @@ func (w *langWalk) skipRegex(i, end int) int {
 			inClass = false
 		case '/':
 			if !inClass {
+				// Flags are ASCII letters only (round-1 review fix:
+				// the number-run byte class swallowed `.member`
+				// chains after a regex literal — every member chained
+				// to a regex escaped the cloak).
 				k := j + 1
-				for k < end && isNumberRunByte(text[k]) {
-					k++ // flags
+				for k < end && isRegexFlagByte(text[k]) {
+					k++
 				}
 				return k
 			}
@@ -643,6 +663,17 @@ func (w *langWalk) skipRegex(i, end int) int {
 		j++
 	}
 	return i + 1
+}
+
+// isRegexFlagByte reports whether b can continue a regex literal's flag
+// list (ASCII letters only).
+func isRegexFlagByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// isASCIIDigit reports whether b is an ASCII digit.
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
 }
 
 // langPrevClass classifies one punctuation byte for the regex heuristic.

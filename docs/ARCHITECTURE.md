@@ -632,33 +632,53 @@ operator `stop_list` remains the lever for kept names. This SHRINKS the
 C050's API-knowledge loss for the new languages without widening the
 privacy surface.
 
-File detection extends the conservative Go head scan: Python (python
-shebang, or past comments and a leading docstring a first code line
-opening with `import`/`from`/`def`/`class`/`@decorator` — word-boundary
-anchored so prose lookalikes "definitely"/"classes of"/"import duties"
-do not trip), Java (`package …;`, `import …;`, or a type declaration
-with its clause), JavaScript (`import`/`export`, use-strict, node-family
-shebang, `require(` assignment). Detection order is strongest-first
-(Go → Java → Python → JS) over ENABLED packs only. Fence tags map per
-pack (`python`/`py`/`python3`; `js`/`javascript`/`jsx`/`node`/`mjs`/
-`cjs`/`ts`/`typescript`/`tsx`/`mts`/`cts`; `java`); a fence tag whose
-language is not enabled leaves its interior untouched — the same
-surface an operator had before C060. Recorded boundaries: string-literal
-contents never tokenize, so python `__all__ = ["RealName"]` entries,
-dict keys, and JS module-path strings keep their names (same class as
-Go struct tags); `require('m')`-bound names in CommonJS contribute no
-qualifier exemption (only ES import statements parse — their bare
-usages cloak, conservative); a declaration region ends at the grammar
-form's terminator, so a `)` inside a comment within a parenthesized
-python from-import could end the verbatim region early (the remainder
-cloaks — over-cloaking, never a leak). Metrics are shared with C050
-(`nenya_cloak_stems_total`, `nenya_cloak_token_inflation` — the stem
-cap, mapping, restore machinery, stream-through stand-down, and
-fail-closed 503 are all language-independent). Measured per ~16 KiB
-fixture, session rebuilt per request: Go ~7.9 MB/s / 5.3k allocs;
-Python ~9.6 MB/s / 5.1k allocs; JavaScript ~8.7 MB/s / 7.9k allocs
-(template + regex fixture); Java ~8.2 MB/s / 9.1k allocs — the same
-band as the C010/C020 patch scanner.
+File detection extends the conservative Go head scan, bounded like it
+(4 KiB / 64 lines): Python (python shebang; import grammar — a bare
+dotted path or parenthesized form; a `def` with its paren; a `class`
+whose colon closes the line; a decorator line only with decorator SHAPE
+plus a following def/class — python grammar), Java (`package …;`,
+`import …;`, a type declaration with its clause), JavaScript (import
+grammar — a from-clause with a quoted module, a bare quoted module, or a
+named-import brace; `export` only followed by a declaration keyword or
+brace; use-strict; node-family shebang; `require(` assignment).
+Round-1 review hardening: prose cannot trip any of the three — "@alice
+please review…", "import duties…", "export the report…", "class
+hierarchy: …" all pass through untouched (pinned). Detection order is
+strongest-first (Go → Java → Python → JS) over ENABLED packs only.
+Fence tags map per pack (`python`/`py`/`python3`; `js`/`javascript`/
+`jsx`/`node`/`mjs`/`cjs`/`ts`/`typescript`/`tsx`/`mts`/`cts`; `java`);
+a fence tag whose language is not enabled leaves its interior untouched
+— the same surface an operator had before C060. A fence line that
+CARRIES a tag is never a close: a truncated ```python block followed by
+a ```java line re-pairs there (the python interior extends to just
+before the java line, which opens its own block) — pairing is by tag
+presence, so a tagless close still ends its block. Recorded boundaries:
+string-literal contents never tokenize, so python `__all__ =
+["RealName"]` entries, dict keys, and JS module-path strings keep their
+names (same class as Go struct tags); `require('m')`-bound names in
+CommonJS contribute no qualifier exemption (only ES import statements
+parse — their bare usages cloak, conservative); a declaration region
+ends at the grammar form's terminator, so a `)` inside a comment within
+a parenthesized python from-import could end the verbatim region early
+(the remainder cloaks — over-cloaking, never a leak); the exempt and
+member surfaces are NAME-based, so a project variable sharing a builtin
+or stdlib-method spelling keeps its name (the Go predeclared ambiguity
+class — `list = []` in python or `scanner` in java keep their names).
+Round-1 honest-costs additions: soft/contextual keywords (`match`,
+`case`, `get`, `set`, `from`, `static`, `type`, `var`, `record`,
+`yield`…) never cloak — a project identifier sharing a keyword spelling
+keeps its name (the safe direction: code must keep working); python
+stdlib decorators outside the exempt set (`@pytest.fixture`,
+`@app.route`) and java annotations outside it (`@JsonProperty`,
+`@Entity`) cloak — framework API knowledge the operator widens via
+`stop_list`. Metrics are shared with C050 (`nenya_cloak_stems_total`,
+`nenya_cloak_token_inflation` — the stem cap, mapping, restore
+machinery, stream-through stand-down, and fail-closed 503 are all
+language-independent). Measured per ~16 KiB fixture, session rebuilt
+per request: Go ~7.9 MB/s / 5.3k allocs; Python ~9.6 MB/s / 5.1k
+allocs; JavaScript ~8.7 MB/s / 7.9k allocs (template + regex fixture);
+Java ~8.2 MB/s / 9.1k allocs — the same band as the C010/C020 patch
+scanner.
 
 ## Output-Side Defenses (Stream Path)
 

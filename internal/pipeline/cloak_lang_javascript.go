@@ -205,18 +205,25 @@ func jsSkipString(stmt string, i int) int {
 }
 
 var (
-	jsReImportExport = regexp.MustCompile(`^(?:import|export)\b`)
-	jsReUseStrict    = regexp.MustCompile(`^(?:'|"|)use strict(?:'|");?\s*$`)
-	jsReNodeShebang  = regexp.MustCompile(`^#!.*\b(?:node|deno|bun)\b`)
-	jsReRequireHead  = regexp.MustCompile(`^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*require\s*\(`)
+	// jsReImport matches IMPORT grammar: a from-clause with a quoted
+	// module, a bare quoted module, or a named-import brace (prose
+	// "import the csv files before running…" cannot trip).
+	jsReImport = regexp.MustCompile(`^import\s+(?:type\s+)?(?:(?:[\w$]+\s*,\s*)?(?:\{|\*\s+as\s+[\w$]+)[^;]*?from\s*['"]|[\w$]+\s+from\s*['"]|['"])`)
+	// jsReExport matches an EXPORT followed by a declaration keyword or
+	// a brace (prose "export the report to the board…" cannot trip).
+	jsReExport      = regexp.MustCompile(`^export\s+(?:default\b|const\b|let\b|var\b|function\b|class\b|interface\b|type\b|enum\b|abstract\b|async\b|declare\b|\{|\*)`)
+	jsReUseStrict   = regexp.MustCompile(`^(?:'|"|)use strict(?:'|");?\s*$`)
+	jsReNodeShebang = regexp.MustCompile(`^#!.*\b(?:node|deno|bun)\b`)
+	jsReRequireHead = regexp.MustCompile(`^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*require\s*\(`)
 )
 
 // looksLikeJSFile reports the conservative JS/TS file head: past comments
-// and blanks, a first code line opening with import/export, a use-strict
-// directive, a node-family shebang, or a require assignment.
+// and blanks, a first code line with import grammar, an export followed
+// by a declaration keyword or brace, a use-strict directive, a
+// node-family shebang, or a require assignment.
 func looksLikeJSFile(text string) bool {
 	inBlock := false
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(headText(text), "\n") {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case inBlock:
@@ -232,8 +239,9 @@ func looksLikeJSFile(text string) bool {
 			}
 			continue
 		}
-		return jsReImportExport.MatchString(trimmed) || jsReUseStrict.MatchString(trimmed) ||
-			jsReNodeShebang.MatchString(trimmed) || jsReRequireHead.MatchString(trimmed)
+		return jsReImport.MatchString(trimmed) || jsReExport.MatchString(trimmed) ||
+			jsReUseStrict.MatchString(trimmed) || jsReNodeShebang.MatchString(trimmed) ||
+			jsReRequireHead.MatchString(trimmed)
 	}
 	return false
 }

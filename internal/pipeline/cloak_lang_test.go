@@ -338,6 +338,156 @@ func TestCloakStemsJavaProseNotDetected(t *testing.T) {
 	}
 }
 
+// Round-1 review pins — detector prose guards (the CRITICAL family):
+// ordinary chat prose must never trip file detection when packs are
+// armed. Each repro was hex-corrupting 2-7 prose words pre-fix.
+func TestCloakStemsProseDetectionGuards(t *testing.T) {
+	c := newLangCloaker(t, "python", "javascript", "java")
+	for _, tc := range []struct {
+		name, in string
+	}{
+		{"at-mention", "@alice please review the deployment_script in staging\nthanks"},
+		{"import-opener", "import the csv files before running the loader"},
+		{"export-opener", "export the report to the board by friday"},
+		{"class-colon", "class hierarchy: what matters below"},
+	} {
+		out, mapping := cloakAll(t, c, tc.in)
+		if out != tc.in || len(mapping) != 0 {
+			t.Errorf("%s: prose must pass through untouched: %q (%v)", tc.name, out, mapping)
+		}
+	}
+	// Positive: a decorator-headed python file still detects (decorator
+	// shape + following def/class — the python grammar).
+	in := "@dataclass\nclass RowBatch:\n    batch_size: int\n"
+	out, mapping := cloakAll(t, c, in)
+	if strings.Contains(out, "RowBatch") || len(mapping) == 0 {
+		t.Errorf("decorator+class head must detect: %q (%v)", out, mapping)
+	}
+}
+
+// Round-1 review pin (HIGH): a regex literal's flag list is letters only
+// — the number-run byte class swallowed `.member` chains after a regex
+// and every chained member escaped the cloak.
+func TestCloakStemsRegexFlagBoundary(t *testing.T) {
+	c := newLangCloaker(t, "javascript")
+	in := "```js\nconst ok = /acme+/.projectValidate(input_value);\n```"
+	out, mapping := cloakAll(t, c, in)
+	for _, gone := range []string{"projectValidate", "input_value"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("member chained to a regex literal must cloak: %q (%v)", gone, mapping)
+		}
+	}
+	if !strings.Contains(out, "/acme+/") || len(mapping) == 0 {
+		t.Errorf("regex body must survive verbatim and the rest cloak: %q", out)
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// Round-1 review pin (MED): a decimal literal followed by a method chain
+// (valid JS) — the number run must stop at the terminating dot.
+func TestCloakStemsNumberMethodChain(t *testing.T) {
+	c := newLangCloaker(t, "javascript")
+	in := "```js\nconst scaled = 3.14.projectCompute(base_value);\n```"
+	out, mapping := cloakAll(t, c, in)
+	if strings.Contains(out, "projectCompute") || strings.Contains(out, "base_value") {
+		t.Errorf("member chained to a decimal literal must cloak: %q (%v)", out, mapping)
+	}
+	if !strings.Contains(out, "3.14.") || len(mapping) == 0 {
+		t.Errorf("the decimal literal and its selector must survive: %q", out)
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// Round-1 review pin (LOW): a trailing-dot float (`5.`) must not read as
+// a selector for the next line's identifiers — `index` sits in the
+// member-exempt surface and escaped the cloak.
+func TestCloakStemsFloatTrailingDot(t *testing.T) {
+	c := newLangCloaker(t, "python")
+	in := "```python\nscale = 5.\nindex = load_index_data()\n```"
+	out, mapping := cloakAll(t, c, in)
+	for _, gone := range []string{"scale", "index", "load_index_data"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("identifier %q must cloak (the float's dot is not a selector): %q (%v)", gone, out, mapping)
+		}
+	}
+	if len(mapping) == 0 {
+		t.Fatal("nothing cloaked")
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// Round-1 review pin (MED): python's literal `{{...}}` escape — the
+// contract was inverted and the literal text cloaked. The literal text
+// MUST survive; only a real field cloaks.
+func TestCloakStemsFStringBraceEscape(t *testing.T) {
+	c := newLangCloaker(t, "python")
+	in := "```python\nmsg = f\"{{literal_frame_name}} for {account_name}\"\n```"
+	out, mapping := cloakAll(t, c, in)
+	for _, kept := range []string{"{{literal_frame_name}}", "f\"", " for "} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("expected survivor %q missing (the {{...}} escape is literal text): %q", kept, out)
+		}
+	}
+	if strings.Contains(out, "account_name") {
+		t.Errorf("the real field must cloak: %q", out)
+	}
+	if len(mapping) != 1 {
+		t.Fatalf("exactly one real field must cloak: %v (%q)", mapping, out)
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// Round-1 review pin (MED): a truncated ```python block followed by a
+// ```java line — the tagged line can never be a close; the python
+// interior extends to just before it and the java block cloaks too.
+func TestCloakStemsTaggedCloseRePairs(t *testing.T) {
+	c := newLangCloaker(t, "python", "javascript", "java")
+	in := "```python\ndef extract_rows(src):\n    return src\n```java\nclass RowLoader {}\n```"
+	out, mapping := cloakAll(t, c, in)
+	for _, gone := range []string{"extract_rows", "RowLoader"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("identifier %q survived (tagged fence lines must re-pair): %q (%v)", gone, out, mapping)
+		}
+	}
+	if !strings.Contains(out, "class ") || !strings.Contains(out, "return ") {
+		t.Errorf("keywords must survive in both interiors: %q", out)
+	}
+	if len(mapping) == 0 {
+		t.Fatal("nothing cloaked")
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// Round-1 review pin (MED): `import static` binds the path's first
+// segment, not the static marker (pre-fix it bound "static" and the
+// qualifier exemption collapsed for the whole surface). The middle
+// segments (`util`) cloak — the documented fully-qualified-reference
+// trade. The local binding uses a name clear of the exempt surface
+// (a variable named `scanner` keeps its name: the exemption is
+// name-based, the accepted predeclared-ambiguity class).
+func TestCloakStemsJavaStaticImport(t *testing.T) {
+	c := newLangCloaker(t, "java")
+	in := "```java\nimport static java.util.Map.of;\n\njava.util.Scanner inputSource = new java.util.Scanner(System.in);\n```"
+	out, mapping := cloakAll(t, c, in)
+	for _, kept := range []string{
+		"import static java.util.Map.of;", // declaration verbatim
+		"new java.",                       // the bound qualifier survives
+		"Scanner",                         // exempt surface
+		"System.in",
+	} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("expected survivor %q missing: %q", kept, out)
+		}
+	}
+	if strings.Contains(out, "inputSource") {
+		t.Errorf("the local binding must cloak: %q (%v)", out, mapping)
+	}
+	if len(mapping) == 0 {
+		t.Fatal("nothing cloaked")
+	}
+	roundTrip(t, in, out, mapping)
+}
+
 // --- cross-language invariants ---
 
 func TestCloakStemsLanguagesDefaultGoOnly(t *testing.T) {

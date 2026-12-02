@@ -2146,9 +2146,13 @@ func validatePseudonymCode(g *PseudonymConfig) []string {
 	// not a set union.
 	seen := make(map[string]struct{}, len(g.Code.Languages))
 	for i, lang := range g.Code.Languages {
-		lang = strings.ToLower(strings.TrimSpace(lang))
+		if strings.TrimSpace(lang) == "" {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.languages[%d]: must not be blank", i))
+			continue
+		}
+		lang = strings.ToLower(lang)
 		switch lang {
-		case "", "go", "python", "javascript", "java":
+		case "go", "python", "javascript", "java":
 		default:
 			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.languages[%d]: unknown language %q (must be one of: go, python, javascript, java)", i, g.Code.Languages[i]))
 		}
