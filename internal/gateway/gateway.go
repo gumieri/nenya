@@ -654,9 +654,10 @@ func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[strin
 	var cloaker *pipeline.StemCloaker
 	if cfg.Governance.EffectiveCodeEnabled() {
 		cloaker = pipeline.NewStemCloaker(pipeline.StemCloakConfig{
-			Salt:     salt,
-			StopList: p.Code.StopList,
-			MaxStems: p.Code.MaxStems,
+			Salt:      salt,
+			StopList:  p.Code.StopList,
+			MaxStems:  p.Code.MaxStems,
+			Languages: p.Code.Languages,
 		})
 	}
 	return table, salt, restore, cloaker

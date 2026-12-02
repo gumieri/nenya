@@ -99,18 +99,31 @@ func cloakMessageContent(msg map[string]any, sess *cloakSession) (int, error) {
 	return subs, nil
 }
 
-// cloakTextSurface cloaks one text surface: a Go-file-shaped whole
-// content, else the interiors of go/golang fences. Prose passes through.
+// cloakTextSurface cloaks one text surface: a code-file-shaped whole
+// content under any enabled pack (C060 — Go, Java, Python, JS/TS, the
+// strongest head signal first), else the interiors of enabled-language
+// fences. Prose passes through.
 func cloakTextSurface(text string, sess *cloakSession) (string, int, error) {
-	if LooksLikeGoFile(text) {
-		out, st, err := sess.cloakCode(text)
-		return out, st.Cloaked, err
+	if sess != nil && sess.c != nil {
+		if spec := detectFileLanguage(text, sess.c.enabled); spec != nil {
+			out, st, err := sess.cloakBySpec(spec, text)
+			return out, st.Cloaked, err
+		}
 	}
-	return cloakGoFences(text, sess)
+	return cloakFences(text, sess)
 }
 
-// cloakGoFences cloaks the interiors of the text's go/golang-tagged
-// fences, leaving prose and non-Go fences byte-exact. Pairing is
+// cloakBySpec routes a whole surface to its pack: Go keeps the stdlib
+// scanner (go/scanner, mode 0), the hand-rolled packs run the C060 lexer.
+func (s *cloakSession) cloakBySpec(spec *langSpec, text string) (string, CloakStats, error) {
+	if spec == specGo {
+		return s.cloakCode(text)
+	}
+	return s.cloakLangCode(text, spec)
+}
+
+// cloakFences cloaks the interiors of the text's enabled-language-tagged
+// fences, leaving prose and non-enabled fences byte-exact. Pairing is
 // cloak-local and starts at the FIRST fence line: a dangling trailing
 // open fence (a truncated tool result ending mid-block — a common real
 // shape) extends to EOF, so its code still cloaks instead of silently
@@ -119,8 +132,8 @@ func cloakTextSurface(text string, sess *cloakSession) (string, int, error) {
 // depends on it — pinned). Recorded boundary: a fence line with trailing
 // tokens (```go x) is not a fence line to either scanner; its code does
 // not cloak.
-func cloakGoFences(text string, sess *cloakSession) (string, int, error) {
-	regions := goFenceRegions(text)
+func cloakFences(text string, sess *cloakSession) (string, int, error) {
+	regions := fenceRegions(text, sess.c.enabled)
 	if len(regions) == 0 {
 		return text, 0, nil
 	}
@@ -133,7 +146,7 @@ func cloakGoFences(text string, sess *cloakSession) (string, int, error) {
 			continue
 		}
 		b.WriteString(text[pos:r.start])
-		out, st, err := sess.cloakCode(text[r.start:r.end])
+		out, st, err := sess.cloakBySpec(r.spec, text[r.start:r.end])
 		if err != nil {
 			return text, subs, err
 		}
@@ -145,52 +158,64 @@ func cloakGoFences(text string, sess *cloakSession) (string, int, error) {
 	return b.String(), subs, nil
 }
 
-// goFenceRegions resolves the cloakable fence interiors of text (the
-// cloak-local pairing: paired go/golang fences, plus a dangling trailing
-// open fence extending to EOF — the truncated-tool-result shape).
-func goFenceRegions(text string) []region {
+// fenceRegion is one cloakable byte range of a surface plus the pack that
+// owns it.
+type fenceRegion struct {
+	region
+	spec *langSpec
+}
+
+// fenceRegions resolves the cloakable fence interiors of text (the
+// cloak-local pairing: paired language-tagged fences, plus a dangling
+// trailing open fence extending to EOF — the truncated-tool-result
+// shape), each with its enabled pack; unknown or disabled tags yield no
+// region.
+func fenceRegions(text string, enabled map[string]*langSpec) []fenceRegion {
 	matches := fenceRe.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
 	}
-	var regions []region
-	add := func(start, end int) {
-		if start < 0 || end > len(text) {
+	var regions []fenceRegion
+	add := func(start, end int, spec *langSpec) {
+		if start < 0 || end > len(text) || spec == nil {
 			return
 		}
 		if len(regions) > 0 && start < regions[len(regions)-1].end {
 			return
 		}
-		regions = append(regions, region{start, end})
+		regions = append(regions, fenceRegion{region{start, end}, spec})
+	}
+	fenceLang := func(m []int) *langSpec {
+		// Submatch index pairs: [0,1] whole match, [2,3] the backtick
+		// run, [4,5] the language word.
+		if m[4] == -1 || m[5] == -1 {
+			return nil
+		}
+		return packForFence(strings.ToLower(text[m[4]:m[5]]), enabled)
 	}
 	i := 0
 	for ; i+1 < len(matches); i += 2 {
 		open, closeF := matches[i], matches[i+1]
-		if closeF[0] <= open[0] || !isGoFenceLang(text, open) {
+		if closeF[0] <= open[0] {
 			continue
 		}
-		add(interiorStart(text, open[1]), closeF[0])
+		spec := fenceLang(open)
+		if spec == nil {
+			continue
+		}
+		add(interiorStart(text, open[1]), closeF[0], spec)
 	}
 	// A dangling trailing fence line: its interior extends to EOF.
-	if len(matches)%2 == 1 && isGoFenceLang(text, matches[len(matches)-1]) {
-		add(interiorStart(text, matches[len(matches)-1][1]), len(text))
+	if len(matches)%2 == 1 {
+		if spec := fenceLang(matches[len(matches)-1]); spec != nil {
+			add(interiorStart(text, matches[len(matches)-1][1]), len(text), spec)
+		}
 	}
 	return regions
 }
 
 // region is one cloakable byte range of a surface.
 type region struct{ start, end int }
-
-// isGoFenceLang reports whether a fence-line match carries the go/golang
-// language tag. Submatch index pairs: [0,1] whole match, [2,3] the
-// backtick run, [4,5] the language word.
-func isGoFenceLang(text string, m []int) bool {
-	if m[4] == -1 || m[5] == -1 {
-		return false
-	}
-	lang := strings.ToLower(text[m[4]:m[5]])
-	return lang == "go" || lang == "golang"
-}
 
 // interiorStart steps past the fence line's newline (the greedy \s* in
 // the fence regex backtracks to the $ before it).
@@ -203,21 +228,15 @@ func interiorStart(text string, openEnd int) int {
 
 // cloakArgsString processes one tool-call arguments string: JSON
 // documents decode once, every string value takes the declared-term patch
-// and (when Go-shaped) the cloak, and a changed document re-encodes
+// (counted by the caller's closure) and (when a code-shaped surface) the
+// cloak under its detected pack, and a changed document re-encodes
 // canonically (SetEscapeHTML off, json.Number values verbatim — no int64
-// precision loss). Non-JSON arguments degrade to the flat declared patch
-// (no cloak: Go cannot be identified safely there).
-// cloakArgsString processes one tool-call arguments string: JSON
-// documents decode once, every string value takes the declared-term patch
-// (counted by the caller's closure) and (when Go-shaped) the cloak, and a
-// changed document re-encodes canonically (SetEscapeHTML off,
-// json.Number values verbatim — no int64 precision loss). Non-JSON or
-// non-UTF-8 arguments degrade to the flat declared patch (no cloak and no
-// re-encode: Go cannot be identified safely there, and a re-encode of a
-// document the decoder repaired would persist U+FFFD corruption into
-// untouched values). Non-string `arguments` (already-object form) skip
-// both passes (documented boundary — the walker never structurally
-// rewrites arguments objects).
+// precision loss). Non-JSON or non-UTF-8 arguments degrade to the flat
+// declared patch (no cloak and no re-encode: code cannot be identified
+// safely there, and a re-encode of a document the decoder repaired would
+// persist U+FFFD corruption into untouched values). Non-string
+// `arguments` (already-object form) skip both passes (documented
+// boundary — the walker never structurally rewrites arguments objects).
 func cloakArgsString(args string, sess *cloakSession, patch func(string) string) (out string, cloaked int, err error) {
 	trimmed := strings.TrimLeft(args, " \t\r\n")
 	isJSON := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")

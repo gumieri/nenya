@@ -583,6 +583,83 @@ arguments degrade to the flat patch (a re-encode would persist decoder
 U+FFFD repairs into untouched values); non-string `arguments`
 (already-object form) skip both passes.
 
+**Language packs (C060, NENYA-361).** `code.languages` extends the cloak
+beyond Go to **Python**, **JavaScript/TypeScript** (one pack serves
+js/ts/jsx/tsx — TypeScript is a superset at token level), and **Java**.
+Absent/empty stays go-only — the C050 behavior is the default for every
+existing operator, so surfaces never change shape across an upgrade.
+Canonical config ids: `go`, `python`, `javascript`, `java` (the
+vocabulary is closed and duplicate-free at load; unknown names reject the
+config). The rendering core is untouched: same salt, same 48-bit hex, the
+same six case classes and per-(stem, class) canonical restore — one stem
+seen in a go fence and a python fence shares its hex (stem identity), and
+each occurrence renders/restores in its own case class (python snake_case
+renders `zz_<hex>`, JS camelCase `zZ<hex>`, Java PascalCase `Zz<hex>`).
+The conventional-prefix rule is shared (JS `isValid` renders
+`is`+`zZ<hex>`; snake names never split, so it is inert for python).
+
+Zero external dependencies: the three packs use a HAND-ROLLED lexer
+(`internal/pipeline/cloak_lang*.go`; the stdlib has no lexer for these
+languages and tree-sitter is barred by the dependency rule). The lexer
+contract is go/scanner-mode-0 analog: comments and plain strings skip
+byte-exact and never tokenize; keywords never cloak; import/package
+declaration lines copy VERBATIM and their bound names feed the Go
+qualifier rule — an identifier followed by a selector dot that names an
+import keeps its name (`np.zeros` keeps `np`; `acme_tools.registry`
+keeps `acme_tools`; Java fully qualified `com.foo.Bar` keeps `com`),
+while bare from-import usages are project state and cloak (uniform with
+Go, where nothing is used bare). Language-specific: Python f-string
+interpolation fields and JS template-literal `${...}` fields lex AS CODE
+(depth-capped at 8; beyond the cap the field degrades to a raw
+brace-counted copy) — an identifier inside an interpolation is as visible
+to the model as one outside, and the delimiters themselves stay literal
+syntax; JS regex literals use the standard lookahead heuristic (a `/`
+after a value or `)`/`]` is division) so regex bodies never tokenize;
+`$` is a JS identifier character; Python protocol dunders (any
+`__name__`-shaped identifier) and `self`/`cls` are exempt, as are the
+per-language builtin surfaces (Python builtins, JS runtime globals and
+global constructors, java.lang types).
+
+**Member-position exemption (C060 addition to the honest-costs
+tradeoff).** Scripting languages route nearly every stdlib call through
+members — `list.append(x)`, `rows.map(fn)`, `catalog.size()` carry no
+project identity but are the model's whole API surface. Each pack
+exempts a focused list of common stdlib METHOD names in MEMBER POSITION
+only (identifier preceded by a selector dot): a project method named
+like a stdlib one still cloaks when bare, and a stdlib spelling used as
+a project variable cloaks too. Project members cloak as before; the
+operator `stop_list` remains the lever for kept names. This SHRINKS the
+C050's API-knowledge loss for the new languages without widening the
+privacy surface.
+
+File detection extends the conservative Go head scan: Python (python
+shebang, or past comments and a leading docstring a first code line
+opening with `import`/`from`/`def`/`class`/`@decorator` — word-boundary
+anchored so prose lookalikes "definitely"/"classes of"/"import duties"
+do not trip), Java (`package …;`, `import …;`, or a type declaration
+with its clause), JavaScript (`import`/`export`, use-strict, node-family
+shebang, `require(` assignment). Detection order is strongest-first
+(Go → Java → Python → JS) over ENABLED packs only. Fence tags map per
+pack (`python`/`py`/`python3`; `js`/`javascript`/`jsx`/`node`/`mjs`/
+`cjs`/`ts`/`typescript`/`tsx`/`mts`/`cts`; `java`); a fence tag whose
+language is not enabled leaves its interior untouched — the same
+surface an operator had before C060. Recorded boundaries: string-literal
+contents never tokenize, so python `__all__ = ["RealName"]` entries,
+dict keys, and JS module-path strings keep their names (same class as
+Go struct tags); `require('m')`-bound names in CommonJS contribute no
+qualifier exemption (only ES import statements parse — their bare
+usages cloak, conservative); a declaration region ends at the grammar
+form's terminator, so a `)` inside a comment within a parenthesized
+python from-import could end the verbatim region early (the remainder
+cloaks — over-cloaking, never a leak). Metrics are shared with C050
+(`nenya_cloak_stems_total`, `nenya_cloak_token_inflation` — the stem
+cap, mapping, restore machinery, stream-through stand-down, and
+fail-closed 503 are all language-independent). Measured per ~16 KiB
+fixture, session rebuilt per request: Go ~7.9 MB/s / 5.3k allocs;
+Python ~9.6 MB/s / 5.1k allocs; JavaScript ~8.7 MB/s / 7.9k allocs
+(template + regex fixture); Java ~8.2 MB/s / 9.1k allocs — the same
+band as the C010/C020 patch scanner.
+
 ## Output-Side Defenses (Stream Path)
 
 The upstream SSE stream flows through pluggable egress filters before reaching
