@@ -209,6 +209,10 @@ var (
 	// module, a bare quoted module, or a named-import brace (prose
 	// "import the csv files before running…" cannot trip).
 	jsReImport = regexp.MustCompile(`^import\s+(?:type\s+)?(?:(?:[\w$]+\s*,\s*)?(?:\{|\*\s+as\s+[\w$]+)[^;]*?from\s*['"]|[\w$]+\s+from\s*['"]|['"])`)
+	// jsReImportOpen matches a multiline named-import head (`import {` /
+	// `import type {` / `import d, {` with the list on the following
+	// lines — round-2 addition for the idiomatic prettier shape).
+	jsReImportOpen = regexp.MustCompile(`^import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{\s*$`)
 	// jsReExport matches an EXPORT followed by a declaration keyword or
 	// a brace (prose "export the report to the board…" cannot trip).
 	jsReExport      = regexp.MustCompile(`^export\s+(?:default\b|const\b|let\b|var\b|function\b|class\b|interface\b|type\b|enum\b|abstract\b|async\b|declare\b|\{|\*)`)
@@ -239,7 +243,8 @@ func looksLikeJSFile(text string) bool {
 			}
 			continue
 		}
-		return jsReImport.MatchString(trimmed) || jsReExport.MatchString(trimmed) ||
+		return jsReImport.MatchString(trimmed) || jsReImportOpen.MatchString(trimmed) ||
+			jsReExport.MatchString(trimmed) ||
 			jsReUseStrict.MatchString(trimmed) || jsReNodeShebang.MatchString(trimmed) ||
 			jsReRequireHead.MatchString(trimmed)
 	}

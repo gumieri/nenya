@@ -205,22 +205,44 @@ func isPyTokenByte(b byte) bool {
 }
 
 var (
-	pyReImport  = regexp.MustCompile(`^import\s+[A-Za-z_][\w.]*\s*(?:#.*)?$`)
-	pyReImportP = regexp.MustCompile(`^import\s*\(`)
-	pyReFrom    = regexp.MustCompile(`^from\s+[A-Za-z_][\w.]*\s+import\s+(?:\(|[A-Za-z_*])`)
-	pyReDef     = regexp.MustCompile(`^def\s+[A-Za-z_]\w*\s*\(`)
-	pyReClass   = regexp.MustCompile(`^class\s+[A-Za-z_]\w*(?:\([^)]*\))?:\s*(?:#.*)?$`)
-	pyReDecorat = regexp.MustCompile(`^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*(?:\(|#.*)?$`)
+	// pyReImport is EOL-anchored import GRAMMAR: comma-separated dotted
+	// paths with optional aliases (round-2 hardening: prose "import the
+	// csv files…" fails at the space-without-comma; `import os, sys`
+	// detects). NOTE: `import (` is NOT python grammar — only the
+	// from-form parenthesizes; the round-1 `^import\s*\(` alternative
+	// (removed) detected invalid python and tripped on prose and
+	// package-less Go import blocks (routed whole files to the python
+	// pack and cloaked the Go `func` keyword).
+	pyReImport = regexp.MustCompile(`^import\s+[A-Za-z_][\w.]*(?:\s+as\s+[A-Za-z_]\w*)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+[A-Za-z_]\w*)?)*\s*(?:#.*)?$`)
+	// pyReFrom is the from-form with an EOL-anchored comma name list
+	// (round-2 hardening: "from here import the config" — a space
+	// without a comma — fails; `from db import connect` and alias
+	// clauses detect), plus the parenthesized multiline form.
+	pyReFrom  = regexp.MustCompile(`^from\s+[A-Za-z_][\w.]*\s+import\s+(?:\(|\*(?:\s+.+)?|[A-Za-z_*][\w.]*?(?:\s+as\s+[A-Za-z_]\w*)?(?:\s*,\s*[A-Za-z_*][\w.]*?(?:\s+as\s+[A-Za-z_]\w*)?)*\s*(?:#.*)?$)`)
+	pyReDef   = regexp.MustCompile(`^def\s+[A-Za-z_]\w*\s*\(`)
+	pyReClass = regexp.MustCompile(`^class\s+[A-Za-z_]\w*(?:\([^)]*\))?:\s*(?:#.*)?$`)
+	// pyReClassOpen covers multiline bases (`class WidgetConfig(BaseModel,` —
+	// the paren does not close on the head line).
+	pyReClassOpen = regexp.MustCompile(`^class\s+[A-Za-z_]\w*\([^)]*$`)
+	// pyReDecorat matches decorator SHAPE: a dotted name with an
+	// optional balanced-args tail (round-2 fix: `@app.route("/users")`
+	// — argumented decorators are the canonical flask/click head), then
+	// EOL or a comment. Args never contain a `)` at depth 0 in the
+	// head-line approximation (a nested-paren decorator head defeats
+	// detection — conservative).
+	pyReDecorat = regexp.MustCompile(`^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^)]*\))?\s*(?:#.*)?$`)
 )
 
 // looksLikePythonFile reports the conservative Python file head: a python
 // shebang, or — past comments, a leading docstring, and blanks — head
 // code lines with import/def/class GRAMMAR (round-1 review hardening:
-// the import line must be a bare dotted path or a parenthesized form, the
-// class line's colon must close the line — prose like "import duties…",
-// "class hierarchy: …", "@alice please…" cannot trip detection; a
-// decorator line requires decorator SHAPE plus a following def/class —
-// python grammar: a decorator is only valid attached to one).
+// prose like "import duties…", "class hierarchy: …", "@alice please…"
+// cannot trip; round-2 hardening: the from-form's name list is
+// EOL-comma-anchored so "from here import the config" fails, comma
+// import lists and multiline class bases detect, and argumented
+// decorators (`@app.route("/users")`) match their shape). A decorator
+// line requires a def/class after it (stacked decorator runs allowed) —
+// python grammar: a decorator is only valid attached to one.
 func looksLikePythonFile(text string) bool {
 	lines := strings.Split(headText(text), "\n")
 	if pyShebang(lines) {
@@ -231,12 +253,21 @@ func looksLikePythonFile(text string) bool {
 		return false
 	}
 	if pyReDecorat.MatchString(code[0]) {
-		// A decorator only heads a python file attached to a def/class.
-		return len(code) > 1 && (pyReDef.MatchString(code[1]) || pyReClass.MatchString(code[1]))
+		// A decorator only heads a python file attached to a def/class
+		// (a run of stacked decorators may precede it).
+		for _, l := range code[1:] {
+			if pyReDef.MatchString(l) || pyReClass.MatchString(l) || pyReClassOpen.MatchString(l) {
+				return true
+			}
+			if !pyReDecorat.MatchString(l) {
+				return false
+			}
+		}
+		return false
 	}
-	return pyReImport.MatchString(code[0]) || pyReImportP.MatchString(code[0]) ||
+	return pyReImport.MatchString(code[0]) ||
 		pyReFrom.MatchString(code[0]) || pyReDef.MatchString(code[0]) ||
-		pyReClass.MatchString(code[0])
+		pyReClass.MatchString(code[0]) || pyReClassOpen.MatchString(code[0])
 }
 
 // pyShebang reports a python shebang line.
@@ -245,8 +276,8 @@ func pyShebang(lines []string) bool {
 }
 
 // pyHeadCodeLines returns the head's code lines (past blanks, comments,
-// and a leading docstring), capped at two (the decorator rule needs at
-// most two).
+// and a leading docstring), capped at four (stacked decorator runs need
+// up to four: decorator, decorator, class, guard).
 func pyHeadCodeLines(lines []string) []string {
 	var code []string
 	inDoc := ""
@@ -269,7 +300,7 @@ func pyHeadCodeLines(lines []string) []string {
 			continue
 		}
 		code = append(code, trimmed)
-		if len(code) >= 2 {
+		if len(code) >= 4 {
 			break
 		}
 	}

@@ -289,22 +289,40 @@ func (w *langWalk) spanSkipLexical(i, end int) (int, bool) {
 		return w.skipBlockComment(i), true
 	}
 	if c == '"' || c == '\'' || (w.spec.dollar && c == '`') {
-		if w.spec.interpolate && c == '`' {
-			stopped, err := w.walkTemplate(i, end)
-			if err != nil {
-				return stopped, true
-			}
-			w.prev = prevValue
-			return stopped, true
-		}
-		w.prev = prevValue
-		return w.skipString(i, end), true
+		next, _ := w.skipQuoteAt(i, end)
+		return next, true
 	}
 	if w.spec.regexLit && c == '/' && w.prev.regexAllowed() {
 		w.prev = prevValue
 		return w.skipRegex(i, end), true
 	}
 	return i, false
+}
+
+// skipQuoteAt consumes the string/template opening at text[i] and
+// updates the regex-heuristic state. A multi-backtick run is a fence
+// artifact, not a template open (round-2 fix: ``` opened a bogus
+// template that swallowed the rest of the surface raw, uncloaked).
+func (w *langWalk) skipQuoteAt(i, end int) (int, bool) {
+	c := w.text[i]
+	if w.spec.interpolate && c == '`' {
+		run := i
+		for run+1 < end && w.text[run+1] == '`' {
+			run++
+		}
+		if run > i {
+			w.prev = prevOp
+			return run + 1, true
+		}
+		stopped, err := w.walkTemplate(i, end)
+		if err != nil {
+			return stopped, true
+		}
+		w.prev = prevValue
+		return stopped, true
+	}
+	w.prev = prevValue
+	return w.skipString(i, end), true
 }
 
 // spanSkipNumber consumes the number run at text[i] (hex, exponents,
@@ -334,9 +352,12 @@ func (w *langWalk) spanSkipNumber(i, end int) int {
 func (w *langWalk) walkTemplate(open, end int) (int, error) {
 	text := w.text
 	quote := text[open]
-	// Python triple-quoted f-strings open with three quotes.
+	// Python triple-quoted f-strings open with three quotes. A backtick
+	// never triples (a ``` in JS code is a fence artifact, not a
+	// template open — round-2 fix: walkTemplate still read it as one and
+	// swallowed the rest of the surface raw, uncloaked).
 	qrun := 1
-	if open+2 < len(text) && text[open+1] == quote && text[open+2] == quote {
+	if quote != '`' && open+2 < len(text) && text[open+1] == quote && text[open+2] == quote {
 		qrun = 3
 	}
 	closeRun := strings.Repeat(string(quote), qrun)
@@ -540,17 +561,21 @@ func (w *langWalk) peekDot(i, end int) bool {
 // atMember reports whether the identifier starting at start sits in
 // member position: a selector dot behind it (across whitespace — a
 // continuation-line member is still a member). A dot preceded by a DIGIT
-// is a decimal point (`5.\nindex` — the float's dot is not a selector;
-// round-1 review fix: the bare `index` after a trailing-dot float
-// escaped the cloak via the member-exempt surface).
+// is a decimal point rather than a selector — but only when whitespace
+// separates it from this identifier (round-2 refinement: the adjacent
+// form `3.14.toFixed(2)` is a valid numeric-literal method call and must
+// keep its member exemption; the separated form `5.\nindex` — a trailing
+// float, then a new line — is not a member; round-1 fix for the escape).
 func (w *langWalk) atMember(start int) bool {
 	seen := 0
+	crossedSpace := false
 	for j := start - 1; j >= 0 && seen < 64; j-- {
 		switch w.text[j] {
 		case ' ', '\t', '\n', '\r':
 			seen++
+			crossedSpace = true
 		case '.':
-			if j > 0 && isASCIIDigit(w.text[j-1]) {
+			if crossedSpace && j > 0 && isASCIIDigit(w.text[j-1]) {
 				return false
 			}
 			return true

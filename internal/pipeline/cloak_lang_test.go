@@ -488,6 +488,126 @@ func TestCloakStemsJavaStaticImport(t *testing.T) {
 	roundTrip(t, in, out, mapping)
 }
 
+// Round-2 review pins — regressions the round-1 fixes introduced.
+
+// N1 [HIGH]: `import (` is NOT python grammar (only from-imports
+// parenthesize); the round-1 paren alternative detected invalid python
+// and tripped on prose and package-less Go import blocks (routing a Go
+// fragment to the python pack and cloaking the `func` keyword).
+func TestCloakStemsPythonImportParenNotGrammar(t *testing.T) {
+	c := newLangCloaker(t, "python", "javascript", "java")
+	for _, tc := range []struct{ name, in string }{
+		{"prose-paren", "import (and adapt) the modules below:\nthe loader_helper runs first"},
+		{"go-fragment", "import (\n\"net/http\"\n)\n\nfunc handlerFunc(w writer, r request) {\n    serve(w, r)\n}"},
+	} {
+		out, mapping := cloakAll(t, c, tc.in)
+		if out != tc.in || len(mapping) != 0 {
+			t.Errorf("%s: must pass through untouched (import-paren is not python grammar): %q (%v)", tc.name, out, mapping)
+		}
+	}
+}
+
+// N2 [HIGH]: walkTemplate's backtick triple-quote guard — a ``` in JS
+// code is a fence artifact; pre-fix it opened a bogus "template" that
+// swallowed the rest of the surface raw (zero cloaking = leak).
+func TestCloakStemsJSBacktickTripleNotTemplate(t *testing.T) {
+	c := newLangCloaker(t, "javascript")
+	in := "```js\nconst tpl = ```;\nproject_value = normalize_value(tpl);\nconst done_flag = true;\n```"
+	out, mapping := cloakAll(t, c, in)
+	for _, gone := range []string{"project_value", "normalize_value", "done_flag"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("identifier %q must cloak (a ``` in JS code is not a template open): %q (%v)", gone, out, mapping)
+		}
+	}
+	if len(mapping) == 0 {
+		t.Fatal("nothing cloaked")
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// N3 [MED]: a numeric-literal receiver with an ADJACENT dot keeps its
+// member exemption (`3.14.toFixed(2)` — valid JS); only the
+// whitespace-separated float-then-line shape loses it.
+func TestCloakStemsNumericLiteralMethodCall(t *testing.T) {
+	c := newLangCloaker(t, "javascript")
+	in := "```js\nconst precise = 3.14.toFixed(2);\nconst scaled = 5.\nindex_value = rescale(scaled);\n```"
+	out, mapping := cloakAll(t, c, in)
+	if !strings.Contains(out, ".toFixed(") {
+		t.Errorf("the adjacent numeric-literal method call must keep its exemption: %q (%v)", out, mapping)
+	}
+	for _, gone := range []string{"precise", "index_value", "rescale"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("identifier %q must cloak: %q (%v)", gone, out, mapping)
+		}
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// N4 [MED]: argumented decorators are the canonical flask/click file
+// head — the shape regex must allow a balanced-args tail.
+func TestCloakStemsPythonArgumentedDecoratorDetects(t *testing.T) {
+	c := newLangCloaker(t, "python")
+	in := "@app.route(\"/users\")\ndef list_users():\n    return render(user_rows)\n"
+	out, mapping := cloakAll(t, c, in)
+	for _, gone := range []string{"list_users", "user_rows", "render("} {
+		if strings.Contains(out, gone) {
+			t.Errorf("%q must cloak (an argumented-decorator head must detect the whole file): %q (%v)", gone, out, mapping)
+		}
+	}
+	// The decorator's member (`route`) follows the normal member rule —
+	// it is not on the stdlib exempt surface, so it cloaks (the
+	// documented framework-API trade; `@app` keeps its name via the
+	// stem floor).
+	if !strings.Contains(out, "@app.") || !strings.Contains(out, "def ") {
+		t.Errorf("decorator skeleton must survive: %q", out)
+	}
+	if len(mapping) == 0 {
+		t.Fatal("nothing cloaked")
+	}
+	roundTrip(t, in, out, mapping)
+}
+
+// N6 [LOW]: the from-form's name list is EOL-comma-anchored — a
+// sentence-initial "from X import Y Z" (space, no comma) is prose.
+func TestCloakStemsPythonFromSentenceProse(t *testing.T) {
+	c := newLangCloaker(t, "python", "javascript", "java")
+	in := "from here import the config\n"
+	out, mapping := cloakAll(t, c, in)
+	if out != in || len(mapping) != 0 {
+		t.Fatalf("prose from-sentence must pass through: %q (%v)", out, mapping)
+	}
+	// Real heads still detect: comma lists, aliases, paren form.
+	for _, tc := range []string{
+		"from db import connect\nsession = connect()\n",
+		"from acme_db import connect, close_all\nhandle = connect()\n",
+		"from json import dumps as to_text\npayload = to_text(row)\n",
+		"from config.defaults import (\n    TIMEOUT,\n)\nrun(TIMEOUT)\n",
+	} {
+		out, mapping := cloakAll(t, c, tc)
+		if len(mapping) == 0 {
+			t.Errorf("python head %q must detect: %q", tc, out)
+		}
+	}
+}
+
+// N7 [LOW]: the idiomatic shapes the head scan now covers — comma
+// imports, stacked decorators, multiline class bases, multiline js
+// imports.
+func TestCloakStemsHeadScanIdiomaticShapes(t *testing.T) {
+	c := newLangCloaker(t, "python", "javascript")
+	for _, tc := range []struct{ name, in string }{
+		{"comma-imports", "import os, sys\nfrom pathlib import Path\nroot_dir = Path(os.getcwd())\n"},
+		{"stacked-decorators", "@cache\n@dataclass\nclass RowBatch:\n    batch_size: int\n"},
+		{"multiline-bases", "class WidgetConfig(BaseModel,\n                   metaclass=ConfigMeta):\n    layout_mode: str\n"},
+		{"multiline-js-import", "import {\n  formatDate,\n} from './utils';\nconst stamped = formatDate(now_value);\n"},
+	} {
+		_, mapping := cloakAll(t, c, tc.in)
+		if len(mapping) == 0 {
+			t.Errorf("%s: the idiomatic head must detect: %q (%v)", tc.name, tc.in, mapping)
+		}
+	}
+}
+
 // --- cross-language invariants ---
 
 func TestCloakStemsLanguagesDefaultGoOnly(t *testing.T) {

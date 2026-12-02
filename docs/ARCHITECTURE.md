@@ -633,18 +633,30 @@ C050's API-knowledge loss for the new languages without widening the
 privacy surface.
 
 File detection extends the conservative Go head scan, bounded like it
-(4 KiB / 64 lines): Python (python shebang; import grammar — a bare
-dotted path or parenthesized form; a `def` with its paren; a `class`
-whose colon closes the line; a decorator line only with decorator SHAPE
-plus a following def/class — python grammar), Java (`package …;`,
+(4 KiB / 64 lines): Python (python shebang; import grammar —
+comma-separated dotted paths with optional aliases, EOL-anchored; the
+from-form with an EOL-comma name list or a parenthesized list; a `def`
+with its paren; a `class` whose colon closes the line or whose base
+list stays open; a decorator line only with decorator SHAPE plus a
+following def/class — stacked runs allowed), Java (`package …;`,
 `import …;`, a type declaration with its clause), JavaScript (import
-grammar — a from-clause with a quoted module, a bare quoted module, or a
-named-import brace; `export` only followed by a declaration keyword or
-brace; use-strict; node-family shebang; `require(` assignment).
-Round-1 review hardening: prose cannot trip any of the three — "@alice
-please review…", "import duties…", "export the report…", "class
-hierarchy: …" all pass through untouched (pinned). Detection order is
+grammar — a from-clause with a quoted module, a bare quoted module, a
+named-import brace, or a multiline brace-open head; `export` only
+followed by a declaration keyword or brace; use-strict; node-family
+shebang; `require(` assignment). Prose guards (review-hardened, each
+pinned with the repro): "@alice please review…" (decorator shape),
+"import duties…" / "import the csv files…" (EOL-anchored lists),
+"import (and adapt)…" (`import (` is NOT python grammar — only
+from-imports parenthesize; the round-1 paren alternative tripped on
+prose and package-less Go import blocks, routing them to the python
+pack), "export the report…", "class hierarchy: …", "from here import
+the config" (name lists are comma-anchored). Detection order is
 strongest-first (Go → Java → Python → JS) over ENABLED packs only.
+Recorded detection boundaries: sentence shapes that HAPPEN to match the
+grammar (a line-initial "from <word> import <word>," followed by a
+comma list) still detect; multiline python class bases detect only when
+the paren stays open on the head line; js multiline imports detect via
+the brace-open head.
 Fence tags map per pack (`python`/`py`/`python3`; `js`/`javascript`/
 `jsx`/`node`/`mjs`/`cjs`/`ts`/`typescript`/`tsx`/`mts`/`cts`; `java`);
 a fence tag whose language is not enabled leaves its interior untouched
