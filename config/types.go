@@ -233,21 +233,27 @@ func (p *PseudonymConfig) EffectiveEnabled() bool {
 	return p != nil && p.Enabled != nil && *p.Enabled
 }
 
-// PseudonymCodeConfig configures the C050 identifier-stem cloak for Go
-// code surfaces (default off): identifiers inside fenced Go blocks,
-// Go-file-shaped message content, and tool-call argument string values
+// PseudonymCodeConfig configures the C060 identifier-stem cloak for code
+// surfaces (default off): identifiers inside fenced code blocks,
+// code-file-shaped message content, and tool-call argument string values
 // are replaced with shape-preserving deterministic cloaks. It keys on the
 // same salt as the declared terms and requires governance.pseudonym to
 // carry it.
 type PseudonymCodeConfig struct {
-	// Enabled turns Go identifier-stem cloaking on (requires the
-	// pseudonym section's salt; the declared-terms requirement is waived
-	// when only code cloaking is wanted).
+	// Enabled turns identifier-stem cloaking on (requires the pseudonym
+	// section's salt; the declared-terms requirement is waived when only
+	// code cloaking is wanted).
 	Enabled *bool `json:"enabled,omitempty"`
+	// Languages selects the language packs the cloak runs over (C060).
+	// Canonical ids: "go", "python", "javascript" (covers js/ts/jsx/tsx
+	// fences), "java". Absent or empty defaults to go-only — the C050
+	// behavior, so an existing operator's surfaces never change shape
+	// across an upgrade.
+	Languages []string `json:"languages,omitempty"`
 	// StopList lists full identifiers (matched case-insensitively) that
 	// are never cloaked, on top of the built-in exemptions (keywords,
-	// predeclared identifiers, package qualifiers, stems of three
-	// characters or fewer, err/ctx/buf).
+	// language builtins, import qualifiers, stems of three characters or
+	// fewer, err/ctx/buf).
 	StopList []string `json:"stop_list,omitempty"`
 	// MaxStems caps the distinct stems one request may cloak (default
 	// 8192); a breach is a fail-closed 503 rather than a half-cloaked

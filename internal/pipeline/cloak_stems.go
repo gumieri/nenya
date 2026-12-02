@@ -29,6 +29,13 @@ type StemCloakConfig struct {
 	// DefaultMaxCloakStems. A breach is an operational error (strict,
 	// fail-closed: the request never dispatches half-cloaked).
 	MaxStems int
+	// Languages selects the enabled language packs (C060, NENYA-361).
+	// Canonical ids: go, python, javascript, java. Nil/empty defaults to
+	// go-only — the C050 behavior, so an existing operator's surfaces
+	// never change shape across an upgrade. Unknown ids are a config
+	// validation error; unknown ids reaching the pipeline anyway are
+	// ignored (fail-closed at load).
+	Languages []string
 	// HashStem overrides the stem hash (collision pins). Nil uses the
 	// sha256-based default.
 	HashStem func(salt []byte, stem string, attempt int) string
@@ -94,6 +101,9 @@ type StemCloaker struct {
 	salt     []byte
 	stop     map[string]struct{}
 	maxStems int
+	// enabled carries the active language packs by canonical id (C060);
+	// the Go pack is specGo, hand-rolled packs live in langPacks.
+	enabled  map[string]*langSpec
 	hashStem func(salt []byte, stem string, attempt int) string
 }
 
@@ -121,7 +131,26 @@ func NewStemCloaker(cfg StemCloakConfig) *StemCloaker {
 	if cfg.HashStem != nil {
 		hash = cfg.HashStem
 	}
-	return &StemCloaker{salt: cfg.Salt, stop: stop, maxStems: maxStems, hashStem: hash}
+	// The enabled pack set (C060): canonical ids only; nil/empty means
+	// go-only so the C050 behavior is the default for every existing
+	// operator.
+	enabled := make(map[string]*langSpec, 4)
+	for _, l := range cfg.Languages {
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "go":
+			enabled["go"] = specGo
+		case "python":
+			enabled["python"] = specPython
+		case "javascript":
+			enabled["javascript"] = specJS
+		case "java":
+			enabled["java"] = specJava
+		}
+	}
+	if len(enabled) == 0 {
+		enabled["go"] = specGo
+	}
+	return &StemCloaker{salt: cfg.Salt, stop: stop, maxStems: maxStems, enabled: enabled, hashStem: hash}
 }
 
 // defaultHashStem derives the 48-bit stem id: sha256 over the salt, a
@@ -366,11 +395,23 @@ func importPathName(lit string) string {
 	return path
 }
 
-// cloakIdentifier resolves one identifier occurrence to its cloak
-// rendering and restored form. An empty rendering leaves it verbatim
-// (exempt or already cloaked); a non-nil error is an operational failure
-// (cap or collision-probe exhaustion — strict, fail-closed).
+// cloakIdentifier resolves one identifier occurrence (the Go path) to its
+// cloak rendering and restored form. An empty rendering leaves it
+// verbatim (exempt or already cloaked); a non-nil error is an operational
+// failure (cap or collision-probe exhaustion — strict, fail-closed).
 func (s *cloakSession) cloakIdentifier(id string) (rendering, restored string, err error) {
+	return s.cloakIdentifierEx(specGo, id)
+}
+
+// cloakIdentifierEx is the language-independent decision core: affixes
+// and conventional prefixes keep their shape, the stop-list and the
+// pack's exempt set (builtins, the Go predeclared list) and the Python
+// protocol-dunder surface never cloak, the reserved-core skip makes the
+// pass idempotent, and the stem floor (three runes or fewer) keeps
+// short names. The pack parameter carries only the exemption surface —
+// rendering, canonical, and cap state are shared across languages, so
+// one stem seen in a go fence and a python fence shares its hex.
+func (s *cloakSession) cloakIdentifierEx(spec *langSpec, id string) (rendering, restored string, err error) {
 	lead, core, trail := splitUnderscoreAffixes(id)
 	if core == "" {
 		return "", "", nil
@@ -389,7 +430,10 @@ func (s *cloakSession) cloakIdentifier(id string) (rendering, restored string, e
 		// Already a cloak rendering (re-sent history, MCP rescan): skip.
 		return "", "", nil
 	}
-	if isPredeclaredGoName(strings.ToLower(id)) || isPredeclaredGoName(strings.ToLower(stem)) {
+	if isLangExempt(spec, strings.ToLower(id)) || isLangExempt(spec, strings.ToLower(stem)) {
+		return "", "", nil
+	}
+	if spec.dunderExempt && pyDunderRe.MatchString(id) {
 		return "", "", nil
 	}
 
@@ -416,6 +460,13 @@ func (s *cloakSession) cloakIdentifier(id string) (rendering, restored string, e
 	rendering = lead + prefix + renderCloakStem(shape, hexID) + trail
 	restored = lead + prefix + restoredStem + trail
 	return rendering, restored, nil
+}
+
+// isLangExempt reports whether lower (an identifier or its stripped stem,
+// lowercased) sits in the pack's exempt surface.
+func isLangExempt(spec *langSpec, lower string) bool {
+	_, ok := spec.exempt[lower]
+	return ok
 }
 
 // assignStem registers a new stem: its hex (probing deterministically past
@@ -632,7 +683,8 @@ func isCloakedCore(core string) bool {
 // predeclaredGoNames are the predeclared identifiers (builtins, basic
 // types, constants) the cloak must never rename — renaming them would
 // break both the code and the model's API knowledge. Keywords are distinct
-// go/scanner token kinds and never reach this check.
+// go/scanner token kinds and never reach this check. The map doubles as
+// specGo's exempt surface (C060's isLangExempt reads it uniformly).
 var predeclaredGoNames = map[string]struct{}{
 	"append": {}, "any": {}, "bool": {}, "byte": {}, "cap": {}, "clear": {},
 	"close": {}, "comparable": {}, "complex": {}, "complex64": {}, "complex128": {},
@@ -642,9 +694,4 @@ var predeclaredGoNames = map[string]struct{}{
 	"panic": {}, "print": {}, "println": {}, "real": {}, "recover": {}, "rune": {},
 	"string": {}, "true": {}, "uint": {}, "uint8": {}, "uint16": {}, "uint32": {},
 	"uint64": {}, "uintptr": {},
-}
-
-func isPredeclaredGoName(lower string) bool {
-	_, ok := predeclaredGoNames[lower]
-	return ok
 }

@@ -142,6 +142,38 @@ func TestValidatePseudonymCodeConfig(t *testing.T) {
 			c.Code.StopList = []string{"gateway", "  "}
 			return c
 		}, "governance.pseudonym.code.stop_list[1]: must not be blank"},
+		// C060 (NENYA-361): the language vocabulary is closed and
+		// duplicate-free; the default (absent) is go-only.
+		{"valid language set accepted", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{"go", "python", "javascript", "java"}
+			return c
+		}, ""},
+		{"unknown language rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{"go", "rust"}
+			return c
+		}, "governance.pseudonym.code.languages[1]: unknown language \"rust\""},
+		{"duplicate language rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{"python", "python"}
+			return c
+		}, "governance.pseudonym.code.languages[1]: duplicate language \"python\""},
+		{"blank language entry rejected", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{"go", "  "}
+			return c
+		}, "governance.pseudonym.code.languages[1]: must not be blank"},
+		{"whitespace-padded language ids normalize", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{" python "}
+			return c
+		}, ""},
+		{"language ids are case-normalized", func() *PseudonymConfig {
+			c := base()
+			c.Code.Languages = []string{"Python", "JavaScript"}
+			return c
+		}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -2141,6 +2141,30 @@ func validatePseudonymCode(g *PseudonymConfig) []string {
 			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.stop_list[%d]: must not be blank", i))
 		}
 	}
+	// The language vocabulary is closed (C060): a typo must fail the load,
+	// not silently degrade to go-only. Duplicates are a misconfiguration,
+	// not a set union.
+	seen := make(map[string]struct{}, len(g.Code.Languages))
+	for i, lang := range g.Code.Languages {
+		if strings.TrimSpace(lang) == "" {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.languages[%d]: must not be blank", i))
+			continue
+		}
+		// Trim here too (round-2: keep the load accepting what the
+		// pipeline-side constructor always accepted — whitespace-padded
+		// ids normalize instead of flipping a working config to
+		// refusal on upgrade).
+		lang = strings.ToLower(strings.TrimSpace(lang))
+		switch lang {
+		case "go", "python", "javascript", "java":
+		default:
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.languages[%d]: unknown language %q (must be one of: go, python, javascript, java)", i, g.Code.Languages[i]))
+		}
+		if _, dup := seen[lang]; dup {
+			errs = append(errs, fmt.Sprintf("governance.pseudonym.code.languages[%d]: duplicate language %q", i, lang))
+		}
+		seen[lang] = struct{}{}
+	}
 	return errs
 }
 
