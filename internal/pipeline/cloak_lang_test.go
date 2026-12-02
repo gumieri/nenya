@@ -624,7 +624,7 @@ func TestCloakStemsPythonRelativeImportBoundary(t *testing.T) {
 	// whole-file detection.
 	fenced := "```python\n" + in + "```"
 	outF, mappingF := cloakAll(t, c, fenced)
-	if len(mappingF) == 0 || strings.Contains(outF, "load_index_data") {
+	if len(mappingF) == 0 || strings.Contains(outF, "value = base.load()") {
 		t.Errorf("the fenced equivalent must cloak: %q (%v)", outF, mappingF)
 	}
 }
