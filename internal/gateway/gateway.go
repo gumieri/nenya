@@ -451,19 +451,20 @@ func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	}
 }
 
-// EvictIdleConnections drops the named provider's pooled idle connections.
-// Called on quota exhaustion (429-class failures): an exhausted account's
-// pooled connections are dead weight and providers frequently RST them at
-// their keep-alive horizons anyway (NENYA-47). Safe to call on the shared
-// base client — idle connections are cheap to re-establish. CloseIdleConnections
+// EvictIdleConnections drops the named provider's pooled idle connections
+// and the fleet-wide reasoning-class pool (ReasoningClient serves every
+// provider without a dedicated client, so an exhausted provider's
+// reasoning-class idle connections must evict with the rest). Called on
+// quota exhaustion (429-class failures): an exhausted account's pooled
+// connections are dead weight and providers frequently RST them at their
+// keep-alive horizons anyway (NENYA-47). Safe to call on the shared base
+// client — idle connections are cheap to re-establish. CloseIdleConnections
 // is invoked without the gateway lock held (the caller must not hold locks
 // that the transport's connection cleanup could interact with).
 func (g *NenyaGateway) EvictIdleConnections(providerName string) {
-	client := g.ClientFor(providerName)
-	if client == nil {
-		return
+	if client := g.ClientFor(providerName); client != nil {
+		client.CloseIdleConnections()
 	}
-	client.CloseIdleConnections()
 	// The reasoning-class client shares the fleet transport's pool
 	// semantics but is a distinct instance — an exhausted provider's
 	// reasoning-class idle connections must evict with the rest.
@@ -495,8 +496,9 @@ func (g *NenyaGateway) ClientFor(providerName string) *http.Client {
 // ClientForTarget resolves the HTTP client for dispatching to an upstream
 // target, applying the reasoning-class header-wait headroom (Gateway
 // Hardening II): when the target's model carries a reasoning capability
-// signal (dynamic catalog, then InferCapabilities' model-ID rules, then the
-// static registry's thinking config) and the provider has no dedicated
+// signal (dynamic catalog metadata, then the static registry's thinking
+// config with NENYA-146 case-folding, then InferCapabilities' model-ID
+// rules) and the provider has no dedicated
 // client, the dispatch rides ReasoningClient, whose ResponseHeaderTimeout
 // defaults to 600s (governance.reasoning_header_wait_seconds) instead of the
 // fleet's 30s. Reasoning models legitimately sit silent for minutes before
@@ -523,10 +525,11 @@ func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Clie
 }
 
 // ClientForModel is the (provider, model) convenience form of ClientForTarget
-// for dispatch sites that carry no UpstreamTarget (responses dispatch). The
-// engine chain is NOT wired here yet: pipeline.ClientResolver remains
-// provider-only, so bouncer/judgment/summarization engine calls keep the
-// fleet client (tracked as a follow-up work item).
+// for dispatch sites that carry no UpstreamTarget (responses dispatch and the
+// chat round-trip). The engine chain is NOT wired here yet:
+// pipeline.ClientResolver remains provider-only, so bouncer/judgment/
+// summarization engine calls keep the fleet client (tracked as a follow-up
+// work item).
 func (g *NenyaGateway) ClientForModel(providerName, model string) *http.Client {
 	return g.ClientForTarget(routing.UpstreamTarget{Provider: providerName, Model: model})
 }

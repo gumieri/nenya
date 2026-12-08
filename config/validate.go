@@ -853,9 +853,10 @@ func validateTokenCalibration(cfg *TokenCalibrationConfig) []string {
 // design, which is what "disabled" is for.
 const maxSlowCallThresholdSeconds = 86400
 
-// maxGovernanceSecondsCap is the shared 24-hour ceiling for second-valued
-// governance knobs that clamp in their Effective methods (e.g. the
-// reasoning-class header wait): same value as the slow-call cap by design.
+// maxGovernanceSecondsCap is the 24-hour ceiling for second-valued
+// governance knobs that clamp in their Effective methods (currently the
+// reasoning-class header wait; same value as the slow-call cap by design —
+// migrate the remaining 86400 literals here if more knobs adopt clamping).
 const maxGovernanceSecondsCap = maxSlowCallThresholdSeconds
 
 // MaxStickySessionTTLSeconds caps agents[].sticky_session_ttl_seconds (24

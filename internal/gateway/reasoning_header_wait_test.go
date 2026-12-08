@@ -69,6 +69,23 @@ func transportOf(t *testing.T, c *http.Client) *http.Transport {
 	return tr
 }
 
+// setRegistryModel installs a static-registry entry for the test and
+// restores whatever was there before (save/restore: a plausible key could
+// later ship built-in, and an unconditional delete would silently strip the
+// production entry for the rest of the package run).
+func setRegistryModel(t *testing.T, name string, entry config.ModelEntry) {
+	t.Helper()
+	prev, existed := config.ModelRegistry[name]
+	config.ModelRegistry[name] = entry
+	t.Cleanup(func() {
+		if existed {
+			config.ModelRegistry[name] = prev
+		} else {
+			delete(config.ModelRegistry, name)
+		}
+	})
+}
+
 // TestClientForTarget_ReasoningHeaderWaitPins pins the reasoning-class
 // header-wait headroom (Gateway Hardening II / opencode #67243 analog):
 // reasoning-capable models legitimately sit silent for minutes before the
@@ -92,14 +109,16 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 	})
 
 	t.Run("catalog-decisive non-reasoning model keeps the fleet default", func(t *testing.T) {
-		// text-plain carries catalog metadata with SupportsReasoning=false:
-		// the catalog is decisive against the ID rules (gpt-4o-class IDs
-		// carry CapReasoning upstream-wide, so only metadata-less IDs fall
-		// through to the rules).
+		// gpt-4o-class IDs carry CapReasoning upstream-wide (the ID rule),
+		// but explicit catalog metadata is decisive: gpt-4o-mini with
+		// SupportsReasoning=false must ride the fleet client even though its
+		// ID rule says reasoning. Disable the catalog branch and this pin
+		// fails (the ID rule would select ReasoningClient).
 		gw := reasoningHeaderWaitGateway(t, nil)
-		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "text-plain"})
+		gw.ModelCatalog.Add(discovery.DiscoveredModel{ID: "gpt-4o-mini", Provider: "gemini", Metadata: &discovery.ModelMetadata{}})
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "gpt-4o-mini"})
 		if client != gw.Client {
-			t.Fatal("catalog-decisive non-reasoning target did not resolve to the fleet client")
+			t.Fatal("catalog metadata (SupportsReasoning=false) did not override the ID rule")
 		}
 		if got := transportOf(t, client).ResponseHeaderTimeout; got != config.DefaultResponseHeaderTimeoutSeconds*time.Second {
 			t.Errorf("ResponseHeaderTimeout = %v, want the fleet default %ds", got, config.DefaultResponseHeaderTimeoutSeconds)
@@ -129,14 +148,12 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 	})
 
 	t.Run("static registry thinking fallback", func(t *testing.T) {
-		const model = "registry-thinking-model"
-		config.ModelRegistry[model] = config.ModelEntry{
+		setRegistryModel(t, "registry-thinking-model", config.ModelEntry{
 			Thinking: config.ModelThinkingConfig{Levels: []string{"low", "high"}},
-		}
-		t.Cleanup(func() { delete(config.ModelRegistry, model) })
+		})
 
 		gw := reasoningHeaderWaitGateway(t, nil)
-		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: model})
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "registry-thinking-model"})
 		if client == gw.Client {
 			t.Fatal("static-registry thinking model did not resolve to the reasoning-class client")
 		}
@@ -169,19 +186,22 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 	})
 
 	t.Run("mixed-case model spelling folds to the registry thinking signal", func(t *testing.T) {
-		// The resolver case-folds non-opaque IDs (NENYA-146): a client
-		// spelling DeepSeek-R1 must classify exactly like deepseek-r1 via
-		// the static registry's thinking config.
-		const model = "deepseek-r1"
-		config.ModelRegistry[model] = config.ModelEntry{
-			Thinking: config.ModelThinkingConfig{Levels: []string{"medium"}},
-		}
-		t.Cleanup(func() { delete(config.ModelRegistry, model) })
+		// The resolver case-folds non-opaque IDs (NENYA-146) BEFORE the
+		// registry lookup: "Registry-Thinking-Model" must hit the registry
+		// entry registered under the folded key. This pin only detects the
+		// fold when the ID matches NO InferCapabilities rule (segments
+		// registry/thinking/model match nothing) — with the fold removed the
+		// registry lookup misses and the target falls back to the fleet
+		// client.
+		const key = "registry-thinking-model"
+		setRegistryModel(t, key, config.ModelEntry{
+			Thinking: config.ModelThinkingConfig{Levels: []string{"low", "high"}},
+		})
 
 		gw := reasoningHeaderWaitGateway(t, nil)
-		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "DeepSeek-R1"})
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "Registry-Thinking-Model"})
 		if client == gw.Client {
-			t.Fatal("mixed-case reasoning spelling resolved to the fleet client")
+			t.Fatal("case-folded registry thinking model resolved to the fleet client")
 		}
 	})
 
@@ -219,8 +239,13 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 		// Load-bearing for struct-literal fixture gateways (files_test.go and
 		// friends): nil ReasoningClient / ModelCatalog / ProviderClients /
 		// Providers must not panic and must keep the old ClientFor behavior
-		// (return g.Client, which is nil on a zero-value gateway).
+		// (return g.Client, which is nil on a zero-value gateway). Exercise
+		// the nil-catalog guard in reasoningCapable directly — ClientForTarget
+		// alone short-circuits on the nil ReasoningClient before reaching it.
 		var gw NenyaGateway
+		if gw.reasoningCapable("deepseek-reasoner") {
+			t.Fatal("zero-value gateway classified a model as reasoning-capable")
+		}
 		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "any", Model: "deepseek-reasoner"})
 		if client != gw.Client {
 			t.Fatal("zero-value gateway changed ClientFor behavior")
