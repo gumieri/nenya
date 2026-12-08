@@ -215,6 +215,13 @@ func applyProviderSanitize(deps TransformDeps, payload map[string]interface{}, p
 	spec.SanitizeRequest(sanitizeDeps, payload)
 }
 
+// MaxAffinityKeyLen is the documented upstream bound for affinity keys:
+// opencode #67397 clamps prompt_cache_key and per-provider affinity
+// headers (x-grok-conv-id, x-session-affinity) to 64 chars when lowering.
+// Deterministic truncation keeps per-provider affinity stable across turns
+// (same id → same 64-prefix).
+const MaxAffinityKeyLen = 64
+
 // injectPromptCacheKey injects a stable cache key into the request body for
 // providers that support prompt caching (xAI, OpenAI). Controlled by
 // prefix_cache.enabled in config; a client-supplied prompt_cache_key always
@@ -243,7 +250,14 @@ func injectPromptCacheKey(deps TransformDeps, payload map[string]interface{}, pr
 		return
 	}
 
-	if _, exists := payload["prompt_cache_key"]; exists {
+	if existing, ok := payload["prompt_cache_key"]; ok {
+		// A client-supplied key always wins — clamped to the documented
+		// 64-char bound at lowering (Gateway Hardening II, opencode
+		// #67397): deterministic truncation keeps per-provider affinity
+		// stable and honors xAI's conv-id/prompt_cache_key bound.
+		if s, isStr := existing.(string); isStr && len(s) > MaxAffinityKeyLen {
+			payload["prompt_cache_key"] = s[:MaxAffinityKeyLen]
+		}
 		return
 	}
 

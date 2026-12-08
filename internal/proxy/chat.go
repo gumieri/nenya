@@ -657,6 +657,13 @@ const (
 	// behind the namespaced header.
 	legacySessionIDHeader       = "X-Session-Id"
 	legacySessionAffinityHeader = "X-Session-Affinity"
+	// xaiConvIDHeader is xAI's per-conversation affinity spelling
+	// (Gateway Hardening II, opencode #67397): xAI's server-side cache
+	// affinity reads x-grok-conv-id, which the OpenCode canonical pair
+	// never carried — dispatches to xAI dead-ended server-side affinity.
+	// Emitted with the same one identity as the rest of the family,
+	// clamped to the documented 64-char bound (routing.MaxAffinityKeyLen).
+	xaiConvIDHeader = "X-Grok-Conv-Id"
 	// legacyParentSessionHeader is the legacy spelling of the parent
 	// relationship.
 	legacyParentSessionHeader = "X-Parent-Session-Id"
@@ -798,6 +805,20 @@ func ensureOpencodeSessionHeader(gw *gateway.NenyaGateway, r *http.Request, req 
 	if id != "" {
 		r.Header.Set(opencodeSessionHeader, id)
 		r.Header.Set(opencodeSessionIDHeader, id)
+		// Affinity families (Gateway Hardening II, opencode #67397): every
+		// provider family reads its own spelling of the ONE identity —
+		// generic upstreams see X-Session-Id, Vercel/Fireworks-class read
+		// X-Session-Affinity, xAI reads X-Grok-Conv-Id (clamped to the
+		// documented 64-char bound). Synthesized identities previously
+		// never reached the legacy/affinity spellings, dead-ending
+		// server-side affinity for those providers.
+		r.Header.Set(legacySessionIDHeader, id)
+		affinity := id
+		if len(affinity) > routing.MaxAffinityKeyLen {
+			affinity = affinity[:routing.MaxAffinityKeyLen]
+		}
+		r.Header.Set(legacySessionAffinityHeader, affinity)
+		r.Header.Set(xaiConvIDHeader, affinity)
 		if !clientSupplied && gw.Logger != nil && gw.Logger.Enabled(r.Context(), slog.LevelDebug) {
 			gw.Logger.Debug("synthesized opencode session header", "session_id", id, "model", req.ModelName)
 		}
@@ -1805,9 +1826,14 @@ func (p *Proxy) buildUpstreamRequest(gw *gateway.NenyaGateway, ctx context.Conte
 		// routing and prompt caching (see docs/CLIENT_OPENCODE.md). The
 		// namespaced names (NENYA-143) and the parent relationship ride
 		// along: ensureOpencodeSessionHeader put one coherent identity on
-		// every name.
+		// every name. The affinity families (Gateway Hardening II) — the
+		// generic alias, Vercel/Fireworks spelling, and xAI's conv-id —
+		// carry the same identity so server-side affinity engages on each
+		// provider family.
 		opencodeSessionHeader, opencodeSessionIDHeader,
 		opencodeParentSessionHeader,
+		legacySessionIDHeader, legacySessionAffinityHeader,
+		xaiConvIDHeader,
 	} {
 		if v := srcHeaders.Get(h); v != "" {
 			req.Header.Set(h, v)

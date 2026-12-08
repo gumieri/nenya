@@ -1,0 +1,44 @@
+package routing
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/nenya/config"
+)
+
+// TestInjectPromptCacheKeyClampsClientSupplied pins the body-side lowering
+// clamp (Gateway Hardening II, opencode #67397): a client-supplied
+// prompt_cache_key longer than the documented 64-char bound is clamped at
+// lowering; the synthesized key keeps its 16-hex shape; short client values
+// forward verbatim.
+func TestInjectPromptCacheKeyClampsClientSupplied(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.PrefixCache.Enabled = true
+	deps := TransformDeps{Config: cfg, SessionIdentity: "nenya-aaaa", AgentName: "agent-a"}
+
+	payload := map[string]interface{}{"prompt_cache_key": strings.Repeat("k", 80)}
+	injectPromptCacheKey(deps, payload, "openai", "gpt-4")
+	if got, _ := payload["prompt_cache_key"].(string); len(got) != MaxAffinityKeyLen {
+		t.Errorf("client-supplied prompt_cache_key = %d chars, want the %d-char clamp", len(got), MaxAffinityKeyLen)
+	}
+
+	short := map[string]interface{}{"prompt_cache_key": "client-key"}
+	injectPromptCacheKey(deps, short, "openai", "gpt-4")
+	if got := short["prompt_cache_key"]; got != "client-key" {
+		t.Errorf("short client key = %v, want verbatim", got)
+	}
+
+	synthesized := map[string]interface{}{}
+	injectPromptCacheKey(deps, synthesized, "openai", "gpt-4")
+	if got, _ := synthesized["prompt_cache_key"].(string); len(got) != 16 {
+		t.Errorf("synthesized key = %v, want the 16-hex shape", synthesized["prompt_cache_key"])
+	}
+
+	// Boundary: exactly MaxAffinityKeyLen forwards verbatim.
+	exact := map[string]interface{}{"prompt_cache_key": strings.Repeat("e", MaxAffinityKeyLen)}
+	injectPromptCacheKey(deps, exact, "openai", "gpt-4")
+	if got, _ := exact["prompt_cache_key"].(string); len(got) != MaxAffinityKeyLen {
+		t.Errorf("exact-bound key = %d chars, want verbatim", len(got))
+	}
+}
