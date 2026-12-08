@@ -853,6 +853,11 @@ func validateTokenCalibration(cfg *TokenCalibrationConfig) []string {
 // design, which is what "disabled" is for.
 const maxSlowCallThresholdSeconds = 86400
 
+// maxGovernanceSecondsCap is the shared 24-hour ceiling for second-valued
+// governance knobs that clamp in their Effective methods (e.g. the
+// reasoning-class header wait): same value as the slow-call cap by design.
+const maxGovernanceSecondsCap = maxSlowCallThresholdSeconds
+
 // MaxStickySessionTTLSeconds caps agents[].sticky_session_ttl_seconds (24
 // hours). Exported so the proxy's runtime clamp uses the same value.
 const MaxStickySessionTTLSeconds = 86400

@@ -79,7 +79,9 @@ type NenyaGateway struct {
 	// ResponseHeaderTimeout is governance.reasoning_header_wait_seconds
 	// (default 600s) instead of the fleet 30s, selected by ClientForTarget
 	// for reasoning-capable models when the provider declares no explicit
-	// timeout overrides. Nil when the knob is 0 (headroom disabled).
+	// transport overrides. Nil when the knob is 0 (headroom disabled).
+	// Ollama-format providers dispatch via OllamaClient and are outside
+	// the knob (use their timeout_seconds).
 	ReasoningClient *http.Client
 	Secrets         *config.SecretsConfig
 	Providers       map[string]*config.Provider
@@ -462,6 +464,12 @@ func (g *NenyaGateway) EvictIdleConnections(providerName string) {
 		return
 	}
 	client.CloseIdleConnections()
+	// The reasoning-class client shares the fleet transport's pool
+	// semantics but is a distinct instance — an exhausted provider's
+	// reasoning-class idle connections must evict with the rest.
+	if g.ReasoningClient != nil {
+		g.ReasoningClient.CloseIdleConnections()
+	}
 }
 
 // ClientFor returns the HTTP client for dispatching requests to the named
@@ -487,17 +495,22 @@ func (g *NenyaGateway) ClientFor(providerName string) *http.Client {
 // ClientForTarget resolves the HTTP client for dispatching to an upstream
 // target, applying the reasoning-class header-wait headroom (Gateway
 // Hardening II): when the target's model carries a reasoning capability
-// signal (dynamic catalog, then the static registry's thinking config) and
-// the provider has NO dedicated client — i.e. the operator set no explicit
-// response_header_timeout_seconds / timeout_seconds override — the dispatch
-// rides ReasoningClient, whose ResponseHeaderTimeout defaults to 600s
-// (governance.reasoning_header_wait_seconds) instead of the fleet's 30s.
-// Reasoning models legitimately sit silent for minutes before the first
-// byte; the fleet wait cannot govern them. Post-header behavior is
+// signal (dynamic catalog, then InferCapabilities' model-ID rules, then the
+// static registry's thinking config) and the provider has no dedicated
+// client, the dispatch rides ReasoningClient, whose ResponseHeaderTimeout
+// defaults to 600s (governance.reasoning_header_wait_seconds) instead of the
+// fleet's 30s. Reasoning models legitimately sit silent for minutes before
+// the first byte; the fleet wait cannot govern them. Post-header behavior is
 // unchanged: streaming contexts stay unbounded (the stall reader governs)
 // and non-streaming contexts keep their provider/governance deadline.
 // Dedicated per-provider clients always win — an explicit operator value is
-// never silently overridden by a model-class default.
+// never silently overridden by a model-class default. Dedicated clients
+// arise from ANY explicit transport override (response_header_timeout_seconds,
+// timeout_seconds, idle_conn_timeout_seconds, ca_bundle, proxy_url — see
+// buildProviderClients), so such providers keep their operator value even
+// for reasoning models. Ollama-format providers dispatch via the ollama
+// transport and are likewise outside the knob — use
+// providers.<name>.timeout_seconds there.
 func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Client {
 	client := g.ClientFor(target.Provider)
 	if client != g.Client {
@@ -510,23 +523,35 @@ func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Clie
 }
 
 // ClientForModel is the (provider, model) convenience form of ClientForTarget
-// for dispatch sites that carry no UpstreamTarget (engine round-trips,
-// responses dispatch).
+// for dispatch sites that carry no UpstreamTarget (responses dispatch). The
+// engine chain is NOT wired here yet: pipeline.ClientResolver remains
+// provider-only, so bouncer/judgment/summarization engine calls keep the
+// fleet client (tracked as a follow-up work item).
 func (g *NenyaGateway) ClientForModel(providerName, model string) *http.Client {
 	return g.ClientForTarget(routing.UpstreamTarget{Provider: providerName, Model: model})
 }
 
 // reasoningCapable reports whether the model carries a reasoning capability
-// signal: the dynamic discovery catalog's metadata first, then the static
-// registry's thinking config — the same cascade the sanitize hooks use.
+// signal, mirroring the routing resolvers' cascade: the dynamic discovery
+// catalog's metadata first; the static registry's thinking config second
+// (case-folded key unless the ID is opaque — NENYA-146); InferCapabilities'
+// model-ID rules last (a registry hit without thinking does not end the
+// cascade — an ID-rule reasoning model still qualifies).
 func (g *NenyaGateway) reasoningCapable(model string) bool {
 	if g.ModelCatalog != nil {
 		if dm, ok := g.ModelCatalog.Lookup(model); ok && dm.Metadata != nil {
 			return dm.Metadata.SupportsReasoning
 		}
 	}
-	if entry, ok := config.ModelRegistry[model]; ok {
-		return entry.Thinking.HasThinking()
+	registryKey := model
+	if !util.OpaqueModelID(model) {
+		registryKey = strings.ToLower(model)
+	}
+	if entry, ok := config.ModelRegistry[registryKey]; ok && entry.Thinking.HasThinking() {
+		return true
+	}
+	if meta := discovery.InferCapabilities(model); meta != nil {
+		return meta.SupportsReasoning
 	}
 	return false
 }

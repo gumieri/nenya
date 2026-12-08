@@ -55,7 +55,7 @@ func reasoningHeaderWaitGateway(t *testing.T, mutate func(*config.Config)) *Neny
 
 	cat := discovery.NewModelCatalog()
 	cat.Add(discovery.DiscoveredModel{ID: "deepseek-reasoner", Provider: "gemini", Metadata: &discovery.ModelMetadata{SupportsReasoning: true}})
-	cat.Add(discovery.DiscoveredModel{ID: "gpt-4o-mini", Provider: "gemini"})
+	cat.Add(discovery.DiscoveredModel{ID: "text-plain", Provider: "gemini", Metadata: &discovery.ModelMetadata{}})
 	gw.ModelCatalog = cat
 	return gw
 }
@@ -91,11 +91,15 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 		}
 	})
 
-	t.Run("non-reasoning model keeps the fleet default", func(t *testing.T) {
+	t.Run("catalog-decisive non-reasoning model keeps the fleet default", func(t *testing.T) {
+		// text-plain carries catalog metadata with SupportsReasoning=false:
+		// the catalog is decisive against the ID rules (gpt-4o-class IDs
+		// carry CapReasoning upstream-wide, so only metadata-less IDs fall
+		// through to the rules).
 		gw := reasoningHeaderWaitGateway(t, nil)
-		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "gpt-4o-mini"})
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "text-plain"})
 		if client != gw.Client {
-			t.Fatal("non-reasoning target did not resolve to the fleet client")
+			t.Fatal("catalog-decisive non-reasoning target did not resolve to the fleet client")
 		}
 		if got := transportOf(t, client).ResponseHeaderTimeout; got != config.DefaultResponseHeaderTimeoutSeconds*time.Second {
 			t.Errorf("ResponseHeaderTimeout = %v, want the fleet default %ds", got, config.DefaultResponseHeaderTimeoutSeconds)
@@ -163,6 +167,66 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 			t.Errorf("ResponseHeaderTimeout = %v, want the timeout_seconds fallback 120s", got)
 		}
 	})
+
+	t.Run("mixed-case model spelling folds to the registry thinking signal", func(t *testing.T) {
+		// The resolver case-folds non-opaque IDs (NENYA-146): a client
+		// spelling DeepSeek-R1 must classify exactly like deepseek-r1 via
+		// the static registry's thinking config.
+		const model = "deepseek-r1"
+		config.ModelRegistry[model] = config.ModelEntry{
+			Thinking: config.ModelThinkingConfig{Levels: []string{"medium"}},
+		}
+		t.Cleanup(func() { delete(config.ModelRegistry, model) })
+
+		gw := reasoningHeaderWaitGateway(t, nil)
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "DeepSeek-R1"})
+		if client == gw.Client {
+			t.Fatal("mixed-case reasoning spelling resolved to the fleet client")
+		}
+	})
+
+	t.Run("catalog hit with nil metadata falls through to the ID rules", func(t *testing.T) {
+		// A catalog entry WITHOUT metadata must not end the cascade:
+		// deepseek-v4-class IDs match InferCapabilities rules.
+		gw := reasoningHeaderWaitGateway(t, nil)
+		gw.ModelCatalog.Add(discovery.DiscoveredModel{ID: "deepseek-v4.1-flash", Provider: "gemini"})
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "gemini", Model: "deepseek-v4.1-flash"})
+		if client == gw.Client {
+			t.Fatal("ID-rule reasoning model with metadata-less catalog entry resolved to the fleet client")
+		}
+	})
+
+	t.Run("ollama-format providers are outside the knob", func(t *testing.T) {
+		// Ollama dispatches via OllamaClient (its own header wait from
+		// timeout_seconds); the reasoning headroom does not apply there.
+		gw := reasoningHeaderWaitGateway(t, func(cfg *config.Config) {
+			cfg.Providers["local-ollama"] = config.ProviderConfig{
+				URL:       "http://127.0.0.1:11434",
+				ApiFormat: "ollama",
+				AuthStyle: "none",
+			}
+		})
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "local-ollama", Model: "deepseek-r1"})
+		if client != gw.OllamaClient {
+			t.Fatalf("ollama-format target resolved to %p, want the ollama client", client)
+		}
+		if got := transportOf(t, client).ResponseHeaderTimeout; got != config.DefaultResponseHeaderTimeoutSeconds*time.Second {
+			t.Errorf("ollama header wait = %v, want the fleet default %ds (knob exclusion)", got, config.DefaultResponseHeaderTimeoutSeconds)
+		}
+	})
+
+	t.Run("zero-value gateway is nil-safe and keeps fleet behavior", func(t *testing.T) {
+		// Load-bearing for struct-literal fixture gateways (files_test.go and
+		// friends): nil ReasoningClient / ModelCatalog / ProviderClients /
+		// Providers must not panic and must keep the old ClientFor behavior
+		// (return g.Client, which is nil on a zero-value gateway).
+		var gw NenyaGateway
+		client := gw.ClientForTarget(routing.UpstreamTarget{Provider: "any", Model: "deepseek-reasoner"})
+		if client != gw.Client {
+			t.Fatal("zero-value gateway changed ClientFor behavior")
+		}
+		gw.EvictIdleConnections("any") // must not panic
+	})
 }
 
 // TestClientForModel pins the (provider, model) convenience resolver used by
@@ -174,7 +238,7 @@ func TestClientForModel(t *testing.T) {
 	if reasoning == gw.Client {
 		t.Fatal("reasoning model resolved to the fleet client")
 	}
-	plain := gw.ClientForModel("gemini", "gpt-4o-mini")
+	plain := gw.ClientForModel("gemini", "text-plain")
 	if plain != gw.Client {
 		t.Fatal("non-reasoning model resolved away from the fleet client")
 	}

@@ -1460,7 +1460,8 @@ type GovernanceConfig struct {
 	// (the fleet header timeout applies to reasoning targets too). Only
 	// consulted when the provider declares neither
 	// response_header_timeout_seconds nor timeout_seconds — explicit
-	// per-provider values always win. Capped at 86400 (24h) by validation.
+	// per-provider values always win. Capped at 86400 (24h) by the
+	// Effective method; negatives rejected by validation.
 	ReasoningHeaderWaitSeconds *int `json:"reasoning_header_wait_seconds,omitempty"`
 	// StreamIdleTimeoutSeconds is the stall detection timeout for SSE streams.
 	StreamIdleTimeoutSeconds *int `json:"stream_idle_timeout_seconds,omitempty"`
@@ -1752,9 +1753,10 @@ func (g *GovernanceConfig) EffectiveUpstreamTimeout() time.Duration {
 
 // EffectiveReasoningHeaderWait returns the transport-level header-wait bound
 // for reasoning-capable targets (Gateway Hardening II): nil resolves to
-// DefaultReasoningHeaderWaitSeconds (600s); 0 disables the headroom (the
-// fleet header timeout applies); negative values are rejected by validation
-// and defensively resolve to the default here; values are capped at 86400.
+// DefaultReasoningHeaderWaitSeconds (600s); 0 and negative values resolve to
+// 0 (disabled — the fleet header timeout applies to reasoning targets too;
+// negatives are rejected by validation at boot, this is the defensive clamp);
+// values are capped at 86400 by the shared governance seconds cap.
 func (g *GovernanceConfig) EffectiveReasoningHeaderWait() time.Duration {
 	v := DefaultReasoningHeaderWaitSeconds
 	if g != nil && g.ReasoningHeaderWaitSeconds != nil {
@@ -1763,8 +1765,8 @@ func (g *GovernanceConfig) EffectiveReasoningHeaderWait() time.Duration {
 			return 0
 		}
 	}
-	if v > maxSlowCallThresholdSeconds {
-		v = maxSlowCallThresholdSeconds
+	if v > maxGovernanceSecondsCap {
+		v = maxGovernanceSecondsCap
 	}
 	return time.Duration(v) * time.Second
 }
