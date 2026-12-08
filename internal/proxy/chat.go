@@ -661,8 +661,10 @@ const (
 	// (Gateway Hardening II, opencode #67397): xAI's server-side cache
 	// affinity reads x-grok-conv-id, which the OpenCode canonical pair
 	// never carried — dispatches to xAI dead-ended server-side affinity.
-	// Emitted with the same one identity as the rest of the family,
-	// clamped to the documented 64-char bound (routing.MaxAffinityKeyLen).
+	// Emitted with the same one identity as the rest of the family and
+	// recognized as a client identity source (rank 5): an xAI-protocol
+	// client's conv-id IS its per-conversation cache identity. Clamped to
+	// the documented 64-char bound (routing.TruncateAffinityKey).
 	xaiConvIDHeader = "X-Grok-Conv-Id"
 	// legacyParentSessionHeader is the legacy spelling of the parent
 	// relationship.
@@ -713,6 +715,7 @@ var sessionIdentityHeaderNames = [...]string{
 	opencodeSessionHeader,
 	legacySessionIDHeader,
 	legacySessionAffinityHeader,
+	xaiConvIDHeader,
 }
 
 // sessionParentHeaderNames lists the parent-relationship header names.
@@ -808,17 +811,15 @@ func ensureOpencodeSessionHeader(gw *gateway.NenyaGateway, r *http.Request, req 
 		// Affinity families (Gateway Hardening II, opencode #67397): every
 		// provider family reads its own spelling of the ONE identity —
 		// generic upstreams see X-Session-Id, Vercel/Fireworks-class read
-		// X-Session-Affinity, xAI reads X-Grok-Conv-Id (clamped to the
-		// documented 64-char bound). Synthesized identities previously
-		// never reached the legacy/affinity spellings, dead-ending
-		// server-side affinity for those providers.
-		r.Header.Set(legacySessionIDHeader, id)
-		affinity := id
-		if len(affinity) > routing.MaxAffinityKeyLen {
-			affinity = affinity[:routing.MaxAffinityKeyLen]
-		}
-		r.Header.Set(legacySessionAffinityHeader, affinity)
-		r.Header.Set(xaiConvIDHeader, affinity)
+		// X-Session-Affinity, xAI reads X-Grok-Conv-Id. All three clamp to
+		// the documented 64-char bound (rune-safe) so a provider reading
+		// two spellings never sees two values for one identity; the
+		// OpenCode canonical pair forwards verbatim. Synthesized identities
+		// previously never reached the legacy/affinity spellings,
+		// dead-ending server-side affinity for those providers.
+		r.Header.Set(legacySessionIDHeader, routing.TruncateAffinityKey(id))
+		r.Header.Set(legacySessionAffinityHeader, routing.TruncateAffinityKey(id))
+		r.Header.Set(xaiConvIDHeader, routing.TruncateAffinityKey(id))
 		if !clientSupplied && gw.Logger != nil && gw.Logger.Enabled(r.Context(), slog.LevelDebug) {
 			gw.Logger.Debug("synthesized opencode session header", "session_id", id, "model", req.ModelName)
 		}

@@ -3,6 +3,7 @@ package routing
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nenya/config"
 )
@@ -33,6 +34,24 @@ func TestInjectPromptCacheKeyClampsClientSupplied(t *testing.T) {
 	injectPromptCacheKey(deps, synthesized, "openai", "gpt-4")
 	if got, _ := synthesized["prompt_cache_key"].(string); len(got) != 16 {
 		t.Errorf("synthesized key = %v, want the 16-hex shape", synthesized["prompt_cache_key"])
+	}
+
+	// Header convention does NOT bypass the clamp: a client-supplied field
+	// rides the body on every convention, so the bound applies before the
+	// convention gate.
+	headerConv := map[string]interface{}{"prompt_cache_key": strings.Repeat("h", 90)}
+	headerDeps := deps
+	headerDeps.CacheAffinity = "header"
+	injectPromptCacheKey(headerDeps, headerConv, "openai", "gpt-4")
+	if got, _ := headerConv["prompt_cache_key"].(string); len(got) != MaxAffinityKeyLen {
+		t.Errorf("header-convention client key = %d chars, want the %d-char clamp", len(got), MaxAffinityKeyLen)
+	}
+
+	// Rune safety: multi-byte truncation lands on a valid rune boundary.
+	multi := map[string]any{"prompt_cache_key": strings.Repeat("é", 60)}
+	injectPromptCacheKey(deps, multi, "openai", "gpt-4")
+	if got, _ := multi["prompt_cache_key"].(string); !utf8.ValidString(got) || len(got) >= len(strings.Repeat("é", 60)) {
+		t.Errorf("multi-byte key = %q, want rune-safe truncation under the bound", multi["prompt_cache_key"])
 	}
 
 	// Boundary: exactly MaxAffinityKeyLen forwards verbatim.

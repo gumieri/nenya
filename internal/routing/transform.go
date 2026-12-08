@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/adapter"
@@ -222,6 +223,22 @@ func applyProviderSanitize(deps TransformDeps, payload map[string]interface{}, p
 // (same id → same 64-prefix).
 const MaxAffinityKeyLen = 64
 
+// TruncateAffinityKey clamps an affinity key to MaxAffinityKeyLen bytes on
+// a rune boundary: the documented bound is a byte count, and slicing a
+// multi-byte UTF-8 sequence mid-rune would coerce to U+FFFD at JSON marshal
+// (deterministic, but the emitted key is mangled). ASCII passes through
+// unchanged.
+func TruncateAffinityKey(s string) string {
+	if len(s) <= MaxAffinityKeyLen {
+		return s
+	}
+	out := s[:MaxAffinityKeyLen]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
 // injectPromptCacheKey injects a stable cache key into the request body for
 // providers that support prompt caching (xAI, OpenAI). Controlled by
 // prefix_cache.enabled in config; a client-supplied prompt_cache_key always
@@ -240,6 +257,20 @@ func injectPromptCacheKey(deps TransformDeps, payload map[string]interface{}, pr
 		return
 	}
 
+	// A client-supplied key always wins — clamped to the documented
+	// 64-char bound BEFORE the convention gate: the header convention
+	// keeps the body free of INJECTED keys, but a client-supplied field
+	// rides the body verbatim on every convention, so the bound applies
+	// everywhere. String-typed values only — non-string JSON values pass
+	// untouched (the upstream validates the field's type). Truncation is
+	// rune-safe (Gateway Hardening II, opencode #67397).
+	if existing, ok := payload["prompt_cache_key"]; ok {
+		if s, isStr := existing.(string); isStr && len(s) > MaxAffinityKeyLen {
+			payload["prompt_cache_key"] = TruncateAffinityKey(s)
+		}
+		return
+	}
+
 	if deps.CacheAffinity == "header" {
 		// Header convention (NENYA-158): the identity rides the
 		// Session-Id header at dispatch; the body field stays clean.
@@ -247,17 +278,6 @@ func injectPromptCacheKey(deps TransformDeps, payload map[string]interface{}, pr
 	}
 	lower := strings.ToLower(providerName)
 	if lower != "xai" && lower != "openai" && deps.CacheAffinity != "body" {
-		return
-	}
-
-	if existing, ok := payload["prompt_cache_key"]; ok {
-		// A client-supplied key always wins — clamped to the documented
-		// 64-char bound at lowering (Gateway Hardening II, opencode
-		// #67397): deterministic truncation keeps per-provider affinity
-		// stable and honors xAI's conv-id/prompt_cache_key bound.
-		if s, isStr := existing.(string); isStr && len(s) > MaxAffinityKeyLen {
-			payload["prompt_cache_key"] = s[:MaxAffinityKeyLen]
-		}
 		return
 	}
 

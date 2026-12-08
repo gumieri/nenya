@@ -58,13 +58,47 @@ func TestEnsureSessionHeaderEmitsAffinityFamily(t *testing.T) {
 		if got := r.Header.Get(opencodeSessionIDHeader); got != long {
 			t.Errorf("canonical forwarding changed: %d chars, want verbatim", len(got))
 		}
-		for _, name := range []string{legacySessionAffinityHeader, xaiConvIDHeader} {
+		// All three non-canonical spellings clamp to 64 so a provider
+		// reading two spellings never sees two values for one identity
+		// (NENYA-143 across spellings).
+		for _, name := range []string{legacySessionIDHeader, legacySessionAffinityHeader, xaiConvIDHeader} {
 			if got := r.Header.Get(name); got != long[:routing.MaxAffinityKeyLen] {
 				t.Errorf("%s = %d chars, want the 64-char clamp of the client identity", name, len(got))
 			}
 		}
-		if got := r.Header.Get(legacySessionIDHeader); got != long {
-			t.Errorf("x-session-id alias = %d chars, want verbatim (alias, not a clamped affinity key)", len(got))
+	})
+
+	t.Run("x-grok-conv-id is a recognized identity source", func(t *testing.T) {
+		// An xAI-protocol client's conv-id IS its conversation identity:
+		// adopted as the identity (never overwritten by synthesis) and
+		// mirrored onto every family spelling.
+		r, req := affinityReq(map[string]string{xaiConvIDHeader: "client-real-conv-id"})
+		ensureOpencodeSessionHeader(gw, r, req)
+
+		for _, name := range []string{
+			opencodeSessionIDHeader,
+			opencodeSessionHeader,
+			legacySessionIDHeader,
+			legacySessionAffinityHeader,
+		} {
+			if got := r.Header.Get(name); got != "client-real-conv-id" {
+				t.Errorf("%s = %q, want the client conv-id adopted as the identity", name, got)
+			}
+		}
+	})
+
+	t.Run("unusable x-grok-conv-id is dropped, never forwarded raw", func(t *testing.T) {
+		// A control-byte value must not reach http.Transport mid-retry-loop
+		// (NENYA-143 sanitation semantics now cover the whole family).
+		r, req := affinityReq(map[string]string{xaiConvIDHeader: "bad\x01value"})
+		ensureOpencodeSessionHeader(gw, r, req)
+
+		canonical := r.Header.Get(opencodeSessionIDHeader)
+		if canonical == "" || strings.Contains(canonical, "\x01") {
+			t.Fatalf("canonical identity = %q, want a synthesized replacement", canonical)
+		}
+		if got := r.Header.Get(xaiConvIDHeader); got != canonical {
+			t.Errorf("x-grok-conv-id = %q, want the synthesized identity %q", got, canonical)
 		}
 	})
 
