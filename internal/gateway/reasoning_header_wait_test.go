@@ -189,10 +189,10 @@ func TestClientForTarget_ReasoningHeaderWaitPins(t *testing.T) {
 		// The resolver case-folds non-opaque IDs (NENYA-146) BEFORE the
 		// registry lookup: "Registry-Thinking-Model" must hit the registry
 		// entry registered under the folded key. This pin only detects the
-		// fold when the ID matches NO InferCapabilities rule (segments
-		// registry/thinking/model match nothing) — with the fold removed the
-		// registry lookup misses and the target falls back to the fleet
-		// client.
+		// fold when the ID matches NO InferCapabilities rule (the single
+		// ModelSegments segment matches no rule prefix) — with the fold
+		// removed the registry lookup misses and the target falls back to
+		// the fleet client.
 		const key = "registry-thinking-model"
 		setRegistryModel(t, key, config.ModelEntry{
 			Thinking: config.ModelThinkingConfig{Levels: []string{"low", "high"}},
