@@ -74,6 +74,13 @@ type NenyaGateway struct {
 	// non-default response-header timeout (transport-level TTFB bound).
 	// Populated in New; providers absent here share Client via ClientFor.
 	ProviderClients map[string]*http.Client
+	// ReasoningClient carries the reasoning-class header-wait headroom
+	// (Gateway Hardening II): a base-transport clone whose
+	// ResponseHeaderTimeout is governance.reasoning_header_wait_seconds
+	// (default 600s) instead of the fleet 30s, selected by ClientForTarget
+	// for reasoning-capable models when the provider declares no explicit
+	// timeout overrides. Nil when the knob is 0 (headroom disabled).
+	ReasoningClient *http.Client
 	Secrets         *config.SecretsConfig
 	Providers       map[string]*config.Provider
 	RateLimiter     *infra.RateLimiter
@@ -215,6 +222,18 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	}
 	secureClient, ollamaClient, baseTransport := createHTTPClients(cfg, global, logger)
 
+	// Reasoning-class header-wait headroom (Gateway Hardening II): a
+	// base-transport clone whose ResponseHeaderTimeout carries the
+	// reasoning default (600s). Post-header behavior is identical —
+	// streaming contexts stay unbounded (stall reader governs) and
+	// non-streaming contexts keep the provider/governance deadline.
+	var reasoningClient *http.Client
+	if wait := cfg.Governance.EffectiveReasoningHeaderWait(); wait > 0 {
+		rt := baseTransport.Clone()
+		rt.ResponseHeaderTimeout = wait
+		reasoningClient = &http.Client{Transport: rt}
+	}
+
 	timeout := cfg.Governance.EffectiveUpstreamTimeout()
 	if timeout == 0 {
 		idle := cfg.Governance.EffectiveStreamIdleTimeout()
@@ -277,7 +296,7 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	entropyFilter := createEntropyFilter(cfg, logger)
 	pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker := buildPseudonymState(cfg)
 
-	gw := buildGateway(cfg, secrets, secureClient, ollamaClient, providers,
+	gw := buildGateway(cfg, secrets, secureClient, reasoningClient, ollamaClient, providers,
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
 		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
@@ -463,6 +482,53 @@ func (g *NenyaGateway) ClientFor(providerName string) *http.Client {
 		return g.OllamaClient
 	}
 	return g.Client
+}
+
+// ClientForTarget resolves the HTTP client for dispatching to an upstream
+// target, applying the reasoning-class header-wait headroom (Gateway
+// Hardening II): when the target's model carries a reasoning capability
+// signal (dynamic catalog, then the static registry's thinking config) and
+// the provider has NO dedicated client — i.e. the operator set no explicit
+// response_header_timeout_seconds / timeout_seconds override — the dispatch
+// rides ReasoningClient, whose ResponseHeaderTimeout defaults to 600s
+// (governance.reasoning_header_wait_seconds) instead of the fleet's 30s.
+// Reasoning models legitimately sit silent for minutes before the first
+// byte; the fleet wait cannot govern them. Post-header behavior is
+// unchanged: streaming contexts stay unbounded (the stall reader governs)
+// and non-streaming contexts keep their provider/governance deadline.
+// Dedicated per-provider clients always win — an explicit operator value is
+// never silently overridden by a model-class default.
+func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Client {
+	client := g.ClientFor(target.Provider)
+	if client != g.Client {
+		return client
+	}
+	if g.ReasoningClient != nil && g.reasoningCapable(target.Model) {
+		return g.ReasoningClient
+	}
+	return g.Client
+}
+
+// ClientForModel is the (provider, model) convenience form of ClientForTarget
+// for dispatch sites that carry no UpstreamTarget (engine round-trips,
+// responses dispatch).
+func (g *NenyaGateway) ClientForModel(providerName, model string) *http.Client {
+	return g.ClientForTarget(routing.UpstreamTarget{Provider: providerName, Model: model})
+}
+
+// reasoningCapable reports whether the model carries a reasoning capability
+// signal: the dynamic discovery catalog's metadata first, then the static
+// registry's thinking config — the same cascade the sanitize hooks use.
+func (g *NenyaGateway) reasoningCapable(model string) bool {
+	if g.ModelCatalog != nil {
+		if dm, ok := g.ModelCatalog.Lookup(model); ok && dm.Metadata != nil {
+			return dm.Metadata.SupportsReasoning
+		}
+	}
+	if entry, ok := config.ModelRegistry[model]; ok {
+		return entry.Thinking.HasThinking()
+	}
+	return false
 }
 
 // discoveryDeps groups the collaborators performModelDiscovery needs for
@@ -663,7 +729,7 @@ func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[strin
 	return table, salt, restore, cloaker
 }
 
-func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string, pseudonymCloaker *pipeline.StemCloaker) *NenyaGateway {
+func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, reasoningClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string, pseudonymCloaker *pipeline.StemCloaker) *NenyaGateway {
 	var rpm, tpm int
 	if cfg.Governance.RatelimitMaxRPM != nil {
 		rpm = *cfg.Governance.RatelimitMaxRPM
@@ -688,6 +754,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	gw := &NenyaGateway{
 		Config:              cfg,
 		Client:              secureClient,
+		ReasoningClient:     reasoningClient,
 		OllamaClient:        ollamaClient,
 		Secrets:             secrets,
 		Providers:           providers,

@@ -165,6 +165,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateProviderOptions(cfg)...)
 	errors = append(errors, validateBillingConfig(cfg)...)
 	errors = append(errors, validateUpstreamTimeoutSeconds(cfg.Governance.UpstreamTimeoutSeconds)...)
+	errors = append(errors, validateReasoningHeaderWaitSeconds(cfg.Governance.ReasoningHeaderWaitSeconds)...)
 	errors = append(errors, validateStreamStallTimeoutSeconds(cfg.Server.StreamStallTimeoutSeconds)...)
 	errors = append(errors, validateStreamIdleTimeoutSeconds(cfg.Governance.StreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateThinkingStreamIdleTimeoutSeconds(cfg.Governance.ThinkingStreamIdleTimeoutSeconds)...)
@@ -1706,6 +1707,17 @@ func validateBillingConfig(cfg *Config) []string {
 func validateUpstreamTimeoutSeconds(v *int) []string {
 	if v != nil && *v < 0 {
 		return []string{fmt.Sprintf("governance.upstream_timeout_seconds must be non-negative (set to 0 for unlimited), got %d", *v)}
+	}
+	return nil
+}
+
+// validateReasoningHeaderWaitSeconds rejects negative reasoning header-wait
+// values (Gateway Hardening II): 0 is the documented "fleet timeout applies"
+// off-switch, negatives are configuration mistakes. Capped at 86400 by the
+// Effective method, mirroring upstream_timeout_seconds.
+func validateReasoningHeaderWaitSeconds(v *int) []string {
+	if v != nil && *v < 0 {
+		return []string{fmt.Sprintf("governance.reasoning_header_wait_seconds must be non-negative (0 disables the reasoning headroom), got %d", *v)}
 	}
 	return nil
 }

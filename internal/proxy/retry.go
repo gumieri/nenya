@@ -106,7 +106,7 @@ func (p *Proxy) doUpstreamRoundTrip(ctx context.Context, gw *gateway.NenyaGatewa
 		if contentType != "" {
 			upstreamReq.Header.Set("Content-Type", contentType)
 		}
-		resp, fetchErr := gw.ClientFor(providerName).Do(upstreamReq)
+		resp, fetchErr := gw.ClientForModel(providerName, modelName).Do(upstreamReq)
 		if fetchErr != nil {
 			if resp != nil {
 				_ = resp.Body.Close()
@@ -1302,7 +1302,7 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 	req = req.WithContext(upstreamCtx)
 
 	startTime := time.Now()
-	resp, err := gw.ClientFor(target.Provider).Do(req)
+	resp, err := gw.ClientForTarget(target).Do(req)
 	if err != nil {
 		upstreamCancel()
 		p.recordNetworkError(ctxLogger, gw, target, err, r, cooldownDuration)

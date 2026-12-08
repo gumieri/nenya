@@ -917,6 +917,15 @@ type Provider struct {
 // response_header_timeout_seconds nor timeout_seconds is configured.
 const DefaultResponseHeaderTimeoutSeconds = 30
 
+// DefaultReasoningHeaderWaitSeconds is the transport-level time-to-first-byte
+// bound for dispatches to reasoning-capable models (Gateway Hardening II,
+// opencode #67243 analog): reasoning providers legitimately sit silent for
+// minutes before the first response byte, so the fleet's 30s header wait
+// cannot govern them. Applied to chat/responses/embeddings-class targets
+// whose model carries a reasoning capability signal, unless the provider
+// declares an explicit response_header_timeout_seconds or timeout_seconds.
+const DefaultReasoningHeaderWaitSeconds = 600
+
 // DefaultIdleConnTimeoutSeconds is the default transport-level idle
 // keep-alive pool timeout (NENYA-47). 90s is deliberately conservative:
 // it sits below every known provider horizon (Google Frontend ~240s),
@@ -1443,6 +1452,16 @@ type GovernanceConfig struct {
 	BillingQualityScale    float64  `json:"billing_quality_scale,omitempty"`
 	MaxTransformedSSEBytes int      `json:"max_transformed_sse_bytes,omitempty"`
 	UpstreamTimeoutSeconds *int     `json:"upstream_timeout_seconds,omitempty"`
+	// ReasoningHeaderWaitSeconds is the transport-level time-to-first-byte
+	// bound (HTTP ResponseHeaderTimeout) for dispatches to reasoning-capable
+	// models (Gateway Hardening II): reasoning providers legitimately sit
+	// silent for minutes before the first response byte, which the fleet's
+	// 30s header wait cannot govern. Default 600; 0 disables the headroom
+	// (the fleet header timeout applies to reasoning targets too). Only
+	// consulted when the provider declares neither
+	// response_header_timeout_seconds nor timeout_seconds — explicit
+	// per-provider values always win. Capped at 86400 (24h) by validation.
+	ReasoningHeaderWaitSeconds *int `json:"reasoning_header_wait_seconds,omitempty"`
 	// StreamIdleTimeoutSeconds is the stall detection timeout for SSE streams.
 	StreamIdleTimeoutSeconds *int `json:"stream_idle_timeout_seconds,omitempty"`
 	// StreamBootstrapMaxHoldSeconds is the optional TIME ceiling for stream
@@ -1727,6 +1746,25 @@ func (g *GovernanceConfig) EffectiveUpstreamTimeout() time.Duration {
 	}
 	if v > 86400 {
 		v = 86400
+	}
+	return time.Duration(v) * time.Second
+}
+
+// EffectiveReasoningHeaderWait returns the transport-level header-wait bound
+// for reasoning-capable targets (Gateway Hardening II): nil resolves to
+// DefaultReasoningHeaderWaitSeconds (600s); 0 disables the headroom (the
+// fleet header timeout applies); negative values are rejected by validation
+// and defensively resolve to the default here; values are capped at 86400.
+func (g *GovernanceConfig) EffectiveReasoningHeaderWait() time.Duration {
+	v := DefaultReasoningHeaderWaitSeconds
+	if g != nil && g.ReasoningHeaderWaitSeconds != nil {
+		v = *g.ReasoningHeaderWaitSeconds
+		if v <= 0 {
+			return 0
+		}
+	}
+	if v > maxSlowCallThresholdSeconds {
+		v = maxSlowCallThresholdSeconds
 	}
 	return time.Duration(v) * time.Second
 }

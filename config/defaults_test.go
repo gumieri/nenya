@@ -596,6 +596,51 @@ func TestApiKey_CacheSaltLengthValidation(t *testing.T) {
 	}
 }
 
+func TestEffectiveReasoningHeaderWait(t *testing.T) {
+	tests := []struct {
+		name            string
+		cfg             GovernanceConfig
+		expectedSeconds int
+	}{
+		{"not set defaults to 600s (10 minutes)", GovernanceConfig{}, 600},
+		{"set to 0 disables the headroom (fleet timeout applies)", GovernanceConfig{ReasoningHeaderWaitSeconds: PtrTo(0)}, 0},
+		{"set to 900 returns 900s", GovernanceConfig{ReasoningHeaderWaitSeconds: PtrTo(900)}, 900},
+		{"negative defensively resolves to disabled (boot validation rejects it)", GovernanceConfig{ReasoningHeaderWaitSeconds: PtrTo(-1)}, 0},
+		{"exactly 86400 passes through", GovernanceConfig{ReasoningHeaderWaitSeconds: PtrTo(86400)}, 86400},
+		{"exceeds 24h capped to 86400", GovernanceConfig{ReasoningHeaderWaitSeconds: PtrTo(86401)}, 86400},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.cfg.EffectiveReasoningHeaderWait()
+			want := time.Duration(tt.expectedSeconds) * time.Second
+			if got != want {
+				t.Errorf("EffectiveReasoningHeaderWait() = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestValidateReasoningHeaderWaitSeconds(t *testing.T) {
+	tests := []struct {
+		name    string
+		v       *int
+		wantErr bool
+	}{
+		{"not set is fine", nil, false},
+		{"zero disables the headroom", PtrTo(0), false},
+		{"positive is fine", PtrTo(600), false},
+		{"negative is a config mistake", PtrTo(-5), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := validateReasoningHeaderWaitSeconds(tt.v)
+			if (len(errs) > 0) != tt.wantErr {
+				t.Errorf("validateReasoningHeaderWaitSeconds() = %v, want hasErr=%v", errs, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestEffectiveUpstreamTimeout(t *testing.T) {
 	tests := []struct {
 		name            string
