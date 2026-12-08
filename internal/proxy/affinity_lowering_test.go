@@ -100,6 +100,18 @@ func TestEnsureSessionHeaderEmitsAffinityFamily(t *testing.T) {
 		if got := r.Header.Get(xaiConvIDHeader); got != canonical {
 			t.Errorf("x-grok-conv-id = %q, want the synthesized identity %q", got, canonical)
 		}
+
+		// Mutation-sensitive sibling: with NO derivable key there is no
+		// synthesis and no Set-overwrite — the raw unusable value must be
+		// dropped by sanitation, never forwarded (the 502 vector).
+		r2, req2 := affinityReq(map[string]string{xaiConvIDHeader: "bad\x01value"})
+		req2.Payload = map[string]any{} // no derivable key
+		ensureOpencodeSessionHeader(gw, r2, req2)
+		for _, name := range sessionIdentityHeaderNames {
+			if v := r2.Header.Get(name); strings.Contains(v, "\x01") {
+				t.Errorf("%s forwarded a control-byte value: %q", name, v)
+			}
+		}
 	})
 
 	t.Run("exactly 64 chars is forwarded verbatim", func(t *testing.T) {

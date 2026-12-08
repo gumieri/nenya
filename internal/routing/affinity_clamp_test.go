@@ -48,10 +48,13 @@ func TestInjectPromptCacheKeyClampsClientSupplied(t *testing.T) {
 	}
 
 	// Rune safety: multi-byte truncation lands on a valid rune boundary.
-	multi := map[string]any{"prompt_cache_key": strings.Repeat("é", 60)}
+	// 22 three-byte runes = 66 bytes, so the 64-byte cut STRADDLES a rune
+	// — a plain s[:64] (verified by mutation) yields invalid UTF-8 and
+	// fails this pin; rune-safe truncation yields 63 bytes.
+	multi := map[string]any{"prompt_cache_key": strings.Repeat("日", 22)}
 	injectPromptCacheKey(deps, multi, "openai", "gpt-4")
-	if got, _ := multi["prompt_cache_key"].(string); !utf8.ValidString(got) || len(got) >= len(strings.Repeat("é", 60)) {
-		t.Errorf("multi-byte key = %q, want rune-safe truncation under the bound", multi["prompt_cache_key"])
+	if got, _ := multi["prompt_cache_key"].(string); !utf8.ValidString(got) || len(got) != 63 {
+		t.Errorf("multi-byte key = %d bytes (valid=%v), want the 63-byte rune-safe truncation", len(got), utf8.ValidString(got))
 	}
 
 	// Boundary: exactly MaxAffinityKeyLen forwards verbatim.

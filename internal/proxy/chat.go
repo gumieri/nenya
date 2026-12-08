@@ -817,9 +817,10 @@ func ensureOpencodeSessionHeader(gw *gateway.NenyaGateway, r *http.Request, req 
 		// OpenCode canonical pair forwards verbatim. Synthesized identities
 		// previously never reached the legacy/affinity spellings,
 		// dead-ending server-side affinity for those providers.
-		r.Header.Set(legacySessionIDHeader, routing.TruncateAffinityKey(id))
-		r.Header.Set(legacySessionAffinityHeader, routing.TruncateAffinityKey(id))
-		r.Header.Set(xaiConvIDHeader, routing.TruncateAffinityKey(id))
+		affinity := routing.TruncateAffinityKey(id)
+		r.Header.Set(legacySessionIDHeader, affinity)
+		r.Header.Set(legacySessionAffinityHeader, affinity)
+		r.Header.Set(xaiConvIDHeader, affinity)
 		if !clientSupplied && gw.Logger != nil && gw.Logger.Enabled(r.Context(), slog.LevelDebug) {
 			gw.Logger.Debug("synthesized opencode session header", "session_id", id, "model", req.ModelName)
 		}
