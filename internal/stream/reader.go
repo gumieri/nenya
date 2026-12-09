@@ -581,7 +581,10 @@ func (r *SSETransformingReader) SetOnContent(cb ContentCallback) {
 // output-bearing frame of the stream (NENYA-178). "Effective output" is defined
 // by HasEffectiveOutput, which is the single source of truth for the per-format
 // rules: an OpenAI content/tool-call/refusal/audio delta, an Anthropic
-// content_block_delta carrying text or tool input (or a tool block opening), a
+// content_block_delta carrying text (an input_json_delta never fires on its
+// own — client-visible tool blocks fire at their start frame; a
+// server_tool_use block's input stream is consumed server-internal, Gateway
+// Hardening II) or a client-visible tool block opening, a
 // Gemini part bearing text/functionCall/inlineData/executableCode/
 // codeExecutionResult/fileData — never a keepalive, an empty
 // delta, a block close, a role-only handshake, or a usage/metadata frame. With
