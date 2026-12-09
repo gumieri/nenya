@@ -374,16 +374,26 @@ func readUsageFields(usage map[string]interface{}) usageFields {
 	// spellings: the OpenAI chat field (prompt_tokens_details) and the
 	// Responses API field (input_tokens_details — NENYA-337; without it the
 	// cached share was billed at the full input rate and the warm-cache
-	// tie-break (NENYA-190) never saw warmth).
-	if f.cacheHit == 0 {
-		for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
-			if details, ok := usage[detailsKey].(map[string]interface{}); ok {
-				if cached := ToInt(details["cached_tokens"]); cached > 0 {
-					f.cacheHit = cached
-					f.openAICacheDecomposition = true
-					break
-				}
-			}
+	// tie-break (NENYA-190) never saw warmth). Gateway Hardening II
+	// (9cc28690, agent-router evidence): the same details objects also
+	// carry the CREATION side as cache_write_tokens — cached_tokens is the
+	// READ side, the prompt total already includes both, and the derived
+	// miss below keeps hit + write + miss == prompt. The native spellings
+	// (prompt_cache_hit_tokens / cache_creation_tokens / the per-TTL map)
+	// keep precedence: the details keys fill only the dimensions the
+	// native fields left empty.
+	for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
+		details, ok := usage[detailsKey].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if cached := ToInt(details["cached_tokens"]); cached > 0 && f.cacheHit == 0 {
+			f.cacheHit = cached
+			f.openAICacheDecomposition = true
+		}
+		if write := ToInt(details["cache_write_tokens"]); write > 0 && f.cacheCreation == 0 {
+			f.cacheCreation = write
+			f.openAICacheDecomposition = true
 		}
 	}
 	return f

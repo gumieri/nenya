@@ -235,7 +235,13 @@ its meaning varies by provider:
   ratio is the true hit rate.
 - **OpenAI streaming** supplies only `prompt_tokens_details.cached_tokens` as a
   hit, with no miss or creation count, so the ratio reads `1.0` for any cached
-  traffic rather than a full hit rate.
+  traffic rather than a full hit rate. Gateway Hardening II (9cc28690): an
+  Anthropic-relaying aggregator's details object may also carry
+  `cache_write_tokens` (the creation side; `input_tokens_details` accepted
+  equally for the Responses spelling) — the write folds into
+  `cache_creation_tokens`, the miss derives as the uncached remainder, and
+  hit + write + miss sum to the prompt, so the ratio reads true for that
+  shape. Native spellings keep precedence over the details keys.
 - **OpenAI non-streaming** reads the same `prompt_tokens_details.cached_tokens`
   field (fallback in `internal/proxy/usage.go`), so it behaves like the
   streaming path: `1.0` for any cached traffic, `0` only when the upstream
