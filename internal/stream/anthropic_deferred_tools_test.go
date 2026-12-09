@@ -34,12 +34,11 @@ func TestAnthropicTransformerServerToolUseDegradesToMarker(t *testing.T) {
 			"name": "web_search",
 		},
 	}
-	out := feedTransformerEvent(t, tr, start)
-	if !strings.Contains(out, "[tool search") || !strings.Contains(out, "web_search") {
-		t.Fatalf("marker chunk = %q, want a [tool search: ...] degradation naming the tool", out)
+	if out := feedTransformerEvent(t, tr, start); out != "" {
+		t.Fatalf("start chunk = %q, want the action consumed until its input stream completes", out)
 	}
 
-	// The server-internal input stream stays consumed.
+	// The server-internal input stream accumulates; nothing leaks per delta.
 	delta := map[string]interface{}{
 		"type":  "content_block_delta",
 		"index": float64(1),
@@ -50,6 +49,15 @@ func TestAnthropicTransformerServerToolUseDegradesToMarker(t *testing.T) {
 	}
 	if out := feedTransformerEvent(t, tr, delta); strings.Contains(out, "nenya") {
 		t.Fatalf("input_json_delta leaked to the client: %q", out)
+	}
+
+	// Review round 1 (M2): the marker arrives at content_block_stop with
+	// the compact accumulated input — identical to the buffered marker for
+	// the same block.
+	stop := map[string]interface{}{"type": "content_block_stop", "index": float64(1)}
+	out := feedTransformerEvent(t, tr, stop)
+	if !strings.Contains(out, "[tool search: web_search") || !strings.Contains(out, "nenya") {
+		t.Fatalf("stop chunk = %q, want the buffered-identical marker with compact input", out)
 	}
 }
 
@@ -70,5 +78,25 @@ func TestAnthropicTransformerToolSearchResultDegradesToMarker(t *testing.T) {
 	out := feedTransformerEvent(t, tr, start)
 	if !strings.Contains(out, "[deferred tools") || !strings.Contains(out, "Read") || !strings.Contains(out, "Bash") {
 		t.Fatalf("marker chunk = %q, want the referenced tool names surfaced", out)
+	}
+}
+
+// Review round 1 (L): an empty-content tool_search_tool_result emits the
+// bare marker on streaming too — consistent with the buffered surface
+// (which emits it plus a report; streaming has no report channel).
+func TestAnthropicTransformerToolSearchResultEmptyContentBareMarker(t *testing.T) {
+	tr := NewAnthropicTransformer()
+	start := map[string]interface{}{
+		"type":  "content_block_start",
+		"index": float64(3),
+		"content_block": map[string]interface{}{
+			"type":    "tool_search_tool_result",
+			"id":      "srvtoolu_r2",
+			"content": []interface{}{},
+		},
+	}
+	out := feedTransformerEvent(t, tr, start)
+	if !strings.Contains(out, "[deferred tools]") {
+		t.Fatalf("marker chunk = %q, want the bare marker", out)
 	}
 }

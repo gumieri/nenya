@@ -28,6 +28,11 @@ type anthropicBlock struct {
 	blockType   string
 	toolUseID   string
 	toolUseName string
+	// inputJSON accumulates the input_json_delta stream of a
+	// server_tool_use block (Gateway Hardening II): the compact input is
+	// part of the degradation marker emitted at content_block_stop, so
+	// streaming and buffered markers are identical for the same block.
+	inputJSON strings.Builder
 }
 
 type AnthropicTransformer struct {
@@ -87,7 +92,7 @@ func (t *AnthropicTransformer) TransformSSEChunk(ctx context.Context, data []byt
 	case "content_block_delta":
 		return t.handleContentBlockDelta(event)
 	case "content_block_stop":
-		return t.handleContentBlockStop()
+		return t.handleContentBlockStop(event)
 	case "message_delta":
 		return t.handleMessageDelta(event)
 	case "message_stop":
@@ -199,7 +204,7 @@ func (t *AnthropicTransformer) handleContentBlockStart(event map[string]interfac
 	case "redacted_thinking":
 		return nil, ErrEventConsumed
 	case "server_tool_use", "tool_search_tool_result":
-		return t.handleDeferredToolBlock(blockRaw)
+		return t.handleDeferredToolBlockStart(index, block, blockRaw)
 	case "tool_use":
 		block.toolUseID, _ = blockRaw["id"].(string)
 		block.toolUseName, _ = blockRaw["name"].(string)
@@ -252,6 +257,10 @@ func (t *AnthropicTransformer) handleContentBlockDelta(event map[string]interfac
 		return nil, ErrEventConsumed
 	case "tool_use":
 		return t.handleToolUseDelta(deltaRaw, deltaType, index, t.blockMap)
+	case "server_tool_use":
+		// Gateway Hardening II: input_json_delta accumulates toward the
+		// content_block_stop marker (server-internal payload, consumed).
+		return t.handleDeferredToolDelta(block, deltaType, deltaRaw)
 	default:
 		slog.Debug("Unknown Anthropic content block type in delta", "type", block.blockType, "index", index)
 		return nil, ErrEventConsumed
@@ -292,44 +301,62 @@ func (t *AnthropicTransformer) handleThinkingDelta(deltaRaw map[string]interface
 	return t.marshalChunk(t.makeOpenAIChunk(payload, nil))
 }
 
-// handleDeferredToolBlock degrades Anthropic's server-side tool-search
+// handleDeferredToolBlockStart degrades Anthropic's server-side tool-search
 // blocks to visible OpenAI content markers (Gateway Hardening II, GoModel
-// #1209/#1214). server_tool_use names the action; its input_json_delta
-// stream stays consumed by the delta switch (server-internal payload).
-// tool_search_tool_result names the deferred tools the search surfaced.
-func (t *AnthropicTransformer) handleDeferredToolBlock(blockRaw map[string]interface{}) ([]byte, error) {
-	bType, _ := blockRaw["type"].(string)
-	if bType == "tool_search_tool_result" {
-		names := toolReferenceNames(blockRaw["content"])
+// #1209/#1214). tool_search_tool_result arrives complete and emits its
+// marker immediately (bare marker when no references survive). The
+// server_tool_use action streams its query as input_json_delta, so its
+// marker — identical to the buffered form, compact input included — is
+// emitted at content_block_stop after the deltas accumulate in the block.
+// Deltas are consumed either way: the payload is server-internal.
+func (t *AnthropicTransformer) handleDeferredToolBlockStart(index int, block *anthropicBlock, blockRaw map[string]interface{}) ([]byte, error) {
+	if block.blockType == "tool_search_tool_result" {
+		names := ToolReferenceNames(blockRaw["content"])
 		if len(names) == 0 {
-			return nil, ErrEventConsumed
+			return t.marshalChunk(t.makeOpenAIChunk(
+				map[string]interface{}{"content": "[deferred tools]"}, nil))
 		}
 		return t.marshalChunk(t.makeOpenAIChunk(
-			map[string]interface{}{"content": "[deferred tools: " + strings.Join(names, ", ") + "]"}, nil))
+			map[string]interface{}{"content": "[deferred tools: " + BoundedToolList(names) + "]"}, nil))
 	}
-	name, _ := blockRaw["name"].(string)
-	return t.marshalChunk(t.makeOpenAIChunk(
-		map[string]interface{}{"content": "[tool search: " + name + "]"}, nil))
+	block.toolUseName, _ = blockRaw["name"].(string)
+	return nil, ErrEventConsumed
 }
 
-// toolReferenceNames extracts the tool names from a
-// tool_search_tool_result's content array (tool_reference blocks).
-func toolReferenceNames(content interface{}) []string {
-	refs, ok := content.([]interface{})
-	if !ok {
-		return nil
-	}
-	var names []string
-	for _, ref := range refs {
-		m, ok := ref.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if n, ok := m["tool_name"].(string); ok && n != "" {
-			names = append(names, n)
+// handleDeferredToolDelta accumulates a server_tool_use input_json_delta
+// into the block; nothing reaches the client until content_block_stop.
+func (t *AnthropicTransformer) handleDeferredToolDelta(block *anthropicBlock, deltaType string, deltaRaw map[string]interface{}) ([]byte, error) {
+	if deltaType == "input_json_delta" {
+		if partial, ok := deltaRaw["partial_json"].(string); ok {
+			block.inputJSON.WriteString(partial)
 		}
 	}
-	return names
+	return nil, ErrEventConsumed
+}
+
+// handleDeferredToolStop emits the server_tool_use degradation marker with
+// the compact accumulated input — identical to the buffered marker for the
+// same block. Non-deferred blocks keep the inert stop behavior.
+func (t *AnthropicTransformer) handleDeferredToolStop(event map[string]interface{}) ([]byte, error) {
+	idx := getFloat64(event, "index")
+	if idx < 0 || idx > math.MaxInt32 {
+		return nil, ErrEventConsumed
+	}
+	block, ok := t.blockMap[safeFloatToInt(idx)]
+	if !ok || block.blockType != "server_tool_use" {
+		return nil, ErrEventConsumed
+	}
+	marker := "[tool search: " + block.toolUseName + "]"
+	if raw := strings.TrimSpace(block.inputJSON.String()); raw != "" {
+		var parsed interface{}
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			if compact := CompactJSON(parsed); compact != "" {
+				marker = "[tool search: " + block.toolUseName + " " + compact + "]"
+			}
+		}
+	}
+	return t.marshalChunk(t.makeOpenAIChunk(
+		map[string]interface{}{"content": marker}, nil))
 }
 
 func (t *AnthropicTransformer) handleToolUseDelta(deltaRaw map[string]interface{}, deltaType string, index int, blocks map[int]*anthropicBlock) ([]byte, error) {
@@ -357,8 +384,8 @@ func (t *AnthropicTransformer) handleToolUseDelta(deltaRaw map[string]interface{
 	return t.marshalChunk(t.makeOpenAIChunk(payload, nil))
 }
 
-func (t *AnthropicTransformer) handleContentBlockStop() ([]byte, error) {
-	return nil, ErrEventConsumed
+func (t *AnthropicTransformer) handleContentBlockStop(event map[string]interface{}) ([]byte, error) {
+	return t.handleDeferredToolStop(event)
 }
 
 func (t *AnthropicTransformer) handleMessageDelta(event map[string]interface{}) ([]byte, error) {

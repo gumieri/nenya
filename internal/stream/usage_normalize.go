@@ -1,5 +1,11 @@
 package stream
 
+import (
+	"encoding/json"
+	"strings"
+	"unicode/utf8"
+)
+
 // This file holds the single normalization point for upstream token usage
 // (NENYA-167). Every usage object Nenya reads — OpenAI-compatible, Anthropic
 // streaming, or Gemini native — is reduced to one canonical shape so that each
@@ -75,6 +81,77 @@ func CacheWriteTTLSeconds(creation5m, creation1h int) int {
 		return 300
 	}
 	return 0
+}
+
+// ToolReferenceNames extracts the tool names from a
+// tool_search_tool_result's content array (tool_reference blocks). Shared
+// by the streaming transformer and the adapter's buffered degradation so
+// the tool_reference shape is parsed in exactly one place.
+func ToolReferenceNames(content interface{}) []string {
+	refs, ok := content.([]interface{})
+	if !ok {
+		return nil
+	}
+	var names []string
+	for _, ref := range refs {
+		m, ok := ref.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if n, ok := m["tool_name"].(string); ok && n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// CompactJSON renders a value as compact JSON, rune-safe under the byte
+// cap (Gateway Hardening II): degradation markers embed provider-controlled
+// payloads, and a mid-rune cut would coerce to U+FFFD at marshal.
+func CompactJSON(v interface{}) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	s := string(b)
+	if len(s) <= markerMaxBytes {
+		return s
+	}
+	out := s[:markerMaxBytes]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out + "..."
+}
+
+// markerMaxBytes bounds a degradation marker's embedded payload.
+const markerMaxBytes = 200
+
+// markerMaxTools bounds how many tool names a degradation marker lists
+// before the remainder collapses into an ellipsis.
+const markerMaxTools = 16
+
+// BoundedToolList renders a tool_reference name list for a degradation
+// marker: at most markerMaxTools names, rune-safe under markerMaxBytes
+// (Gateway Hardening II). Replayed history is client-controlled — the
+// marker must not inflate arbitrarily.
+func BoundedToolList(names []string) string {
+	shown := names
+	truncated := false
+	if len(shown) > markerMaxTools {
+		shown = shown[:markerMaxTools]
+		truncated = true
+	}
+	list := strings.Join(shown, ", ")
+	for len(list) > markerMaxBytes && len(shown) > 1 {
+		shown = shown[:len(shown)-1]
+		list = strings.Join(shown, ", ")
+		truncated = true
+	}
+	if truncated {
+		list += ", ..."
+	}
+	return list
 }
 
 // UsageMapFromChunk returns the usage object carried by an upstream SSE chunk

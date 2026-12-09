@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/nenya/internal/jsonschema"
@@ -73,54 +74,25 @@ func untypedBlockKind(block map[string]interface{}) string {
 // surfaces as text — preserving the turn's flow rather than a silent drop
 // that would repeat every turn.
 func deferredToolMarker(block map[string]interface{}) (marker, kind string) {
-	bType, _ := block["type"].(string)
-	if bType == "tool_search_tool_result" {
-		names := toolReferenceNames(block["content"])
+	switch bType, _ := block["type"].(string); bType {
+	case "tool_search_tool_result":
+		names := stream.ToolReferenceNames(block["content"])
 		if len(names) == 0 {
 			return "[deferred tools]", "tool_search_tool_result"
 		}
-		return "[deferred tools: " + strings.Join(names, ", ") + "]", "tool_search_tool_result"
-	}
-	name, _ := block["name"].(string)
-	input := compactJSONField(block["input"])
-	if input == "" {
-		return "[tool search: " + name + "]", "server_tool_use"
-	}
-	return "[tool search: " + name + " " + input + "]", "server_tool_use"
-}
-
-// toolReferenceNames extracts the tool names from a
-// tool_search_tool_result's content array (tool_reference blocks).
-func toolReferenceNames(content interface{}) []string {
-	arr, ok := content.([]interface{})
-	if !ok {
-		return nil
-	}
-	var names []string
-	for _, ref := range arr {
-		m, ok := ref.(map[string]interface{})
-		if !ok {
-			continue
+		return "[deferred tools: " + stream.BoundedToolList(names) + "]", "tool_search_tool_result"
+	case "server_tool_use":
+		name, _ := block["name"].(string)
+		input := stream.CompactJSON(block["input"])
+		if input == "" {
+			return "[tool search: " + name + "]", "server_tool_use"
 		}
-		if n, ok := m["tool_name"].(string); ok && n != "" {
-			names = append(names, n)
-		}
+		return "[tool search: " + name + " " + input + "]", "server_tool_use"
+	default:
+		// Only the two typed shapes degrade; unknown types keep the
+		// untyped-default path at the caller.
+		return "", ""
 	}
-	return names
-}
-
-// compactJSONField renders a block field as compact JSON for a degradation
-// marker, truncated deterministically.
-func compactJSONField(v interface{}) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	s := string(b)
-	if len(s) > 200 {
-		s = s[:200] + "..."
-	}
-	return s
 }
 
 // extractContentBlocks extracts text parts, tool calls, and reasoning text
@@ -316,16 +288,42 @@ func (a *AnthropicAdapter) convertAnthropicToOpenAIRequest(anthropic map[string]
 	}
 
 	if tools, ok := anthropic["tools"].([]interface{}); ok && len(tools) > 0 {
-		openai["tools"] = a.reverseConvertTools(tools, report)
-	}
-
-	if tc, ok := anthropic["tool_choice"]; ok {
+		converted, droppedSearchNames := a.reverseConvertTools(tools, report)
+		if len(converted) > 0 {
+			openai["tools"] = converted
+		}
+		a.reverseConvertToolChoiceGuarded(anthropic, openai, droppedSearchNames, report)
+	} else if tc, ok := anthropic["tool_choice"]; ok {
 		a.reverseConvertToolChoice(tc, openai)
 	}
 
 	a.copyAnthropicFields(anthropic, openai)
 
 	return openai
+}
+
+// reverseConvertToolChoiceGuarded converts the Anthropic tool_choice and then
+// neutralizes one pinning a dropped server-side search tool (Gateway
+// Hardening II): the pin would reference a function tool that no longer
+// exists, guaranteeing an upstream 400 repeating every turn — the documented
+// omit-not-400 stance ("tool_choice" is an allowlisted NENYA-176 kind,
+// NENYA-337).
+func (a *AnthropicAdapter) reverseConvertToolChoiceGuarded(anthropic, openai map[string]interface{}, droppedSearchNames []string, report *DropReport) {
+	tc, ok := anthropic["tool_choice"]
+	if !ok {
+		return
+	}
+	a.reverseConvertToolChoice(tc, openai)
+	tcMap, isMap := tc.(map[string]interface{})
+	if !isMap {
+		return
+	}
+	name, _ := tcMap["name"].(string)
+	if name == "" || !slices.Contains(droppedSearchNames, name) {
+		return
+	}
+	delete(openai, "tool_choice")
+	report.Add("tool_choice")
 }
 
 func (a *AnthropicAdapter) copyAnthropicFields(anthropic, openai map[string]interface{}) {
@@ -390,7 +388,7 @@ func (a *AnthropicAdapter) reverseConvertMessages(anthropic map[string]interface
 				// verbatim so cache_control breakpoints are not lost.
 				oMsg["content"] = preserveSystemContent(content)
 			} else {
-				oMsg["content"] = a.contentBlocksToString(content)
+				oMsg["content"] = a.contentBlocksToString(content, report)
 				// NENYA-207: the flattening dropped any block-level mark —
 				// hoist its presence onto the message (see hoistedCacheControl).
 				hoistOntoMessage(oMsg, content)
@@ -460,6 +458,16 @@ func (a *AnthropicAdapter) buildOpenAISystemMessage(systemContent interface{}, r
 			if bType == "text" {
 				// A text block carrying no text value.
 				report.Add("text")
+				continue
+			}
+			if bType == "server_tool_use" || bType == "tool_search_tool_result" {
+				// Gateway Hardening II: degrade to the visible marker
+				// (surfaced AND reported) — replayed history of any turn
+				// position keeps its flow.
+				if marker, kind := deferredToolMarker(block); marker != "" {
+					parts = append(parts, marker)
+					report.Add(kind)
+				}
 				continue
 			}
 			// A non-text system block (a document attachment, a
@@ -743,6 +751,17 @@ func (a *AnthropicAdapter) convertContentBlocksToOpenAI(blocks []interface{}, re
 			// A tool_use block cannot appear in a client-provided user
 			// turn; report rather than drop silently.
 			report.Add("tool_use")
+		case "server_tool_use", "tool_search_tool_result":
+			// Gateway Hardening II: degrade to the visible marker (surfaced
+			// AND reported) — server-side tool-search shapes can appear in
+			// replayed history of any turn position.
+			if marker, kind := deferredToolMarker(block); marker != "" {
+				result = append(result, map[string]interface{}{
+					"type": "text",
+					"text": marker,
+				})
+				report.Add(kind)
+			}
 		default:
 			report.Add(untypedBlockKind(block))
 		}
@@ -849,8 +868,9 @@ func (a *AnthropicAdapter) extractAssistantContent(content interface{}, report *
 		case "redacted_thinking":
 			report.Add("redacted_thinking")
 		case "server_tool_use", "tool_search_tool_result":
-			// Gateway Hardening II: degrade to the visible marker so the
-			// replayed turn keeps its flow against an OpenAI upstream.
+			// Gateway Hardening II (GoModel #1209/#1214): degrade to the
+			// visible marker so the replayed turn keeps its flow against an
+			// OpenAI upstream — surfaced AND reported (NENYA-176).
 			marker, kind := deferredToolMarker(block)
 			textParts = append(textParts, marker)
 			report.Add(kind)
@@ -886,8 +906,9 @@ func (a *AnthropicAdapter) reverseConvertToolUseBlock(block map[string]interface
 	}
 }
 
-func (a *AnthropicAdapter) reverseConvertTools(tools []interface{}, report *DropReport) []interface{} {
+func (a *AnthropicAdapter) reverseConvertTools(tools []interface{}, report *DropReport) ([]interface{}, []string) {
 	var result []interface{}
+	var droppedSearchNames []string
 	for _, toolRaw := range tools {
 		tool, ok := toolRaw.(map[string]interface{})
 		if !ok {
@@ -902,6 +923,9 @@ func (a *AnthropicAdapter) reverseConvertTools(tools []interface{}, report *Drop
 		// ride in full below.
 		if ttype, _ := tool["type"].(string); strings.HasPrefix(ttype, "tool_search_tool") {
 			report.Add("tool_search_tool_definition")
+			if name, _ := tool["name"].(string); name != "" {
+				droppedSearchNames = append(droppedSearchNames, name)
+			}
 			continue
 		}
 
@@ -921,7 +945,7 @@ func (a *AnthropicAdapter) reverseConvertTools(tools []interface{}, report *Drop
 			},
 		})
 	}
-	return result
+	return result, droppedSearchNames
 }
 
 func (a *AnthropicAdapter) reverseConvertToolChoice(tc interface{}, openai map[string]interface{}) {
@@ -1000,21 +1024,16 @@ func hoistOntoMessage(oMsg map[string]interface{}, content interface{}) {
 	}
 }
 
-func (a *AnthropicAdapter) contentBlocksToString(content interface{}) interface{} {
+// contentBlocksToString flattens content blocks for roles the OpenAI shape
+// carries as a plain string. Gateway Hardening II: server-side tool-search
+// shapes degrade to their visible marker (surfaced AND reported) instead of
+// vanishing.
+func (a *AnthropicAdapter) contentBlocksToString(content interface{}, report *DropReport) interface{} {
 	switch c := content.(type) {
 	case string:
 		return c
 	case []interface{}:
-		var parts []string
-		for _, blockRaw := range c {
-			if block, ok := blockRaw.(map[string]interface{}); ok {
-				if typ, _ := block["type"].(string); typ == "text" {
-					if t, ok := block["text"].(string); ok {
-						parts = append(parts, t)
-					}
-				}
-			}
-		}
+		parts := a.stringPartsFromBlocks(c, report)
 		if len(parts) == 1 {
 			return parts[0]
 		}
@@ -1023,6 +1042,34 @@ func (a *AnthropicAdapter) contentBlocksToString(content interface{}) interface{
 		}
 	}
 	return ""
+}
+
+// stringPartsFromBlocks reduces content blocks to string parts for the plain
+// string roles. Gateway Hardening II: server-side tool-search shapes degrade
+// to their visible marker here too — replayed history of any turn position
+// keeps its flow (surfaced AND reported).
+func (a *AnthropicAdapter) stringPartsFromBlocks(blocks []interface{}, report *DropReport) []string {
+	var parts []string
+	for _, blockRaw := range blocks {
+		block, ok := blockRaw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		typ, _ := block["type"].(string)
+		if typ == "text" {
+			if t, ok := block["text"].(string); ok {
+				parts = append(parts, t)
+			}
+			continue
+		}
+		if typ == "server_tool_use" || typ == "tool_search_tool_result" {
+			if marker, kind := deferredToolMarker(block); marker != "" {
+				parts = append(parts, marker)
+				report.Add(kind)
+			}
+		}
+	}
+	return parts
 }
 
 func (a *AnthropicAdapter) convertOpenAIToAnthropicResponse(openai map[string]interface{}, report *DropReport) map[string]interface{} {

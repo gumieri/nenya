@@ -871,6 +871,11 @@ var dropKindsAllowlist = map[string]struct{}{
 	"thinking": {}, "thinking_signature": {}, "redacted_thinking": {},
 	"tool_use": {}, "tool_result": {}, "system": {}, "unknown": {},
 	"other": {},
+	// Server-side tool-search degradation (Gateway Hardening II, GoModel
+	// #1209/#1214): fixed gateway-emitted kinds — the markers surface the
+	// action as text, the report records the shape translation.
+	"server_tool_use": {}, "tool_search_tool_result": {},
+	"tool_search_tool_definition": {},
 	// openai-responses request-side drops (NENYA-337).
 	"stop": {}, "logprobs": {}, "top_logprobs": {}, "logit_bias": {},
 	"presence_penalty": {}, "frequency_penalty": {}, "n": {},

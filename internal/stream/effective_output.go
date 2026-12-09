@@ -94,6 +94,10 @@ func anthropicHasOutput(parsed map[string]any, includeReasoning bool) bool {
 		case "tool_use", "server_tool_use", "mcp_tool_use":
 			// A tool block opening carries the call identity the client renders.
 			return true
+		case "tool_search_tool_result":
+			// Gateway Hardening II: the degradation marker chunk is
+			// client-visible content — the first-output clock must run.
+			return true
 		case "thinking", "redacted_thinking":
 			return includeReasoning
 		default:

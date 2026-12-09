@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -129,7 +130,7 @@ func TestReverseConvertToolsDropsSearchDefinitions(t *testing.T) {
 			"defer_loading": true,
 		},
 	}
-	out := a.reverseConvertTools(tools, report)
+	out, dropped := a.reverseConvertTools(tools, report)
 
 	if len(out) != 1 {
 		t.Fatalf("tools = %d entries, want exactly the regular function tool", len(out))
@@ -144,5 +145,60 @@ func TestReverseConvertToolsDropsSearchDefinitions(t *testing.T) {
 	kinds := strings.Join(report.Kinds(), ",")
 	if !strings.Contains(kinds, "tool_search_tool_definition") {
 		t.Errorf("drop report kinds = %q, want the dropped search definitions recorded", kinds)
+	}
+	if !slices.Contains(dropped, "regex_search") || !slices.Contains(dropped, "bm25_search") {
+		t.Errorf("dropped names = %v, want both search tools named for tool_choice neutralization", dropped)
+	}
+}
+
+// Gateway Hardening II review round 1 (M3): a tool_choice pinning a dropped
+// server-side search tool would guarantee an upstream 400 repeating every
+// turn — it must be neutralized to the provider default and reported, per
+// the documented omit-not-400 stance.
+func TestReverseConvertNeutralizesToolChoicePinningDroppedSearchTool(t *testing.T) {
+	a := &AnthropicAdapter{}
+	report := NewDropReport()
+	anthropic := map[string]interface{}{
+		"model": "gpt-x",
+		"tools": []interface{}{
+			map[string]interface{}{"type": "tool_search_tool_regex_20250919", "name": "regex_search"},
+			map[string]interface{}{"name": "Read", "input_schema": map[string]interface{}{"type": "object"}},
+		},
+		"tool_choice": map[string]interface{}{"type": "tool", "name": "regex_search"},
+	}
+	out := a.convertAnthropicToOpenAIRequest(anthropic, report)
+
+	if _, has := out["tool_choice"]; has {
+		t.Errorf("tool_choice = %v, want it dropped (pins a tool that was dropped)", out["tool_choice"])
+	}
+	if _, has := out["tools"]; !has {
+		t.Error("regular tools must still ride")
+	}
+	kinds := strings.Join(report.Kinds(), ",")
+	if !strings.Contains(kinds, "tool_choice") {
+		t.Errorf("drop report kinds = %q, want the neutralized tool_choice recorded", kinds)
+	}
+}
+
+// A tool_choice pinning a SURVIVING tool is untouched.
+func TestReverseConvertKeepsToolChoicePinningSurvivingTool(t *testing.T) {
+	a := &AnthropicAdapter{}
+	report := NewDropReport()
+	anthropic := map[string]interface{}{
+		"model": "gpt-x",
+		"tools": []interface{}{
+			map[string]interface{}{"type": "tool_search_tool_regex_20250919", "name": "regex_search"},
+			map[string]interface{}{"name": "Read", "input_schema": map[string]interface{}{"type": "object"}},
+		},
+		"tool_choice": map[string]interface{}{"type": "tool", "name": "Read"},
+	}
+	out := a.convertAnthropicToOpenAIRequest(anthropic, report)
+
+	tc, has := out["tool_choice"].(map[string]interface{})
+	if !has {
+		t.Fatalf("tool_choice missing, want it preserved: %v", out)
+	}
+	if fn, _ := tc["function"].(map[string]interface{})["name"].(string); fn != "Read" {
+		t.Errorf("tool_choice pins %v, want Read", tc)
 	}
 }
