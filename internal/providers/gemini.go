@@ -544,7 +544,7 @@ func demoteGeminiMidSessionSystem(deps *SanitizeDeps, messages []interface{}) bo
 		if !ok {
 			break
 		}
-		if role, _ := msg["role"].(string); role != "system" {
+		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		head++

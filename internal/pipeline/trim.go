@@ -200,7 +200,7 @@ func partitionByRole(messages []interface{}) (system, nonSystem []interface{}) {
 			continue
 		}
 		role, ok := msg["role"].(string)
-		if !ok || role != "system" {
+		if !ok || !util.IsSystemChatRole(role) {
 			nonSystem = append(nonSystem, msgRaw)
 			continue
 		}

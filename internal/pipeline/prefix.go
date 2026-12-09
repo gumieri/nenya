@@ -4,6 +4,7 @@ import (
 	"sort"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/util"
 )
 
 func ApplyPrefixCacheOptimizations(payload map[string]interface{}, messages []interface{}, cfg config.PrefixCacheConfig) {
@@ -36,7 +37,7 @@ func PinSystemMessages(messages []interface{}) bool {
 			continue
 		}
 		role, _ := msgNode["role"].(string)
-		if role == "system" {
+		if util.IsSystemChatRole(role) {
 			systemMsgs = append(systemMsgs, msg)
 			if len(nonSystemMsgs) > 0 {
 				anyMoved = true

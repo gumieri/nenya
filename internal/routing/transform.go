@@ -390,7 +390,7 @@ func shouldInjectSystem(firstMsg map[string]interface{}, agent config.AgentConfi
 		return true
 	}
 	role, ok := firstMsg["role"].(string)
-	if !ok || role != "system" {
+	if !ok || !util.IsSystemChatRole(role) {
 		return true
 	}
 	return false

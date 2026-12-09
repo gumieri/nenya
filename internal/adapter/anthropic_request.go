@@ -95,7 +95,7 @@ func (a *AnthropicAdapter) systemHoistCount(msgs []interface{}) int {
 		if !ok {
 			return i
 		}
-		if role, _ := msg["role"].(string); role != "system" {
+		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			return i
 		}
 	}
@@ -490,7 +490,7 @@ func (a *AnthropicAdapter) extractSystemMessages(msgs []interface{}, markers []s
 		if isTrailingContextMarker(msg, markers) {
 			continue
 		}
-		if role, _ := msg["role"].(string); role == "system" {
+		if role, _ := msg["role"].(string); util.IsSystemChatRole(role) {
 			systemParts = append(systemParts, a.extractSystemContent(msg["content"])...)
 		}
 	}
@@ -571,7 +571,7 @@ func (a *AnthropicAdapter) convertMessages(msgs []interface{}, systemHoist int, 
 
 		role, _ := msg["role"].(string)
 
-		if role == "system" {
+		if util.IsSystemChatRole(role) {
 			if (i < systemHoist || !midConvoSystem) && !isTrailingContextMarker(msg, markers) {
 				// Hoisted into the top-level system prompt (legacy
 				// models hoist every system message regardless of

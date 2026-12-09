@@ -19,3 +19,13 @@ func RuneSafeTruncate(s string, max int) string {
 	}
 	return s[:cut]
 }
+
+// IsSystemChatRole reports whether an OpenAI chat message role is
+// SYSTEM-class for the gateway's role policies (hoisting, trim protection,
+// agent-prompt injection): "system" and OpenAI's newer "developer"
+// system-replacement role. The Responses route already folds developer into
+// the system class; the chat funnel shares this predicate so the routes
+// cannot disagree (Gateway Hardening II, 7db825aa).
+func IsSystemChatRole(role string) bool {
+	return role == "system" || role == "developer"
+}

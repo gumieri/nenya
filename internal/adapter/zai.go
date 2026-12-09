@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/nenya/internal/util"
 )
 
 // ZAIAdapter handles request/response mutation for Zai (Zhipu AI) API.
@@ -229,7 +231,7 @@ func (a *ZAIAdapter) zaiFilterMessages(messages []interface{}, validIDs map[stri
 }
 
 func (a *ZAIAdapter) shouldDropMessage(role, content string, msg map[string]interface{}) bool {
-	if content == "" && role != "tool" && role != "assistant" && role != "system" {
+	if content == "" && role != "tool" && role != "assistant" && !util.IsSystemChatRole(role) {
 		return true
 	}
 

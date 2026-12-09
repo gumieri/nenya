@@ -262,7 +262,7 @@ func calculateWindowParams(windowCfg config.WindowConfig, maxContext int, tokenC
 		if !ok {
 			break
 		}
-		if role, _ := msg["role"].(string); role != "system" {
+		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		leadingSystem = append(leadingSystem, messages[historyStart])
