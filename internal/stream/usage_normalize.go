@@ -373,27 +373,34 @@ func readUsageFields(usage map[string]interface{}) usageFields {
 	// Cache decompositions read the same cached_tokens detail under both
 	// spellings: the OpenAI chat field (prompt_tokens_details) and the
 	// Responses API field (input_tokens_details — NENYA-337; without it the
-	// cached share was billed at the full input rate and the warm-cache
-	// tie-break (NENYA-190) never saw warmth). Gateway Hardening II
-	// (9cc28690, agent-router evidence): the same details objects also
-	// carry the CREATION side as cache_write_tokens — cached_tokens is the
-	// READ side, the prompt total already includes both, and the derived
-	// miss below keeps hit + write + miss == prompt. The native spellings
-	// (prompt_cache_hit_tokens / cache_creation_tokens / the per-TTL map)
-	// keep precedence: the details keys fill only the dimensions the
-	// native fields left empty.
-	for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
-		details, ok := usage[detailsKey].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if cached := ToInt(details["cached_tokens"]); cached > 0 && f.cacheHit == 0 {
-			f.cacheHit = cached
-			f.openAICacheDecomposition = true
-		}
-		if write := ToInt(details["cache_write_tokens"]); write > 0 && f.cacheCreation == 0 {
-			f.cacheCreation = write
-			f.openAICacheDecomposition = true
+	// cached share was billed at the full input rate and the /statsz hit
+	// rate read a false 1.0). Gateway Hardening II (9cc28690, agent-router
+	// evidence): the same details objects also carry the CREATION side as
+	// cache_write_tokens — the ASSUMED semantics (documented in
+	// docs/CACHING.md) are that cached_tokens is the READ side excluding
+	// writes, the prompt total already includes both, and the derived miss
+	// below keeps hit + write + miss == prompt. The gains are billing (the
+	// write rate) and the hit-rate denominator. Native flat spellings
+	// (prompt_cache_hit_tokens / cache_creation_tokens) keep precedence:
+	// the details keys fill only the dimensions those left empty. When
+	// NATIVE Anthropic cache fields are present the details keys are
+	// skipped entirely (round 1, probe C): letting the details set the
+	// decomposition flag flipped such shapes from the anthropic fold to
+	// the OpenAI branch, silently dropping the native reads.
+	if f.nativeCacheRead == 0 && f.nativeCacheCreation == 0 {
+		for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
+			details, ok := usage[detailsKey].(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if cached := ToInt(details["cached_tokens"]); cached > 0 && f.cacheHit == 0 {
+				f.cacheHit = cached
+				f.openAICacheDecomposition = true
+			}
+			if write := ToInt(details["cache_write_tokens"]); write > 0 && f.cacheCreation == 0 {
+				f.cacheCreation = write
+				f.openAICacheDecomposition = true
+			}
 		}
 	}
 	return f

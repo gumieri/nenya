@@ -594,8 +594,17 @@ func responsesUsageToChat(u map[string]interface{}) map[string]interface{} {
 		"total_tokens":      total,
 	}
 	if d, ok := u["input_tokens_details"].(map[string]interface{}); ok {
+		details := map[string]interface{}{}
 		if c := responsesToInt(d["cached_tokens"]); c > 0 {
-			out["prompt_tokens_details"] = map[string]interface{}{"cached_tokens": c}
+			details["cached_tokens"] = c
+		}
+		// Gateway Hardening II (9cc28690): the creation side rides the same
+		// details echo so the client-visible usage keeps the full split.
+		if w := responsesToInt(d["cache_write_tokens"]); w > 0 {
+			details["cache_write_tokens"] = w
+		}
+		if len(details) > 0 {
+			out["prompt_tokens_details"] = details
 		}
 	}
 	if d, ok := u["output_tokens_details"].(map[string]interface{}); ok {

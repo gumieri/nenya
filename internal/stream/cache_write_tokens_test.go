@@ -70,3 +70,40 @@ func TestPromptTokensDetailsCacheWriteAccepted(t *testing.T) {
 		}
 	})
 }
+
+// TestDetailsKeysYieldToNativeAnthropicFields pins the round-1 [M] gate:
+// when NATIVE Anthropic cache fields are present, the details keys are
+// skipped entirely — letting a details-only write set the decomposition
+// flag flipped such shapes from the anthropic fold to the OpenAI branch,
+// silently dropping the native reads (Prompt 170 → 100).
+func TestDetailsKeysYieldToNativeAnthropicFields(t *testing.T) {
+	got := NormalizeUsageTotals(map[string]interface{}{
+		"prompt_tokens":               100.0,
+		"cache_read_input_tokens":     60.0,
+		"cache_creation_input_tokens": 110.0,
+		"prompt_tokens_details":       map[string]interface{}{"cache_write_tokens": 25.0},
+	})
+	if got.Prompt != 270 {
+		t.Fatalf("Prompt = %d, want the anthropic fold 270 (100 + 60 + 110)", got.Prompt)
+	}
+	if got.CacheHit != 60 || got.CacheCreation != 110 {
+		t.Fatalf("got Hit %d / Creation %d, want the native 60 / 110 (details yield)", got.CacheHit, got.CacheCreation)
+	}
+}
+
+// TestNativeHitWithDetailsWrite pins the per-dimension independence: a
+// native hit field wins the READ side while the details object fills the
+// WRITE side.
+func TestNativeHitWithDetailsWrite(t *testing.T) {
+	got := NormalizeUsageTotals(map[string]interface{}{
+		"prompt_tokens":           100.0,
+		"prompt_cache_hit_tokens": 60.0,
+		"prompt_tokens_details":   map[string]interface{}{"cache_write_tokens": 25.0},
+	})
+	if got.CacheHit != 60 || got.CacheCreation != 25 {
+		t.Fatalf("got Hit %d / Creation %d, want native 60 + details 25", got.CacheHit, got.CacheCreation)
+	}
+	if got.CacheHit+got.CacheMiss+got.CacheCreation != got.Prompt {
+		t.Fatalf("prompt split broken: %d + %d + %d != %d", got.CacheHit, got.CacheMiss, got.CacheCreation, got.Prompt)
+	}
+}
