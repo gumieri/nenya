@@ -109,7 +109,10 @@ func nextHarnessSpan(text string) (harnessEnvelopeKind, int, bool) {
 // inside an array stays ordinary untrusted text.
 func harnessSurface(msg map[string]interface{}) (string, harnessEnvelopeKind, bool) {
 	role, _ := msg["role"].(string)
-	if role != "system" && role != "user" {
+	// developer is system-class (7db825aa): a developer-role message that
+	// is entirely well-formed scaffolding gets the same exemption as its
+	// system twin (it hoists into the system prompt identically).
+	if role != "system" && role != "developer" && role != "user" {
 		return "", "", false
 	}
 	text, ok := msg["content"].(string)

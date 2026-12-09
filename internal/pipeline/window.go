@@ -262,6 +262,7 @@ func calculateWindowParams(windowCfg config.WindowConfig, maxContext int, tokenC
 		if !ok {
 			break
 		}
+		// leadingSystem here means SYSTEM-CLASS (system and developer).
 		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}

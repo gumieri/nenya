@@ -81,7 +81,7 @@ func splitLeadingSystemMessages(messages []interface{}) (leading, rest []interfa
 		if !ok {
 			break
 		}
-		if role, _ := msgMap["role"].(string); role != "system" {
+		if role, _ := msgMap["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		split++

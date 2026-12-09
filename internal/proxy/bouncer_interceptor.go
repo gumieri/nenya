@@ -13,6 +13,7 @@ import (
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/routing"
+	"github.com/nenya/internal/util"
 )
 
 // BouncerInterceptor sends content to the engine chain for summarization
@@ -211,11 +212,13 @@ func resolvePostTrimMessage(payload map[string]any) (map[string]any, string, boo
 	if !ok {
 		return nil, "", false
 	}
-	// Guard: a trailing trim unit can leave a system-role message last
+	// Guard: a trailing trim unit can leave a SYSTEM-CLASS message last
 	// (TrimPayload drops all non-system messages when the newest unit
-	// alone exceeds the budget). Overwriting the system prompt with an
-	// engine summary would corrupt the payload.
-	if role, _ := m["role"].(string); role == "system" {
+	// alone exceeds the budget; developer-role messages are system-class
+	// and relocate to the head on trim). Overwriting the system prompt —
+	// or a developer persona/guidance — with an engine summary would
+	// corrupt the payload.
+	if role, _ := m["role"].(string); util.IsSystemChatRole(role) {
 		return nil, "", false
 	}
 	rawText, ok := m["content"].(string)

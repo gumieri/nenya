@@ -305,3 +305,33 @@ func TestBouncerInterceptorFailClosedSkipPaths(t *testing.T) {
 		}
 	})
 }
+
+// Gateway Hardening II (work item 7db825aa, round 1): the trailing-system
+// guard covers the whole SYSTEM-CLASS set — a trim that drops the newest
+// oversized unit whole can leave a developer-role message LAST (it
+// relocates to the head on trim), and overwriting the developer
+// persona/guidance with the engine summary would corrupt it exactly like a
+// system prompt.
+func TestResolvePostTrimMessageRefusesTrailingSystemClass(t *testing.T) {
+	// The corruption shape: a trim that drops the newest oversized unit
+	// whole can leave a system-class message LAST — the guard must refuse
+	// to overwrite it.
+	payload := map[string]any{
+		"messages": []interface{}{
+			map[string]any{"role": "assistant", "content": "x"},
+			map[string]any{"role": "developer", "content": "developer persona"},
+		},
+	}
+	if _, _, ok := resolvePostTrimMessage(payload); ok {
+		t.Fatalf("a trailing developer persona must be refused (overwrite would corrupt it)")
+	}
+	payload2 := map[string]any{
+		"messages": []interface{}{
+			map[string]any{"role": "assistant", "content": "x"},
+			map[string]any{"role": "system", "content": "system persona"},
+		},
+	}
+	if _, _, ok := resolvePostTrimMessage(payload2); ok {
+		t.Fatalf("a trailing system persona must be refused")
+	}
+}
