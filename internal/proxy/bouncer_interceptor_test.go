@@ -351,6 +351,10 @@ func TestBouncerSystemClassTailAndPostTrimRefusal(t *testing.T) {
 	}
 
 	t.Run("system-class persona tail skips without overwrite", func(t *testing.T) {
+		// The persona EXCEEDS the hard limit so the guard-removed flow
+		// would run the trim → M2 refusal → Truncated/Reason set; the M1
+		// guard's bare skip (no trim markers) is therefore the UNIQUE
+		// observable of the branch this subtest pins.
 		payload := map[string]any{
 			"messages": []any{map[string]any{"role": "developer", "content": strings.Repeat("persona guidance ", 200)}},
 		}
@@ -358,16 +362,22 @@ func TestBouncerSystemClassTailAndPostTrimRefusal(t *testing.T) {
 			Payload:    payload,
 			Messages:   []map[string]any{{"role": "developer", "content": strings.Repeat("persona guidance ", 200)}},
 			SoftLimit:  10,
-			HardLimit:  5000,
+			HardLimit:  10,
 			TokenCount: 4000,
 		}
-		b := NewBouncerInterceptor(newGW(true), newGW(true).Logger)
+		gw := newGW(true)
+		b := NewBouncerInterceptor(gw, gw.Logger)
 		res, err := b.Process(context.Background(), req)
 		if err != nil {
 			t.Fatalf("system-class tail must skip (not reject): %v", err)
 		}
 		if !res.Skip {
 			t.Fatalf("expected a skip for a system-class tail: %+v", res)
+		}
+		// The M1 guard produces a BARE skip: the M2 refusal would carry
+		// Truncated/Reason (round 3: the mutation-observable signature).
+		if res.Truncated || res.Reason != "" {
+			t.Fatalf("the M1 guard must produce a bare skip (no trim markers): %+v", res)
 		}
 		if content := payload["messages"].([]any)[0].(map[string]any)["content"]; strings.Contains(content.(string), "Nenya Sanitized") {
 			t.Fatalf("the developer persona was overwritten by the engine summary")
@@ -413,11 +423,17 @@ func TestBouncerSystemClassTailAndPostTrimRefusal(t *testing.T) {
 		}
 
 		req2, _ := build()
-		b2 := NewBouncerInterceptor(newGW(false), newGW(false).Logger)
+		gw2 := newGW(false)
+		b2 := NewBouncerInterceptor(gw2, gw2.Logger)
 		_, err = b2.Process(context.Background(), req2)
 		var reject *pipeline.RejectError
 		if !errors.As(err, &reject) {
 			t.Fatalf("err = %v, want a RejectError (fail-closed)", err)
+		}
+		// Round 3: assert WHICH reject fired — the M2 refusal, not the
+		// engine-failure one.
+		if !strings.Contains(reject.Message, "post-trim") {
+			t.Fatalf("reject.Message = %q, want the post-trim refusal", reject.Message)
 		}
 	})
 }

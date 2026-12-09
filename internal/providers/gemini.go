@@ -605,7 +605,7 @@ func demoteGeminiMidSessionSystem(deps *SanitizeDeps, messages []interface{}) bo
 		// exactly once (the pending buffer flushes into result before the
 		// loop ends), so no tail cleanup is needed here.
 		copy(messages, result)
-		deps.Logger.Debug("demoted mid-session system messages for gemini prefix stability", "count", len(messages)-countGeminiLeadingSystem(result))
+		deps.Logger.Debug("demoted mid-session system messages for gemini prefix stability", "post_head_messages", len(messages)-countGeminiLeadingSystem(result))
 	}
 	return changed
 }

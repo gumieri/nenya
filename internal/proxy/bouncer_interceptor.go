@@ -26,7 +26,14 @@ import (
 // oversized content must not reach upstream unsummarized. The same
 // fail-closed contract rejects oversized payloads whose last message
 // carries only rich (non-string) content, which summarization cannot
-// process.
+// process. EXCEPTION (7db825aa round 3): a system-class tail (system or
+// developer persona) is never a summarization target and always SKIPS —
+// before the trim, before the rich-content branch, in both fail modes:
+// the persona is deliberate operator content already scanned by the
+// strict interceptors, the pre-trim skip leaves the client payload
+// unmutated, and rejecting would hard-break persona-heavy clients (the
+// post-trim refusal still rejects under fail-closed: that payload was
+// already mutated by the trim, so the enforcement decision stands).
 type BouncerInterceptor struct {
 	name     string
 	priority int
@@ -68,6 +75,23 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 	}
 
 	lastMsg := req.Messages[len(req.Messages)-1]
+
+	// Gateway Hardening II (7db825aa round 3): a SYSTEM-CLASS tail is
+	// never a summarization target — regardless of content shape, payload
+	// size, or fail mode — so the check hoists above the rich-content
+	// branch (a developer persona with array content must not be rejected
+	// by the rich branch while its string twin skips). Skipping leaves the
+	// client payload unmutated: the persona is deliberate operator content
+	// already scanned by the strict interceptors, and rejecting would
+	// hard-break persona-heavy clients. KNOWN DELTA vs the pre-7db825aa
+	// behavior: when the persona alone exceeds the hard limit and older
+	// non-system units exist, the engine redaction of the exposed tail is
+	// lost — budget enforcement survives via the transform-side trim.
+	if role, _ := lastMsg["role"].(string); util.IsSystemChatRole(role) {
+		b.logger.Debug("bouncer skipped: last message is system-class (no summarizable user turn)")
+		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
+	}
+
 	text, ok := lastMsg["content"].(string)
 	if !ok {
 		if !b.failOpen && richContent(lastMsg["content"]) {
@@ -82,16 +106,6 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
 	}
 	if text == "" {
-		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
-	}
-
-	// Gateway Hardening II (7db825aa round 2): a SYSTEM-CLASS persona as
-	// the last message is not a summarization target — overwriting it
-	// with the engine summary would corrupt it (the same contract as the
-	// post-trim guard). There is no user turn to summarize; the other
-	// interceptors still scanned it.
-	if role, _ := lastMsg["role"].(string); util.IsSystemChatRole(role) {
-		b.logger.Debug("bouncer skipped: last message is system-class (no summarizable user turn)")
 		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
 	}
 
@@ -117,7 +131,10 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 				Message: "request rejected: bouncer post-trim target unavailable (fail_open disabled)",
 			}
 		}
-		b.logger.Warn("post-trim payload has no summarizable message; reporting the trim")
+		// The Warn (not just the result fields) carries the trim: the
+		// chain's Skip branch observes neither Truncated nor Reason.
+		b.logger.Warn("post-trim payload has no summarizable message; the trim stands unsummarized",
+			"reason", "trim", "truncated", true)
 		return &pipeline.InterceptResult{
 			Payload:   req.Payload,
 			Truncated: true,
