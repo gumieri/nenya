@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -165,10 +166,10 @@ func TestAwaitStreamHeadCommitsAtByteBudget(t *testing.T) {
 	gw := &gateway.NenyaGateway{Config: config.Config{}, Logger: infra.SetupLogger(false)}
 	frame := "data: " + `{"type":"response.created","response":{"id":"x"}}` + "\n\n"
 	src := strings.NewReader(strings.Repeat(frame, (headAwaitBudgetBytes/len(frame))+4))
-	ha := beginHeadAwait(context.Background(), gw, src, "test-provider")
+	ha := beginHeadAwait(context.Background(), gw, io.NopCloser(src), "test-provider")
 	defer ha.teardown(nil)
 
-	replay, verdict := p.awaitStreamHead(context.Background(), gw, ha.stall)
+	replay, verdict := p.awaitStreamHead(context.Background(), ha)
 	if verdict != headAwaitCommit {
 		t.Fatalf("verdict = %v, want commit at the budget", verdict)
 	}
@@ -177,10 +178,12 @@ func TestAwaitStreamHeadCommitsAtByteBudget(t *testing.T) {
 	}
 }
 
-// TestAwaitStreamHeadCommitsAtHoldDeadline pins the time bound (unit): a
-// still-undecided head commits when stream_bootstrap_max_hold_seconds
-// elapses instead of waiting for the next frame.
-func TestAwaitStreamHeadCommitsAtHoldDeadline(t *testing.T) {
+// TestAwaitStreamHeadFailsOverAtHoldDeadline pins the time bound (unit,
+// round 2): when stream_bootstrap_max_hold_seconds expires with the parent
+// request alive, the attempt FAILOVERS instead of committing — committing
+// would transfer the ctx-dead stall reader into the response body and
+// truncate the stream right after the buffered prefix (round-2 [H]).
+func TestAwaitStreamHeadFailsOverAtHoldDeadline(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, "data: "+`{"type":"response.created","response":{"id":"slow"}}`+"\n\n")
@@ -203,22 +206,74 @@ func TestAwaitStreamHeadCommitsAtHoldDeadline(t *testing.T) {
 	cfg.Governance.StreamBootstrapMaxHoldSeconds = 1
 	gw := &gateway.NenyaGateway{Config: cfg, Logger: infra.SetupLogger(false)}
 
+	parent := context.Background()
 	start := time.Now()
-	ha := beginHeadAwait(context.Background(), gw, httpResp.Body, "test-provider")
+	ha := beginHeadAwait(parent, gw, httpResp.Body, "test-provider")
 	defer ha.teardown(nil)
-	replay, verdict := p.awaitStreamHead(context.Background(), gw, ha.stall)
+	_, verdict := p.awaitStreamHead(parent, ha)
 	elapsed := time.Since(start)
 
-	if verdict != headAwaitCommit {
-		t.Fatalf("verdict = %v, want commit at the hold deadline", verdict)
+	if verdict != headAwaitFailover {
+		t.Fatalf("verdict = %v, want failover at the hold deadline (committing would ship a ctx-dead reader)", verdict)
 	}
 	if elapsed >= 3*time.Second {
 		t.Fatalf("await waited %v, want the ~1s hold ceiling", elapsed)
 	}
-	if !strings.Contains(string(replay), "response.created") {
-		t.Fatalf("replay missing the buffered handshake: %q", replay[:min(200, len(replay))])
+}
+
+// TestAwaitStreamHeadZeroIdleTimeoutReadsRaw pins the disabled-stall config
+// (round 2 [H]): stream_idle_timeout_seconds = 0 disables stall detection —
+// the await must read the raw body (newStallReader with timeout 0 would arm
+// an instantly-firing timer and 502 every request).
+func TestAwaitStreamHeadZeroIdleTimeoutReadsRaw(t *testing.T) {
+	p := &Proxy{}
+	cfg := config.Config{}
+	cfg.Governance.StreamIdleTimeoutSeconds = config.PtrTo(0)
+	gw := &gateway.NenyaGateway{Config: cfg, Logger: infra.SetupLogger(false)}
+
+	body := "data: " + `{"type":"response.created","response":{"id":"x"}}` + "\n\n" +
+		"data: " + `{"type":"response.output_text.delta","delta":"ok"}` + "\n\n"
+	ha := beginHeadAwait(context.Background(), gw, io.NopCloser(strings.NewReader(body)), "test-provider")
+	defer ha.teardown(nil)
+	if ha.stall != nil {
+		t.Fatalf("stall reader built for a 0 idle timeout — it would fire immediately")
+	}
+	replay, verdict := p.awaitStreamHead(context.Background(), ha)
+	if verdict != headAwaitCommit {
+		t.Fatalf("verdict = %v, want commit", verdict)
+	}
+	if !strings.Contains(string(replay), `"ok"`) {
+		t.Fatalf("replay missing the output frame: %q", replay)
 	}
 }
+
+// TestAwaitStreamHeadZeroReadCutoff pins the NENYA-332-class guard (round 2):
+// a source returning (0, nil) forever cannot spin the loop unbounded.
+func TestAwaitStreamHeadZeroReadCutoff(t *testing.T) {
+	p := &Proxy{}
+	gw := &gateway.NenyaGateway{Config: config.Config{}, Logger: infra.SetupLogger(false)}
+
+	ha := beginHeadAwait(context.Background(), gw, io.NopCloser(&zeroReadSource{}), "test-provider")
+	defer ha.teardown(nil)
+	done := make(chan headAwaitVerdict, 1)
+	go func() {
+		_, verdict := p.awaitStreamHead(context.Background(), ha)
+		done <- verdict
+	}()
+	select {
+	case v := <-done:
+		if v != headAwaitFailover {
+			t.Fatalf("verdict = %v, want failover at the zero-read cutoff", v)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("awaitStreamHead spun past the zero-read cutoff")
+	}
+}
+
+// zeroReadSource returns (0, nil) forever.
+type zeroReadSource struct{}
+
+func (z *zeroReadSource) Read(p []byte) (int, error) { return 0, nil }
 
 // TestResponsesStreamHeadAwaitReplaysBufferedHead pins byte integrity: a
 // healthy stream commits after its first effective frame and the buffered

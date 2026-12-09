@@ -1439,6 +1439,10 @@ func (m *Metrics) RecordEarlyStreamError(model, provider, outcome string) {
 	if m == nil {
 		return
 	}
+	// NENYA-144 (head-await round 2): the label runs the model guard — the
+	// /v1/responses model string is client-controlled, and a mixed raw/
+	// canonical label space for the same model would split the series.
+	model = m.ModelLabel(model)
 	e := getOrCreateEntry(&m.streamEarlyErrors, map[string]string{
 		"model": model, "provider": provider, "outcome": outcome,
 	})
