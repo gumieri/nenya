@@ -353,9 +353,10 @@ func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context
 	for attempt := 1; ; attempt++ {
 		if resp == nil || resp.Body == nil {
 			// Defensive mirror of the responses-side guard (round 5):
-			// unreachable via http.Client.Do, but the pattern should match.
-			probe.success()
-			return resp, headAwaitCommit, true
+			// unreachable via http.Client.Do, but fail SAFE — handing a
+			// nil resp to the caller would nil-deref at the header copy.
+			probe.failure()
+			return nil, headAwaitFailover, false
 		}
 		ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
 		replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))

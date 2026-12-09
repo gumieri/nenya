@@ -520,4 +520,11 @@ func TestResponsesRefusalLeavesCircuitUntouched(t *testing.T) {
 	if state := p.Gateway().AgentState.CB.State(key); state != resilience.StateClosed {
 		t.Fatalf("circuit state = %v after a refusal-only sequence, want closed (a refusal is not a provider fault)", state)
 	}
+	// Round 5: assert the COUNTER, not just the state — a refusal→failure
+	// mutation charges 3 consecutive failures, below the default threshold
+	// of 5, so the state alone never moves and the pin passed its own
+	// mutation. The counter must stay exactly 0.
+	if n := getFailureCountFromSnapshot(p.Gateway().AgentState.CB.SnapshotDetailed(), key); n != 0 {
+		t.Fatalf("failure_count = %d after a refusal-only sequence, want 0 (NENYA-191: a refusal is not a provider fault)", n)
+	}
 }
