@@ -63,6 +63,7 @@ func passthroughSSEUpstream(t *testing.T, handler func(w http.ResponseWriter, hi
 func TestPassthroughSSEHeadAwaitRecoversErrorHead(t *testing.T) {
 	srv, hits := passthroughSSEUpstream(t, func(w http.ResponseWriter, hits *atomic.Int32) {
 		if hits.Load() == 1 {
+			w.Header().Set("X-Upstream-Marker", "attempt-1")
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, `data: {"type":"error","error":{"type":"upstream_crash","message":"head failure"}}`+"\n\n")
 			return
@@ -99,6 +100,11 @@ func TestPassthroughSSEHeadAwaitRecoversErrorHead(t *testing.T) {
 	if !strings.Contains(out, `"hi"`) {
 		t.Fatalf("healthy stream missing:\n%s", out)
 	}
+	// Attempt 1's headers are not forwarded: CopyHeaders runs after the
+	// guard on the final attempt only.
+	if rec.Header().Get("X-Upstream-Marker") != "" {
+		t.Fatalf("failed attempt's headers leaked onto the committed stream")
+	}
 }
 
 // TestPassthroughSSEHeadAwaitExhaustionSurfacesStructuredError pins the
@@ -124,14 +130,48 @@ func TestPassthroughSSEHeadAwaitExhaustionSurfacesStructuredError(t *testing.T) 
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
 
-	if got := hits.Load(); got < 2 {
-		t.Fatalf("upstream hits = %d, want the retry budget consumed", got)
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("upstream hits = %d, want exactly the outer budget (3)", got)
 	}
 	if rec.Code == http.StatusOK {
 		t.Fatalf("poisoned 200 committed; body:\n%s", rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), "error_kind") {
 		t.Fatalf("status %d without a structured error payload: %s", rec.Code, rec.Body.String())
+	}
+	// Attempt 1's upstream headers must not contaminate the 502.
+	if rec.Header().Get("X-Upstream-Marker") != "" {
+		t.Fatalf("failed attempt's headers leaked onto the 502")
+	}
+}
+
+// TestPassthroughSSEHeadAwaitRefusalExhaustionKind pins the honest error
+// kind on the passthrough route too: refusal exhaustion is policy_refusal.
+func TestPassthroughSSEHeadAwaitRefusalExhaustionKind(t *testing.T) {
+	srv, hits := passthroughSSEUpstream(t, func(w http.ResponseWriter, _ *atomic.Int32) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}`+"\n\n")
+	})
+	provider := &config.Provider{
+		Name:           "anthropic",
+		URL:            srv.URL + "/v1/messages",
+		BaseURL:        srv.URL,
+		APIKey:         "test-key",
+		AuthStyle:      "bearer",
+		TimeoutSeconds: 30,
+	}
+	p := passthroughHeadAwaitProxy(t, map[string]*config.Provider{provider.Name: provider})
+
+	req := httptest.NewRequest(http.MethodPost, "/proxy/anthropic/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer client-token")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("upstream hits = %d, want the full budget", got)
+	}
+	if !strings.Contains(rec.Body.String(), `"error_kind":"policy_refusal"`) {
+		t.Fatalf("status %d body %s, want policy_refusal kind", rec.Code, rec.Body.String())
 	}
 }
 

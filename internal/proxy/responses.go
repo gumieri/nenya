@@ -194,7 +194,10 @@ func (p *Proxy) handleResponses(gw *gateway.NenyaGateway, w http.ResponseWriter,
 
 	if err != nil {
 		ctxLogger.Error("responses upstream request failed", "err", err)
-		writeStructuredError(w, http.StatusBadGateway, infra.ErrorKindNetworkError, "Upstream provider error")
+		// Gateway Hardening II: a head-await exhaustion keeps its verdict's
+		// kind visible — a policy-refusal-exhausted budget is not a network
+		// error (502 either way; the KIND says why).
+		writeStructuredError(w, http.StatusBadGateway, resolveHeadAwaitErrorKind(headAwaitVerdictOf(err)), "Upstream provider error")
 		return
 	}
 	// Counted on round-trip success (matching embeddings/systemone), not at
