@@ -374,20 +374,27 @@ func readUsageFields(usage map[string]interface{}) usageFields {
 	// spellings: the OpenAI chat field (prompt_tokens_details) and the
 	// Responses API field (input_tokens_details — NENYA-337; without it the
 	// cached share was billed at the full input rate and the /statsz hit
-	// rate read a false 1.0). Gateway Hardening II (9cc28690, agent-router
+	// rate read a false ZERO for genuinely cached Responses traffic — the
+	// anthropic branch always derived the miss, so the ratio denominator
+	// was the whole prompt). Gateway Hardening II (9cc28690, agent-router
 	// evidence): the same details objects also carry the CREATION side as
 	// cache_write_tokens — the ASSUMED semantics (documented in
 	// docs/CACHING.md) are that cached_tokens is the READ side excluding
 	// writes, the prompt total already includes both, and the derived miss
 	// below keeps hit + write + miss == prompt. The gains are billing (the
 	// write rate) and the hit-rate denominator. Native flat spellings
-	// (prompt_cache_hit_tokens / cache_creation_tokens) keep precedence:
-	// the details keys fill only the dimensions those left empty. When
-	// NATIVE Anthropic cache fields are present the details keys are
-	// skipped entirely (round 1, probe C): letting the details set the
-	// decomposition flag flipped such shapes from the anthropic fold to
-	// the OpenAI branch, silently dropping the native reads.
-	if f.nativeCacheRead == 0 && f.nativeCacheCreation == 0 {
+	// (prompt_cache_hit_tokens / cache_creation_tokens) and the per-TTL
+	// map keep precedence: the details keys fill only the dimensions those
+	// left empty. When NATIVE Anthropic cache fields are present the
+	// details keys are skipped ENTIRELY — all-or-nothing by design (round
+	// 1, probe C): letting the details set the decomposition flag flipped
+	// such shapes from the anthropic fold to the OpenAI branch, silently
+	// dropping the native reads; per-dimension filling would need a
+	// separate flag-suppression rule, not worth it for a mixed-dialect
+	// shape, so a details-only write alongside native cache fields is
+	// dropped (the anthropic fields own the cache dims there).
+	ttlCreation := f.cacheCreation5m + f.cacheCreation1h
+	if f.nativeCacheRead == 0 && f.nativeCacheCreation == 0 && ttlCreation == 0 {
 		for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
 			details, ok := usage[detailsKey].(map[string]interface{})
 			if !ok {

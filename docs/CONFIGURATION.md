@@ -446,7 +446,7 @@ Every history-mutating stage — TF-IDF truncation, window compaction, tool/thou
 
 A history rewrite invalidates the provider cache from the mutation point to the end of the prompt. At these hit-vs-miss discounts, the token savings from a mid-history compaction can cost more than they save. Before enabling aggressive history mutation on a cache-rich provider:
 
-- Watch the derived `cache_hit_ratio` per model on `/statsz` (numerator/denominator from `nenya_cache_read_tokens_total`, `nenya_cache_miss_tokens_total`, and `nenya_cache_creation_tokens_total`). The ratio is diagnostic only for providers that report misses/creation (DeepSeek, Anthropic); OpenAI-style hit-only usage reads `1.0` regardless, so compare the raw token counters there.
+- Watch the derived `cache_hit_ratio` per model on `/statsz` (numerator/denominator from `nenya_cache_read_tokens_total`, `nenya_cache_miss_tokens_total`, and `nenya_cache_creation_tokens_total`). The ratio is diagnostic only for providers that report misses/creation (DeepSeek, Anthropic); OpenAI-style hit-only usage derives the miss under AUD-28/NENYA-240, so the ratio is the true hit rate there too (compare raw counters only when the upstream reports neither hit nor miss).
 - If the hit ratio falls after enabling a rewrite stage, that stage is paying more cache than it saves.
 - The per-agent [`cache_aware`](#agents) policy (`auto`) skips the history-wide window compaction and the tail TF-IDF prune while the payload fits the hard limit, leaving the cached prefix intact.
 

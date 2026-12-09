@@ -95,7 +95,7 @@ func TestResponsesTransformer_TextDeltas(t *testing.T) {
 	}
 
 	// Completion: finish_reason stop + usage in the chat spelling.
-	completed := `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150,"input_tokens_details":{"cached_tokens":64},"output_tokens_details":{"reasoning_tokens":20}}}}`
+	completed := `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150,"input_tokens_details":{"cached_tokens":64,"cache_write_tokens":12},"output_tokens_details":{"reasoning_tokens":20}}}}`
 	out, consumed = consume(t, tr, ctx, completed)
 	if consumed {
 		t.Fatal("response.completed must emit the finish chunk")
@@ -115,6 +115,11 @@ func TestResponsesTransformer_TextDeltas(t *testing.T) {
 	}
 	if details, _ := usage["prompt_tokens_details"].(map[string]interface{}); details == nil || details["cached_tokens"] != float64(64) {
 		t.Errorf("prompt_tokens_details = %v, want cached_tokens 64", usage["prompt_tokens_details"])
+	}
+	// Gateway Hardening II (9cc28690): the creation side rides the echo so
+	// the client-visible usage keeps the full split.
+	if details, _ := usage["prompt_tokens_details"].(map[string]interface{}); details == nil || details["cache_write_tokens"] != float64(12) {
+		t.Errorf("prompt_tokens_details = %v, want cache_write_tokens 12 riding the echo", usage["prompt_tokens_details"])
 	}
 	if details, _ := usage["completion_tokens_details"].(map[string]interface{}); details == nil || details["reasoning_tokens"] != float64(20) {
 		t.Errorf("completion_tokens_details = %v, want reasoning_tokens 20", usage["completion_tokens_details"])

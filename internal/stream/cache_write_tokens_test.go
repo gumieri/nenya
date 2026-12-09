@@ -36,8 +36,17 @@ func TestPromptTokensDetailsCacheWriteAccepted(t *testing.T) {
 			"input_tokens":         80.0,
 			"input_tokens_details": map[string]interface{}{"cached_tokens": 30.0, "cache_write_tokens": 10.0},
 		})
+		// Prompt must stay the native input (80) — the anthropic fold adds
+		// only NATIVE cache fields, so the details creation never
+		// double-folds; the split sums over the derived miss.
+		if got.Prompt != 80 {
+			t.Fatalf("Prompt = %d, want the native 80 (details creation never double-folds)", got.Prompt)
+		}
 		if got.CacheHit != 30 || got.CacheCreation != 10 {
 			t.Fatalf("got %+v, want Hit 30 / Creation 10 via input_tokens_details", got)
+		}
+		if got.CacheHit+got.CacheMiss+got.CacheCreation != got.Prompt {
+			t.Fatalf("prompt split broken: %d + %d + %d != %d", got.CacheHit, got.CacheMiss, got.CacheCreation, got.Prompt)
 		}
 	})
 	t.Run("write-only details still decompose", func(t *testing.T) {

@@ -234,8 +234,9 @@ its meaning varies by provider:
   `cache_creation_tokens` for new writes; the three sum to the prompt, so the
   ratio is the true hit rate.
 - **OpenAI streaming** supplies only `prompt_tokens_details.cached_tokens` as a
-  hit, with no miss or creation count, so the ratio reads `1.0` for any cached
-  traffic rather than a full hit rate. Gateway Hardening II (9cc28690): an
+  hit; the normalization derives the miss as the uncached remainder
+  (AUD-28/NENYA-240), so the ratio reads the true hit rate whenever any cache
+  dimension is present. Gateway Hardening II (9cc28690): an
   Anthropic-relaying aggregator's details object may also carry
   `cache_write_tokens` (the creation side; `input_tokens_details` accepted
   equally for the Responses spelling) — the write folds into
@@ -247,9 +248,9 @@ its meaning varies by provider:
   the prompt stays right. The details spelling carries no per-TTL breakdown,
   so the TTL-aware freshness window keeps its default for such pairs.
 - **OpenAI non-streaming** reads the same `prompt_tokens_details.cached_tokens`
-  field (fallback in `internal/proxy/usage.go`), so it behaves like the
-  streaming path: `1.0` for any cached traffic, `0` only when the upstream
-  reports neither hit nor miss. Native `cache_read_input_tokens` is also folded
+  field (fallback in `internal/proxy/usage.go`) and behaves like the streaming
+  path under the AUD-28 derivation: the true hit rate, `0` only when the
+  upstream reports neither hit nor miss. Native `cache_read_input_tokens` is also folded
   in when present.
 - **Gemini** native cached-content tokens (`cachedContentTokenCount`) are mapped
   onto `prompt_cache_hit_tokens`, with the uncached remainder
