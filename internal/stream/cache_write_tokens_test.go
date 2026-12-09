@@ -8,8 +8,10 @@ import "testing"
 // side and cache_write_tokens is the CREATION side, with the OpenAI prompt
 // total already including both (the NENYA-167 prompt-split invariant).
 // Pre-fix cache_write_tokens was invisible: warm-prefix writes billed at
-// the full input rate and the NENYA-190 warm-cache tie-break never saw the
-// warmth the upstream reported.
+// the full input rate, and neither the cache-write TTL extension nor the
+// write-side billing ever saw the upstream's report (the read side —
+// cached_tokens — was already accepted under both spellings, so the
+// NENYA-190 tie-break was unaffected).
 
 // TestPromptTokensDetailsCacheWriteAccepted pins the accepted spellings and
 // the split arithmetic.
@@ -84,7 +86,7 @@ func TestPromptTokensDetailsCacheWriteAccepted(t *testing.T) {
 // when NATIVE Anthropic cache fields are present, the details keys are
 // skipped entirely — letting a details-only write set the decomposition
 // flag flipped such shapes from the anthropic fold to the OpenAI branch,
-// silently dropping the native reads (Prompt 170 → 100).
+// silently dropping the native reads (Prompt 270 → 100).
 func TestDetailsKeysYieldToNativeAnthropicFields(t *testing.T) {
 	got := NormalizeUsageTotals(map[string]interface{}{
 		"prompt_tokens":               100.0,
@@ -114,5 +116,32 @@ func TestNativeHitWithDetailsWrite(t *testing.T) {
 	}
 	if got.CacheHit+got.CacheMiss+got.CacheCreation != got.Prompt {
 		t.Fatalf("prompt split broken: %d + %d + %d != %d", got.CacheHit, got.CacheMiss, got.CacheCreation, got.Prompt)
+	}
+}
+
+// TestTTLMapYieldsDetailsWrite pins the ttlCreation gate (round 3): when
+// the per-TTL breakdown is present it OWNS the creation side — a details
+// cache_write_tokens is dropped rather than contradicting the breakdown
+// (which must never exceed the total it decomposes).
+func TestTTLMapYieldsDetailsWrite(t *testing.T) {
+	got := NormalizeUsageTotals(map[string]interface{}{
+		"prompt_tokens":         100.0,
+		"prompt_tokens_details": map[string]interface{}{"cached_tokens": 20.0, "cache_write_tokens": 15.0},
+		"cache_creation": map[string]interface{}{
+			"ephemeral_5m_input_tokens": 40.0,
+			"ephemeral_1h_input_tokens": 10.0,
+		},
+	})
+	if got.CacheCreation5m != 40 || got.CacheCreation1h != 10 {
+		t.Fatalf("TTL breakdown = %d/%d, want 40/10 (the map owns creation)", got.CacheCreation5m, got.CacheCreation1h)
+	}
+	if got.CacheCreation != 0 {
+		t.Fatalf("CacheCreation = %d, want 0 (the details write yields to the TTL map)", got.CacheCreation)
+	}
+	if got.CacheHit != 0 {
+		t.Fatalf("CacheHit = %d, want 0 (the details keys yield ENTIRELY when the TTL map is present — no partial decomposition flag)", got.CacheHit)
+	}
+	if got.Prompt != 100 {
+		t.Fatalf("Prompt = %d, want 100", got.Prompt)
 	}
 }

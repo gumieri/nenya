@@ -236,7 +236,8 @@ its meaning varies by provider:
 - **OpenAI streaming** supplies only `prompt_tokens_details.cached_tokens` as a
   hit; the normalization derives the miss as the uncached remainder
   (AUD-28/NENYA-240), so the ratio reads the true hit rate whenever any cache
-  dimension is present. Gateway Hardening II (9cc28690): an
+  dimension is present, and `0` only when no cache dimension is reported (or
+  traffic is uncached). Gateway Hardening II (9cc28690): an
   Anthropic-relaying aggregator's details object may also carry
   `cache_write_tokens` (the creation side; `input_tokens_details` accepted
   equally for the Responses spelling) — the write folds into
