@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,6 +124,39 @@ func mergeInstructionsMarker(fields map[string]json.RawMessage, marker string) (
 // guarded pipeline when the responses pipeline is enabled (default ON;
 // governance.responses_pipeline.enabled=false restores the raw passthrough
 // copy — the kill switch).
+// dispatchResponsesAttempt performs one /v1/responses upstream attempt:
+// build + dispatch, reject 5xx for the retry budget, and — Gateway
+// Hardening II (e0b02d44) — hold a 200 SSE body at the head before it can
+// reach the relay, so an error payload at the stream head fails the attempt
+// (charging the guilty provider) instead of committing a poisoned 200.
+func (p *Proxy) dispatchResponsesAttempt(gw *gateway.NenyaGateway, ctx context.Context, r *http.Request, targetURL string, bodyBytes []byte, provider *config.Provider, responsesModel string) (*http.Response, error) {
+	req, _, reqErr := p.buildUpstreamRequest(gw, ctx, r.Method, targetURL, bodyBytes, provider.Name, responsesModel, "", "", r.Header)
+	if reqErr != nil {
+		return nil, reqErr
+	}
+	if len(bodyBytes) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	httpResp, fetchErr := gw.ClientForModel(provider.Name, responsesModel).Do(req)
+	if fetchErr != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
+		return nil, fetchErr
+	}
+	if httpResp.StatusCode >= 500 {
+		_ = httpResp.Body.Close()
+		return nil, fmt.Errorf("upstream error: %d", httpResp.StatusCode)
+	}
+	if httpResp.StatusCode == http.StatusOK && isResponsesEventStream(httpResp) {
+		if headErr := p.awaitResponsesStreamHead(gw, ctx, httpResp, responsesModel, provider.Name); headErr != nil {
+			return nil, headErr
+		}
+	}
+	return httpResp, nil
+}
+
 func (p *Proxy) relayResponsesUpstream(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, resp *http.Response, providerName, model, agentName string, canary pipeline.CanarResult, logger *slog.Logger) {
 	if gw.Config.Governance.EffectiveResponsesPipelineEnabled() {
 		p.relayResponsesGuarded(gw, w, r, resp, providerName, model, agentName, canary, logger)

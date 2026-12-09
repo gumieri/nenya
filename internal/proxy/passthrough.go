@@ -19,66 +19,16 @@ import (
 
 func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, keyRef string) {
 	ctxLogger := gw.Logger.With("operation", "passthrough", "api_key", keyRef)
-	segments := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(segments) < 2 {
-		ctxLogger.Warn("invalid path format", "path", r.URL.Path)
-		writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Invalid passthrough path format")
+	provider, providerName, subPath, upstreamURL, herr := resolvePassthroughRequest(gw, w, r)
+	if herr != nil {
 		return
 	}
 
-	providerName := segments[1]
-	if providerName == "" {
-		ctxLogger.Warn("missing provider name", "path", r.URL.Path)
-		writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Missing provider name")
+	bodyBytes, berr := readPassthroughBody(gw, w, r, providerName)
+	if renderBodyReadError(w, berr) {
 		return
 	}
 
-	provider, ok := gw.Providers[providerName]
-	if !ok {
-		ctxLogger.Warn("unknown provider", "provider", providerName)
-		writeStructuredError(w, http.StatusNotFound, infra.ErrorKindModelNotFound, "Unknown provider")
-		return
-	}
-
-	if provider.APIKey == "" && provider.AuthStyle != config.AuthStyleNone {
-		ctxLogger.Warn("provider not configured", "provider", providerName)
-		writeStructuredError(w, http.StatusServiceUnavailable, infra.ErrorKindInternal, "Provider not configured")
-		return
-	}
-
-	if len(segments) < 3 {
-		ctxLogger.Warn("missing endpoint path", "provider", providerName)
-		writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Missing endpoint path")
-		return
-	}
-
-	subPath := path.Join(segments[2:]...)
-	decodedPath, err := url.PathUnescape(subPath)
-	if err != nil {
-		ctxLogger.Warn("path decode failed", "provider", providerName, "path", subPath)
-		writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Invalid path")
-		return
-	}
-	cleanPath := path.Clean(decodedPath)
-	if strings.Contains(cleanPath, "..") || strings.Contains(decodedPath, "..") {
-		ctxLogger.Warn("path traversal attempt", "provider", providerName, "path", subPath)
-		writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Invalid path")
-		return
-	}
-	subPath = cleanPath
-
-	if allowed, rej := gw.RateLimiter.CheckDetailed(provider.Name, provider.BaseURL, 0); !allowed {
-		gw.Metrics.RecordRateLimitRejected(infra.ExtractHost(provider.BaseURL))
-		writeRateLimitRejection(gw.Logger, w, provider.Name, rej)
-		return
-	}
-
-	bodyBytes, herr := readPassthroughBody(gw, w, r, providerName)
-	if renderBodyReadError(w, herr) {
-		return
-	}
-
-	upstreamURL := buildPassthroughURL(provider, subPath, r.URL.RawQuery)
 	ctx, cancel := buildPassthroughContextAndCancel(r.Context(), provider)
 	defer cancel()
 
@@ -106,10 +56,19 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 	gw.Metrics.RecordUpstreamRequest("proxy:"+providerName, "", providerName)
 
 	routing.CopyHeaders(resp.Header, w.Header())
-	w.WriteHeader(resp.StatusCode)
 
 	contentType := resp.Header.Get("Content-Type")
-	if strings.Contains(contentType, "text/event-stream") {
+	isSSE := strings.Contains(contentType, "text/event-stream")
+	if isSSE {
+		resp = p.guardPassthroughHead(gw, w, ctxLogger, ctx, r, resp, provider, providerName, upstreamURL, bodyBytes)
+		if resp == nil {
+			return
+		}
+	}
+
+	w.WriteHeader(resp.StatusCode)
+
+	if isSSE {
 		timeout := resolveStreamIdleTimeout(gw, providerName)
 		p.pipeSSE(pipeSSEOpts{
 			Ctx:                ctx,
@@ -126,13 +85,88 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 	}
 }
 
+// guardPassthroughHead holds the SSE head before the first client write
+// (Gateway Hardening II, e0b02d44): headers are already copied, but
+// WriteHeader and the pipe wait for the await's verdict. An error payload at
+// the stream head re-enters the retry budget (charged to the guilty
+// provider) instead of committing a poisoned 200; budget exhaustion writes
+// the structured 502 itself and returns nil.
+func (p *Proxy) guardPassthroughHead(gw *gateway.NenyaGateway, w http.ResponseWriter, ctxLogger *slog.Logger, ctx context.Context, r *http.Request, resp *http.Response, provider *config.Provider, providerName, upstreamURL string, bodyBytes []byte) *http.Response {
+	maxAttempts := passthroughMaxAttempts(gw, provider)
+	guarded, ok := p.awaitPassthroughStreamHead(gw, ctx, resp, providerName, func() (*http.Response, error) {
+		return p.executePassthroughUpstream(gw, ctx, r, upstreamURL, bodyBytes, provider)
+	}, maxAttempts)
+	if !ok {
+		ctxLogger.Warn("passthrough stream head failed on every attempt",
+			"provider", providerName, "attempts", maxAttempts)
+		writeStructuredError(w, http.StatusBadGateway, infra.ErrorKindNetworkError, "Upstream provider error")
+		return nil
+	}
+	return guarded
+}
+
+// resolvePassthroughRequest validates a /proxy/* request and resolves the
+// dispatch coordinates (validate → resolve: provider lookup, credential
+// presence, endpoint path, traversal safety, rate limit). A non-nil error
+// has ALREADY been rendered to w (writeStructuredError / the rate-limit
+// rejection shape); the caller stops without writing again.
+func resolvePassthroughRequest(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) (*config.Provider, string, string, string, *httpError) {
+	reject := func(code int, kind infra.ErrorKind, message string) (*config.Provider, string, string, string, *httpError) {
+		writeStructuredError(w, code, kind, message)
+		return nil, "", "", "", &httpError{Code: code, Message: message, Kind: kind}
+	}
+	segments := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(segments) < 2 {
+		return reject(http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Invalid passthrough path format")
+	}
+	providerName := segments[1]
+	if providerName == "" {
+		return reject(http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Missing provider name")
+	}
+	provider, ok := gw.Providers[providerName]
+	if !ok {
+		return reject(http.StatusNotFound, infra.ErrorKindModelNotFound, "Unknown provider")
+	}
+	if provider.APIKey == "" && provider.AuthStyle != config.AuthStyleNone {
+		return reject(http.StatusServiceUnavailable, infra.ErrorKindInternal, "Provider not configured")
+	}
+	if len(segments) < 3 {
+		return reject(http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Missing endpoint path")
+	}
+	subPath := path.Join(segments[2:]...)
+	decodedPath, err := url.PathUnescape(subPath)
+	if err != nil {
+		return reject(http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Invalid path")
+	}
+	cleanPath := path.Clean(decodedPath)
+	if strings.Contains(cleanPath, "..") || strings.Contains(decodedPath, "..") {
+		return reject(http.StatusBadRequest, infra.ErrorKindInvalidRequest, "Invalid path")
+	}
+	subPath = cleanPath
+
+	if allowed, rej := gw.RateLimiter.CheckDetailed(provider.Name, provider.BaseURL, 0); !allowed {
+		gw.Metrics.RecordRateLimitRejected(infra.ExtractHost(provider.BaseURL))
+		writeRateLimitRejection(gw.Logger, w, provider.Name, rej)
+		return nil, "", "", "", &httpError{Code: http.StatusTooManyRequests, Message: "rate limited", Kind: infra.ErrorKindRateLimited}
+	}
+	upstreamURL := buildPassthroughURL(provider, subPath, r.URL.RawQuery)
+	return provider, providerName, subPath, upstreamURL, nil
+}
+
 // executePassthroughUpstream performs the retried upstream HTTP round-trip for passthrough.
 func (p *Proxy) executePassthroughUpstream(gw *gateway.NenyaGateway, ctx context.Context, r *http.Request, upstreamURL string, bodyBytes []byte, provider *config.Provider) (*http.Response, error) {
-	maxAttempts := provider.MaxRetryAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = gw.Config.Governance.EffectiveMaxRetryAttempts()
-	}
+	maxAttempts := passthroughMaxAttempts(gw, provider)
 	return p.doUpstreamRoundTrip(ctx, gw, r.Method, upstreamURL, bodyBytes, provider.Name, "", r.Header, r.Header.Get("Content-Type"), maxAttempts)
+}
+
+// passthroughMaxAttempts resolves the passthrough dispatch retry budget
+// (per-provider override, else the governance default) — shared by the
+// round-trip and the Gateway Hardening II head-await loop (e0b02d44).
+func passthroughMaxAttempts(gw *gateway.NenyaGateway, provider *config.Provider) int {
+	if provider.MaxRetryAttempts > 0 {
+		return provider.MaxRetryAttempts
+	}
+	return gw.Config.Governance.EffectiveMaxRetryAttempts()
 }
 
 func readPassthroughBody(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, providerName string) ([]byte, *httpError) {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"path"
@@ -190,26 +189,7 @@ func (p *Proxy) handleResponses(gw *gateway.NenyaGateway, w http.ResponseWriter,
 	ctxLogger := gw.Logger.With("operation", "responses", "provider", provider.Name, "api_key", keyRef)
 
 	resp, err := util.DoWithRetryResp(ctx, maxAttempts, func() (*http.Response, error) {
-		req, _, reqErr := p.buildUpstreamRequest(gw, ctx, r.Method, targetURL, bodyBytes, provider.Name, responsesModel, "", "", r.Header)
-		if reqErr != nil {
-			return nil, reqErr
-		}
-		if len(bodyBytes) > 0 {
-			req.Header.Set("Content-Type", "application/json")
-		}
-
-		httpResp, fetchErr := gw.ClientForModel(provider.Name, responsesModel).Do(req)
-		if fetchErr != nil {
-			if httpResp != nil {
-				_ = httpResp.Body.Close()
-			}
-			return nil, fetchErr
-		}
-		if httpResp.StatusCode >= 500 {
-			_ = httpResp.Body.Close()
-			return nil, fmt.Errorf("upstream error: %d", httpResp.StatusCode)
-		}
-		return httpResp, nil
+		return p.dispatchResponsesAttempt(gw, ctx, r, targetURL, bodyBytes, provider, responsesModel)
 	})
 
 	if err != nil {

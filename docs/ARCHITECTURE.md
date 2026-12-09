@@ -1328,6 +1328,14 @@ The streaming pipeline is built from composable `io.Reader` and `io.Writer` wrap
 
 Buffer pooling via `sync.Pool` (32KB buffers) reduces GC pressure under high concurrency.
 
+### Pre-Commit Head Await on /v1/responses and /proxy/* (Gateway Hardening II)
+
+The chat routes commit the 200 only after the stream head is decidable (NENYA-45 bootstrap / first-event probe). The other streaming dispatch paths committed the 200 the moment upstream headers arrived, so a pre-content failure — most importantly an error payload arriving as the FIRST SSE frame of an otherwise-200 response — reached the client as a poisoned 200. Both routes now await the first effective frame before the first client write (LiteLLM #46493/#51358/#50310 evidence):
+
+- **/v1/responses** (`awaitResponsesStreamHead`, wired inside the `DoWithRetryResp` closure): a 200 SSE body is held at the head before the relay runs; an error head closes the body and fails the attempt, so the route's existing retry budget re-dispatches (charged to the guilty provider via the early-stream-error metric + cooldown/breaker state). On exhaustion the client gets the structured 502 — never a committed 200 carrying the error frame.
+- **/proxy/*** (`awaitPassthroughStreamHead`, between header copy and `WriteHeader`): the same await with its own retry loop over `executePassthroughUpstream` (per-provider `max_retry_attempts`, else the governance default). Non-SSE bodies are untouched.
+- **Verdicts** come from the SHARED bootstrap scanner (`scanBootstrapBuffer`/`classifyBootstrapLine` — the same `stream.HasEffectiveOutput` rules as the chat bootstrap, NENYA-178, so the routes cannot drift): effective output → commit with the buffered bytes replayed ahead of the live stream (`prefixedReadCloser`); error payload → failover attempt (provider-fault charge); policy refusal terminal → failover attempt WITHOUT the charge (NENYA-191 precedent); undetermined at a bound → commit the buffered prefix, exactly the old behavior. Bounds: a fixed 64 KiB budget, `governance.stream_bootstrap_max_hold_seconds`, the dispatch context, and EOF. A clean EOF with no effective output (handshake-only streams, keepalive-only) forwards as before — the always-on empty-stream signal stays with NENYA-160; the head await only owns PRE-CONTENT FAILURES.
+
 ### Policy Refusal Failover (NENYA-191)
 
 A provider can decline generated content without failing: an error payload worded as a content-policy/safeguard rejection, or a stream that terminates cleanly with a refusal-class stop/finish reason (`refusal`, `content_filter`, `safeguard`, `safety`; Gemini `SAFETY`/`PROHIBITED_CONTENT`/`BLOCKLIST`/`SPII`/`IMAGE_SAFETY`/`RECITATION`). Neither is a provider fault, so the phase decides the outcome:
