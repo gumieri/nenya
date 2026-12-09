@@ -1433,8 +1433,11 @@ func (m *Metrics) RecordEmptyStream(model, provider string) {
 // RecordEarlyStreamError increments the counter for error events detected at
 // the head of an upstream SSE stream before any content was delivered.
 // outcome values: "failover", "forwarded_last_target" (first-event probe),
-// "bootstrap_failover", "bootstrap_forwarded" (bootstrap buffer), and
-// "refusal_failover", "refusal_forwarded" (policy refusal, NENYA-191).
+// "bootstrap_failover", "bootstrap_forwarded" (bootstrap buffer),
+// "refusal_failover", "refusal_forwarded" (policy refusal, NENYA-191), and
+// "responses_head_failover", "responses_head_refusal",
+// "passthrough_head_failover", "passthrough_head_refusal" (the /v1/responses
+// and /proxy/* pre-commit head await, Gateway Hardening II e0b02d44).
 func (m *Metrics) RecordEarlyStreamError(model, provider, outcome string) {
 	if m == nil {
 		return

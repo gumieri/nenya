@@ -23,6 +23,7 @@ import (
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/resilience"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/util"
 )
@@ -81,14 +82,13 @@ var headStallTimeout = routing.DefaultAgentCooldownSec * time.Second
 // stall detection disabled (timeout 0, an operator's explicit choice) the
 // await reads the raw body like the sibling pipe paths (pipeSSERaw).
 type headAwait struct {
-	parent context.Context
-	stall  *stallReader // nil when stall detection is disabled
-	raw    io.ReadCloser
+	stall *stallReader // nil when stall detection is disabled
+	raw   io.ReadCloser
 }
 
 // beginHeadAwait builds the attempt's head-phase reader.
 func beginHeadAwait(ctx context.Context, gw *gateway.NenyaGateway, body io.ReadCloser, providerName string) *headAwait {
-	ha := &headAwait{parent: ctx, raw: body}
+	ha := &headAwait{raw: body}
 	if timeout := resolveStreamIdleTimeout(gw, providerName); timeout > 0 {
 		ha.stall = newStallReader(ctx, body, timeout, 0)
 	}
@@ -181,15 +181,18 @@ func (p *Proxy) awaitStreamHead(ctx context.Context, ha *headAwait, maxHold time
 		if readErr != nil {
 			return acc, classifyHeadReadError(ctx, readErr)
 		}
+		// A dead request context commits BEFORE the ceiling check (round 4):
+		// the client is gone — failing over here would charge the provider
+		// for a client cancel.
+		if ctx.Err() != nil {
+			return acc, headAwaitCommit
+		}
 		// maxHold is the chat-bootstrap pattern: an elapsed check BETWEEN
 		// reads. An undecided head past the ceiling abandons the attempt
 		// (data-safe); a decided verdict always wins — a committed stream
 		// is bounded only by the idle stall timeout.
 		if maxHold > 0 && time.Since(start) > maxHold {
 			return acc, headAwaitFailover
-		}
-		if ctx.Err() != nil {
-			return acc, headAwaitCommit
 		}
 	}
 }
@@ -223,34 +226,67 @@ func classifyHeadReadError(ctx context.Context, readErr error) headAwaitVerdict 
 	return headAwaitFailover
 }
 
-// recordHeadAwaitSuccess closes the attempt's circuit entry on a committed
-// stream (round 3): Allow consumes a half-open probe slot and
-// RecordFailure charges faults — without RecordSuccess a recovered
-// provider's circuit would stick HalfOpen forever and refuse every
-// subsequent request.
-func recordHeadAwaitSuccess(gw *gateway.NenyaGateway, coolKey string) {
-	if gw == nil || gw.AgentState == nil {
-		return
-	}
-	gw.AgentState.CB.RecordSuccess(coolKey)
+// cbProbe is one consumed admission slot (round 4): Allow created it, and
+// EXACTLY ONE of success/failure/neutral must resolve it before the attempt
+// ends — an unresolved slot leaks a half-open probe budget and permanently
+// wedges the circuit (denied Allows can never self-heal). Nil probes
+// (breaker-less gateways, or a denial) make every resolution a no-op, so
+// callers can resolve unconditionally.
+type cbProbe struct {
+	cb    *resilience.CircuitBreaker
+	key   string
+	armed bool
 }
 
-// chargeHeadAwaitFailure records a head-await failover: the early-stream
-// error metric (the NENYA-45 family) and, for provider faults, the
-// circuit-breaker/cooldown state of the guilty provider under the
-// route-namespaced key (see headAwaitCBKey). A policy refusal skips the
-// charge (NENYA-191).
-func chargeHeadAwaitFailure(gw *gateway.NenyaGateway, coolKey, model, providerName, outcome string, refusal bool) {
-	if gw == nil {
+// admitCB consults the route's circuit gate. denied=true means the circuit
+// is OPEN (no slot consumed — the caller fails fast); a non-nil probe means
+// a slot IS consumed and must be resolved.
+func admitCB(gw *gateway.NenyaGateway, key string) (probe *cbProbe, denied bool) {
+	if gw == nil || gw.AgentState == nil {
+		return nil, false
+	}
+	if !gw.AgentState.CB.Allow(key) {
+		return nil, true
+	}
+	return &cbProbe{cb: gw.AgentState.CB, key: key, armed: true}, false
+}
+
+// success resolves the slot as a healthy dispatch.
+func (p *cbProbe) success() {
+	if p == nil || !p.armed {
 		return
 	}
-	if gw.Metrics != nil {
-		gw.Metrics.RecordEarlyStreamError(model, providerName, outcome)
-	}
-	if refusal || gw.AgentState == nil {
+	p.armed = false
+	p.cb.RecordSuccess(p.key)
+}
+
+// failure resolves the slot as a provider fault (charged toward the
+// threshold at the head-await cooldown).
+func (p *cbProbe) failure() {
+	if p == nil || !p.armed {
 		return
 	}
-	gw.AgentState.CB.RecordFailure(coolKey, headStallTimeout)
+	p.armed = false
+	p.cb.RecordFailure(p.key, headStallTimeout)
+}
+
+// neutral resolves the slot without a charge: neither success nor fault
+// (policy refusals per NENYA-191, build failures, client-fault 4xx).
+func (p *cbProbe) neutral() {
+	if p == nil || !p.armed {
+		return
+	}
+	p.armed = false
+	p.cb.ReleaseHalfOpen(p.key)
+}
+
+// headEarlyError records the early-stream-error metric for a head verdict
+// (the NENYA-45 family; the model label runs the NENYA-144 guard).
+func headEarlyError(gw *gateway.NenyaGateway, model, providerName, outcome string) {
+	if gw == nil || gw.Metrics == nil {
+		return
+	}
+	gw.Metrics.RecordEarlyStreamError(model, providerName, outcome)
 }
 
 // stallOwnedBody couples the replay prefix with the head stall reader's
@@ -275,25 +311,27 @@ func (s *stallOwnedBody) Close() error {
 // DoWithRetryResp budget retries it); on commit the body replays the
 // buffered head ahead of the live stream through the stall-bounded reader
 // and the attempt's circuit entry records success.
-func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, model, providerName string) error {
+func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, model, providerName string, probe *cbProbe) error {
 	if resp == nil || resp.Body == nil {
+		probe.success() // the dispatch itself completed cleanly
 		return nil
 	}
 	ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
-	coolKey := headAwaitCBKey("responses", providerName)
 	replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))
 	switch verdict {
 	case headAwaitCommit:
 		ha.own(resp, replay)
-		recordHeadAwaitSuccess(gw, coolKey)
+		probe.success()
 		return nil
 	case headAwaitFailover:
 		ha.teardown(resp.Body)
-		chargeHeadAwaitFailure(gw, coolKey, model, providerName, "responses_head_failover", false)
+		probe.failure()
+		headEarlyError(gw, model, providerName, "responses_head_failover")
 		return &headAwaitError{verdict: headAwaitFailover, msg: fmt.Sprintf("responses stream head rejected by %s", providerName)}
 	default:
 		ha.teardown(resp.Body)
-		chargeHeadAwaitFailure(gw, coolKey, model, providerName, "responses_head_refusal", true)
+		probe.neutral() // refusal: neither success nor provider fault (NENYA-191)
+		headEarlyError(gw, model, providerName, "responses_head_refusal")
 		return &headAwaitError{verdict: headAwaitRefused, msg: fmt.Sprintf("responses stream head policy refusal by %s", providerName)}
 	}
 }
@@ -306,23 +344,28 @@ func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.C
 // counts as a fault). Attempts back off with the shared CalculateBackoff
 // schedule (same pacing family as DoWithRetryResp); the dispatch ctx bounds
 // every sleep.
-func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, providerName string, retry func() (*http.Response, error), maxAttempts int) (*http.Response, headAwaitVerdict, bool) {
+// The probe is PER ATTEMPT (round 4): attempt 1's slot is admitted by the
+// caller's gate and passed in; every retry admits its own slot and resolves
+// it on its own outcome — transport failures charge, refusals release,
+// commits (SSE or the degraded non-SSE handback) succeed.
+func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, providerName string, probe *cbProbe, retry func() (*http.Response, error), maxAttempts int) (*http.Response, headAwaitVerdict, bool) {
 	var lastVerdict headAwaitVerdict
-	coolKey := headAwaitCBKey("proxy", providerName)
 	for attempt := 1; ; attempt++ {
 		ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
 		replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))
 		switch verdict {
 		case headAwaitCommit:
 			ha.own(resp, replay)
-			recordHeadAwaitSuccess(gw, coolKey)
+			probe.success()
 			return resp, verdict, true
 		case headAwaitFailover:
 			ha.teardown(resp.Body)
-			chargeHeadAwaitFailure(gw, coolKey, "", providerName, "passthrough_head_failover", false)
+			probe.failure()
+			headEarlyError(gw, "", providerName, "passthrough_head_failover")
 		default:
 			ha.teardown(resp.Body)
-			chargeHeadAwaitFailure(gw, coolKey, "", providerName, "passthrough_head_refusal", true)
+			probe.neutral()
+			headEarlyError(gw, "", providerName, "passthrough_head_refusal")
 		}
 		lastVerdict = verdict
 		if attempt >= maxAttempts {
@@ -333,19 +376,32 @@ func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context
 		case <-ctx.Done():
 			return nil, lastVerdict, false
 		}
-		var err error
-		resp, err = retry()
-		if err != nil || resp == nil {
+		// Retry attempts gate themselves: each dispatch is a fresh slot.
+		var retryProbe *cbProbe
+		retryProbe, denied := admitCB(gw, headAwaitCBKey("proxy", providerName))
+		if denied {
+			return nil, headAwaitFailover, false
+		}
+		// NOTE: assignment (=), not := — a shadowed resp here would leave
+		// the loop head-awaiting the PREVIOUS attempt's closed body.
+		var retryErr error
+		resp, retryErr = retry()
+		if retryErr != nil || resp == nil {
 			// A transport/5xx failure of the retry itself is a provider
-			// fault, never a refusal.
+			// fault, never a refusal — charged (round 4: previously an
+			// uncharged slot leak).
+			retryProbe.failure()
 			return nil, headAwaitFailover, false
 		}
 		if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-			// The retry degraded to a non-SSE response: hand it back for
-			// the caller to re-evaluate the relay path (it takes
-			// writeUpstreamResponse, not the SSE pipe).
+			// The retry degraded to a non-SSE response: resolve the slot
+			// (the upstream answered fine) and hand it back for the caller
+			// to re-evaluate the relay path.
+			retryProbe.success()
 			return resp, headAwaitCommit, true
 		}
+		// SSE retry: its head await resolves retryProbe.
+		probe = retryProbe
 	}
 }
 

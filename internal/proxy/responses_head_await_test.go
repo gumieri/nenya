@@ -14,6 +14,7 @@ import (
 	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/resilience"
 	"github.com/nenya/internal/testutil"
 )
 
@@ -179,10 +180,10 @@ func TestAwaitStreamHeadCommitsAtByteBudget(t *testing.T) {
 }
 
 // TestAwaitStreamHeadFailsOverAtHoldDeadline pins the time bound (unit,
-// round 2): when stream_bootstrap_max_hold_seconds expires with the parent
-// request alive, the attempt FAILOVERS instead of committing — committing
-// would transfer the ctx-dead stall reader into the response body and
-// truncate the stream right after the buffered prefix (round-2 [H]).
+// round 3 semantics): when stream_bootstrap_max_hold_seconds elapses with
+// the head still undecided, the attempt FAILOVERS into the retry budget —
+// an undecided head past the ceiling never commits, and a committed stream
+// is bounded only by the idle stall timeout.
 func TestAwaitStreamHeadFailsOverAtHoldDeadline(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -394,7 +395,13 @@ func TestResponsesCircuitRecoversAfterHalfOpenCommit(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	p := responsesTestProxy(t, upstream.URL, nil)
+	// HalfOpenMaxRequests = 1: the half-open probe budget admits exactly
+	// ONE request — a leaked slot wedges the circuit and the second
+	// request 502s (round 4: the round-3 pin passed its own mutation
+	// because the default budget of 3 absorbed the leak).
+	p := responsesTestProxy(t, upstream.URL, func(c *config.Config) {
+		c.Governance.HalfOpenMaxRequests = 1
+	})
 	key := headAwaitCBKey("responses", "test-provider")
 	p.Gateway().AgentState.CB.ForceOpen(key, 50*time.Millisecond)
 	time.Sleep(120 * time.Millisecond) // cooldown lapses → next Allow is the half-open probe
@@ -409,5 +416,83 @@ func TestResponsesCircuitRecoversAfterHalfOpenCommit(t *testing.T) {
 	}
 	if got := hits.Load(); got != 2 {
 		t.Fatalf("upstream hits = %d, want 2 (both requests served)", got)
+	}
+	if state := p.Gateway().AgentState.CB.State(key); state != resilience.StateClosed {
+		t.Fatalf("circuit state = %v, want closed after the committed probe", state)
+	}
+}
+
+// TestPassthroughDispatchGatedByOpenCircuit pins the initial-dispatch gate
+// on the passthrough route (round 4): an open circuit → ZERO upstream
+// dispatches and a structured 502.
+func TestPassthroughDispatchGatedByOpenCircuit(t *testing.T) {
+	var hits atomic.Int32
+	srv, _ := passthroughSSEUpstream(t, func(w http.ResponseWriter, _ *atomic.Int32) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"type":"message_start"}`+"\n\n")
+	})
+	provider := &config.Provider{
+		Name:           "anthropic",
+		URL:            srv.URL + "/v1/messages",
+		BaseURL:        srv.URL,
+		APIKey:         "test-key",
+		AuthStyle:      "bearer",
+		TimeoutSeconds: 30,
+	}
+	p := passthroughHeadAwaitProxy(t, map[string]*config.Provider{provider.Name: provider})
+	p.Gateway().AgentState.CB.ForceOpen(headAwaitCBKey("proxy", provider.Name), time.Minute)
+
+	req := httptest.NewRequest(http.MethodPost, "/proxy/anthropic/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer client-token")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("upstream hits = %d, want 0 (open circuit fails fast)", got)
+	}
+	if rec.Code == http.StatusOK {
+		t.Fatalf("status = 200 through an open circuit")
+	}
+}
+
+// TestPassthroughNonSSERetryHandback pins the degraded-retry relay path
+// (round 4): an SSE error head followed by a healthy JSON response — the
+// client receives the JSON body via the buffered relay (not the SSE pipe)
+// and the committed attempt resolves the breaker slot.
+func TestPassthroughNonSSERetryHandback(t *testing.T) {
+	srv, hits := passthroughSSEUpstream(t, func(w http.ResponseWriter, hits *atomic.Int32) {
+		if hits.Load() == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, `data: {"type":"error","error":{"type":"overloaded_error"}}`+"\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"ok":true,"answer":"json body"}`)
+	})
+	provider := &config.Provider{
+		Name:           "anthropic",
+		URL:            srv.URL + "/v1/messages",
+		BaseURL:        srv.URL,
+		APIKey:         "test-key",
+		AuthStyle:      "bearer",
+		TimeoutSeconds: 30,
+	}
+	p := passthroughHeadAwaitProxy(t, map[string]*config.Provider{provider.Name: provider})
+
+	req := httptest.NewRequest(http.MethodPost, "/proxy/anthropic/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer client-token")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("upstream hits = %d, want 2", got)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, `"json body"`) || strings.Contains(out, "overloaded_error") {
+		t.Fatalf("handback body wrong:\n%s", out)
 	}
 }

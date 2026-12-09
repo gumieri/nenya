@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -39,12 +38,13 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 		"path", subPath,
 	)
 
-	// Gateway Hardening II (round 3): the head-await circuit gates the
-	// INITIAL dispatch too — an open circuit fails fast with zero upstream
-	// dispatches instead of feeding a poisoned provider one request per
-	// client attempt (Allow consumes a half-open probe slot; the commit
-	// path records success, so a recovered provider re-admits).
-	if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey("proxy", providerName)) {
+	// Gateway Hardening II (round 3, resolution-complete in round 4): the
+	// head-await circuit gates the INITIAL dispatch — an open circuit
+	// fails fast with zero upstream dispatches. The admitted slot is
+	// resolved by the outcome below: transport failure charges, non-SSE
+	// success succeeds, SSE handoff delegates to the head-await verdicts.
+	probe, gated := admitCB(gw, headAwaitCBKey("proxy", providerName))
+	if gated {
 		ctxLogger.Warn("passthrough dispatch gated by open circuit", "provider", providerName)
 		writeStructuredError(w, http.StatusBadGateway, infra.ErrorKindNetworkError, "Upstream provider error")
 		return
@@ -52,6 +52,7 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 
 	resp, err := p.executePassthroughUpstream(gw, ctx, r, upstreamURL, bodyBytes, provider)
 	if err != nil {
+		probe.failure()
 		ctxLogger.Error("upstream request failed", "err", err)
 		writeStructuredError(w, http.StatusBadGateway, infra.ErrorKindNetworkError, "Upstream provider error")
 		return
@@ -65,9 +66,10 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 	contentType := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(contentType, "text/event-stream")
 	if !isSSE {
-		// Non-SSE responses count at round-trip success (the pre-guard
-		// site — round 2: the SSE move-to-commit must not drop JSON/binary
-		// passthrough traffic from the stats).
+		// Non-SSE responses resolve the slot as success and count at
+		// round-trip success — the SSE move-to-commit must not drop
+		// JSON/binary passthrough traffic from the stats.
+		probe.success()
 		gw.Stats.RecordRequest("proxy:"+providerName, 0)
 		gw.Metrics.RecordUpstreamRequest("proxy:"+providerName, "", providerName)
 	}
@@ -76,18 +78,14 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 		// Gateway Hardening II (e0b02d44): hold the SSE head before the
 		// first client write — headers copy AFTER the guard, so a failed
 		// attempt's headers (Set-Cookie, rate-limit CORS surfaces) never
-		// contaminate the retried stream or the structured 502.
+		// contaminate the retried stream or the structured 502. The
+		// admitted slot resolves inside (verdict per attempt; retries
+		// admit their own slots).
 		maxAttempts := passthroughMaxAttempts(gw, provider)
-		guarded := func() (*http.Response, error) {
-			if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey("proxy", providerName)) {
-				// The head-await charges opened this circuit: fail fast
-				// (round 2: the charge must gate, not just count).
-				return nil, fmt.Errorf("circuit open for proxy:%s", providerName)
-			}
-			return p.executePassthroughUpstream(gw, ctx, r, upstreamURL, bodyBytes, provider)
-		}
 		var ok bool
-		resp, lastHeadVerdict, ok = p.awaitPassthroughStreamHead(gw, ctx, resp, providerName, guarded, maxAttempts)
+		resp, lastHeadVerdict, ok = p.awaitPassthroughStreamHead(gw, ctx, resp, providerName, probe, func() (*http.Response, error) {
+			return p.executePassthroughUpstream(gw, ctx, r, upstreamURL, bodyBytes, provider)
+		}, maxAttempts)
 		if !ok {
 			kind := resolveHeadAwaitErrorKind(lastHeadVerdict)
 			ctxLogger.Warn("passthrough stream head failed on every attempt",
