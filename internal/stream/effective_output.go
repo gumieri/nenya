@@ -91,13 +91,21 @@ func anthropicHasOutput(parsed map[string]any, includeReasoning bool) bool {
 			return false
 		}
 		switch bt, _ := block["type"].(string); bt {
-		case "tool_use", "server_tool_use", "mcp_tool_use":
+		case "tool_use", "mcp_tool_use":
 			// A tool block opening carries the call identity the client renders.
 			return true
 		case "tool_search_tool_result":
 			// Gateway Hardening II: the degradation marker chunk is
-			// client-visible content — the first-output clock must run.
+			// client-visible content emitted at block start — the
+			// first-output clock must run.
 			return true
+		case "server_tool_use":
+			// Gateway Hardening II (review round 2): the block start is
+			// consumed — the client-visible marker arrives only at
+			// content_block_stop, after input_json_delta accumulates.
+			// Counting the start here would commit the TTFT/slow-call
+			// clock on an invisible frame.
+			return false
 		case "thinking", "redacted_thinking":
 			return includeReasoning
 		default:

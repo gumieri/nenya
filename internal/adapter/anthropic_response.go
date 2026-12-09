@@ -146,9 +146,10 @@ func (a *AnthropicAdapter) extractContentBlocks(blocks []interface{}, report *Dr
 			// visible marker — surfaced AND reported (NENYA-176
 			// placeholder+record precedent) — instead of a silent drop that
 			// would repeat every turn.
-			marker, kind := deferredToolMarker(bm)
-			textParts = append(textParts, marker)
-			report.Add(kind)
+			if marker, kind := deferredToolMarker(bm); marker != "" {
+				textParts = append(textParts, marker)
+				report.Add(kind)
+			}
 		default:
 			report.Add(untypedBlockKind(bm))
 			slog.Debug("Unknown Anthropic content block type", "type", bType)
@@ -386,7 +387,7 @@ func (a *AnthropicAdapter) reverseConvertMessages(anthropic map[string]interface
 				// System reminders move through the OpenAI pipeline and
 				// back on Anthropic-format egress; preserve blocks
 				// verbatim so cache_control breakpoints are not lost.
-				oMsg["content"] = preserveSystemContent(content)
+				oMsg["content"] = a.preserveSystemContent(content, report)
 			} else {
 				oMsg["content"] = a.contentBlocksToString(content, report)
 				// NENYA-207: the flattening dropped any block-level mark —
@@ -871,14 +872,24 @@ func (a *AnthropicAdapter) extractAssistantContent(content interface{}, report *
 			// Gateway Hardening II (GoModel #1209/#1214): degrade to the
 			// visible marker so the replayed turn keeps its flow against an
 			// OpenAI upstream — surfaced AND reported (NENYA-176).
-			marker, kind := deferredToolMarker(block)
-			textParts = append(textParts, marker)
-			report.Add(kind)
+			appendDeferredMarker(block, &textParts, report)
 		default:
 			report.Add(untypedBlockKind(block))
 		}
 	}
 	return textParts, toolCalls, reasonParts
+}
+
+// appendDeferredMarker appends a deferred-tool degradation marker to a text
+// part slice and records its kind (Gateway Hardening II): extracted so the
+// assistant-content switch stays under the complexity gate.
+func appendDeferredMarker(block map[string]interface{}, textParts *[]string, report *DropReport) {
+	marker, kind := deferredToolMarker(block)
+	if marker == "" {
+		return
+	}
+	*textParts = append(*textParts, marker)
+	report.Add(kind)
 }
 
 func (a *AnthropicAdapter) reverseConvertToolUseBlock(block map[string]interface{}) map[string]interface{} {
@@ -954,6 +965,13 @@ func (a *AnthropicAdapter) reverseConvertToolChoice(tc interface{}, openai map[s
 		switch tcType {
 		case "auto", "required":
 			openai["tool_choice"] = tcType
+		case "any":
+			// Anthropic's "any" (some tool must be called) is OpenAI's
+			// "required". Silently dropping it would release the model
+			// from a forcing constraint the client asked for.
+			openai["tool_choice"] = "required"
+		case "none":
+			openai["tool_choice"] = "none"
 		case "tool":
 			if name, ok := m["name"].(string); ok {
 				openai["tool_choice"] = map[string]interface{}{
@@ -976,14 +994,58 @@ func (a *AnthropicAdapter) reverseConvertToolChoice(tc interface{}, openai map[s
 // breakpoints to mid-conversation system reminders, and flattening them
 // to a string would drop the breakpoint and freeze provider prompt
 // caching at the static prefix. Strings pass through untouched; any
-// other shape falls back to the lossy text extraction.
-func preserveSystemContent(content interface{}) interface{} {
-	switch content.(type) {
-	case string, []interface{}:
-		return content
+// other shape falls back to the lossy text extraction. Gateway Hardening
+// II: server-side tool-search shapes inside preserved blocks degrade to
+// their visible marker even here — replayed history of any turn position
+// keeps its flow (review round 2).
+func (a *AnthropicAdapter) preserveSystemContent(content interface{}, report *DropReport) interface{} {
+	switch c := content.(type) {
+	case string:
+		return c
+	case []interface{}:
+		return a.degradeDeferredBlocks(c, report)
 	default:
 		return ""
 	}
+}
+
+// degradeDeferredBlocks copies a block slice verbatim, substituting the
+// degradation marker for server-side tool-search shapes. Non-deferred
+// blocks keep their exact identity — the caller's verbatim preservation
+// (cache_control breakpoints) is untouched.
+func (a *AnthropicAdapter) degradeDeferredBlocks(blocks []interface{}, report *DropReport) []interface{} {
+	deferred := false
+	for _, blockRaw := range blocks {
+		block, ok := blockRaw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		switch t, _ := block["type"].(string); t {
+		case "server_tool_use", "tool_search_tool_result":
+			deferred = true
+		}
+	}
+	if !deferred {
+		return blocks
+	}
+	out := make([]interface{}, 0, len(blocks))
+	for _, blockRaw := range blocks {
+		block, ok := blockRaw.(map[string]interface{})
+		if !ok {
+			out = append(out, blockRaw)
+			continue
+		}
+		t, _ := block["type"].(string)
+		if t == "server_tool_use" || t == "tool_search_tool_result" {
+			if marker, kind := deferredToolMarker(block); marker != "" {
+				out = append(out, map[string]interface{}{"type": "text", "text": marker})
+				report.Add(kind)
+				continue
+			}
+		}
+		out = append(out, blockRaw)
+	}
+	return out
 }
 
 // hoistedCacheControl preserves a client cache_control breakpoint's PRESENCE
@@ -1067,7 +1129,11 @@ func (a *AnthropicAdapter) stringPartsFromBlocks(blocks []interface{}, report *D
 				parts = append(parts, marker)
 				report.Add(kind)
 			}
+			continue
 		}
+		// Every other block kind has no string representation here:
+		// report rather than skip silently (NENYA-176, review round 2).
+		report.Add(untypedBlockKind(block))
 	}
 	return parts
 }

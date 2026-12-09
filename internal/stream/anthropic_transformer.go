@@ -325,29 +325,50 @@ func (t *AnthropicTransformer) handleDeferredToolBlockStart(index int, block *an
 
 // handleDeferredToolDelta accumulates a server_tool_use input_json_delta
 // into the block; nothing reaches the client until content_block_stop.
+// Accumulation is bounded (deferredInputMaxBytes): a hostile upstream can
+// otherwise stream unlimited delta frames into memory; once the cap is hit
+// the stop marker falls back to the name-only form.
 func (t *AnthropicTransformer) handleDeferredToolDelta(block *anthropicBlock, deltaType string, deltaRaw map[string]interface{}) ([]byte, error) {
 	if deltaType == "input_json_delta" {
-		if partial, ok := deltaRaw["partial_json"].(string); ok {
+		if partial, ok := deltaRaw["partial_json"].(string); ok && block.inputJSON.Len() < deferredInputMaxBytes {
 			block.inputJSON.WriteString(partial)
 		}
 	}
 	return nil, ErrEventConsumed
 }
 
+// deferredInputMaxBytes bounds the accumulated input_json_delta of a
+// server_tool_use block (Gateway Hardening II, review round 2). CompactJSON
+// caps the marker's payload, but the accumulation itself must also be capped:
+// per-frame scanner limits do not bound the stream's total.
+const deferredInputMaxBytes = 64 << 10
+
 // handleDeferredToolStop emits the server_tool_use degradation marker with
 // the compact accumulated input — identical to the buffered marker for the
-// same block. Non-deferred blocks keep the inert stop behavior.
+// same block. Truncated accumulation (cap hit) or invalid partial JSON fails
+// closed to the name-only marker. The blockMap entry is consumed: a repeated
+// stop for the same index cannot re-emit. Non-deferred blocks keep the inert
+// stop behavior.
 func (t *AnthropicTransformer) handleDeferredToolStop(event map[string]interface{}) ([]byte, error) {
-	idx := getFloat64(event, "index")
-	if idx < 0 || idx > math.MaxInt32 {
+	idxRaw, present := event["index"].(float64)
+	if !present || idxRaw < 0 || idxRaw > math.MaxInt32 {
 		return nil, ErrEventConsumed
 	}
-	block, ok := t.blockMap[safeFloatToInt(idx)]
+	index := safeFloatToInt(idxRaw)
+	block, ok := t.blockMap[index]
 	if !ok || block.blockType != "server_tool_use" {
 		return nil, ErrEventConsumed
 	}
+	delete(t.blockMap, index)
+	accumulated := block.inputJSON.String()
+	if len(accumulated) >= deferredInputMaxBytes {
+		// The accumulation hit the cap: the payload is incomplete, and a
+		// compacted fragment would misrepresent the query.
+		return t.marshalChunk(t.makeOpenAIChunk(
+			map[string]interface{}{"content": "[tool search: " + block.toolUseName + "]"}, nil))
+	}
 	marker := "[tool search: " + block.toolUseName + "]"
-	if raw := strings.TrimSpace(block.inputJSON.String()); raw != "" {
+	if raw := strings.TrimSpace(accumulated); raw != "" {
 		var parsed interface{}
 		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
 			if compact := CompactJSON(parsed); compact != "" {

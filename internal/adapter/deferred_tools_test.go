@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nenya/internal/stream"
 )
 
 // Gateway Hardening II (GoModel #1209/#1214 evidence): Anthropic's
@@ -200,5 +202,79 @@ func TestReverseConvertKeepsToolChoicePinningSurvivingTool(t *testing.T) {
 	}
 	if fn, _ := tc["function"].(map[string]interface{})["name"].(string); fn != "Read" {
 		t.Errorf("tool_choice pins %v, want Read", tc)
+	}
+}
+
+// Review round 2 (M2): Anthropic's any/none tool_choice spellings map to
+// their OpenAI equivalents instead of vanishing (releasing the model from
+// a forcing constraint the client asked for).
+func TestReverseConvertToolChoiceAnyAndNone(t *testing.T) {
+	a := &AnthropicAdapter{}
+	cases := []struct {
+		anthropic string
+		want      string
+	}{
+		{"any", "required"},
+		{"none", "none"},
+	}
+	for _, tc := range cases {
+		out := a.convertAnthropicToOpenAIRequest(map[string]interface{}{
+			"model":       "gpt-x",
+			"tool_choice": map[string]interface{}{"type": tc.anthropic},
+		}, nil)
+		got, _ := out["tool_choice"].(string)
+		if got != tc.want {
+			t.Errorf("tool_choice {type:%s} → %q, want %q", tc.anthropic, got, tc.want)
+		}
+	}
+}
+
+// Review round 2 (L6): server-side tool-search shapes inside a preserved
+// system-role block slice degrade to markers even on the verbatim path.
+func TestPreserveSystemContentDegradesDeferredShapes(t *testing.T) {
+	a := &AnthropicAdapter{}
+	report := NewDropReport()
+	content := []interface{}{
+		map[string]interface{}{"type": "text", "text": "reminder", "cache_control": map[string]interface{}{"type": "ephemeral"}},
+		map[string]interface{}{"type": "tool_search_tool_result", "content": []interface{}{
+			map[string]interface{}{"type": "tool_reference", "tool_name": "Read"},
+		}},
+	}
+	out := a.preserveSystemContent(content, report)
+	blocks, ok := out.([]interface{})
+	if !ok {
+		t.Fatalf("preserveSystemContent = %T, want block slice", out)
+	}
+	if len(blocks) != 2 {
+		t.Fatalf("blocks = %d, want 2 (text preserved, deferred degraded)", len(blocks))
+	}
+	first, _ := blocks[0].(map[string]interface{})
+	if _, has := first["cache_control"]; !has {
+		t.Error("non-deferred blocks must keep verbatim identity (cache_control intact)")
+	}
+	second, _ := blocks[1].(map[string]interface{})
+	if second["type"] != "text" || !strings.Contains(second["text"].(string), "[deferred tools: Read]") {
+		t.Errorf("deferred block = %v, want the degradation marker", blocks[1])
+	}
+	if !strings.Contains(strings.Join(report.Kinds(), ","), "tool_search_tool_result") {
+		t.Errorf("kinds = %v, want the degradation recorded", report.Kinds())
+	}
+}
+
+// Review round 2 (L3): one client-controlled tool name cannot inflate the
+// marker — over-long names truncate, and the whole list stays within
+// markerMaxBytes plus the ellipsis.
+func TestBoundedToolListBounds(t *testing.T) {
+	huge := strings.Repeat("n", 5000)
+	list := stream.BoundedToolList([]string{huge})
+	if len(list) > 204 {
+		t.Errorf("single-name list = %d bytes, want bounded", len(list))
+	}
+	many := make([]string, 100)
+	for i := range many {
+		many[i] = strings.Repeat("m", 300)
+	}
+	if got := stream.BoundedToolList(many); len(got) > 204 {
+		t.Errorf("many-name list = %d bytes, want bounded", len(got))
 	}
 }

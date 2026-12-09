@@ -100,3 +100,56 @@ func TestAnthropicTransformerToolSearchResultEmptyContentBareMarker(t *testing.T
 		t.Fatalf("marker chunk = %q, want the bare marker", out)
 	}
 }
+
+// Review round 2 (M1/M-L5): accumulation is capped — an upstream streaming
+// more than deferredInputMaxBytes of partial_json gets the name-only marker
+// (fail closed), and a repeated content_block_stop cannot re-emit.
+func TestAnthropicTransformerServerToolUseAccumulationBounded(t *testing.T) {
+	tr := NewAnthropicTransformer()
+	if out := feedTransformerEvent(t, tr, map[string]interface{}{
+		"type":  "content_block_start",
+		"index": float64(4),
+		"content_block": map[string]interface{}{
+			"type": "server_tool_use",
+			"id":   "srvtoolu_4",
+			"name": "web_search",
+		},
+	}); out != "" {
+		t.Fatalf("start chunk = %q, want consumed", out)
+	}
+	overflow := strings.Repeat("x", deferredInputMaxBytes+1024)
+	if out := feedTransformerEvent(t, tr, map[string]interface{}{
+		"type":  "content_block_delta",
+		"index": float64(4),
+		"delta": map[string]interface{}{"type": "input_json_delta", "partial_json": overflow},
+	}); out != "" {
+		t.Fatalf("delta chunk = %q, want consumed", out)
+	}
+	out := feedTransformerEvent(t, tr, map[string]interface{}{"type": "content_block_stop", "index": float64(4)})
+	if strings.Contains(out, "xxxx") || !strings.Contains(out, "[tool search: web_search]") {
+		t.Fatalf("stop chunk = %q (len %d), want the name-only marker with no overflow payload", out, len(out))
+	}
+
+	// A repeated stop for the same index must not re-emit.
+	if out := feedTransformerEvent(t, tr, map[string]interface{}{"type": "content_block_stop", "index": float64(4)}); out != "" {
+		t.Fatalf("repeat stop chunk = %q, want consumed (no duplicate marker)", out)
+	}
+}
+
+// Review round 2 (L5): a stop whose index is missing or malformed must not
+// fall back to index 0 and emit a phantom marker for block 0.
+func TestAnthropicTransformerServerToolUseStopRequiresIndex(t *testing.T) {
+	tr := NewAnthropicTransformer()
+	feedTransformerEvent(t, tr, map[string]interface{}{
+		"type":  "content_block_start",
+		"index": float64(0),
+		"content_block": map[string]interface{}{
+			"type": "server_tool_use",
+			"id":   "srvtoolu_0",
+			"name": "web_search",
+		},
+	})
+	if out := feedTransformerEvent(t, tr, map[string]interface{}{"type": "content_block_stop"}); out != "" {
+		t.Fatalf("stop without index emitted %q, want consumed", out)
+	}
+}

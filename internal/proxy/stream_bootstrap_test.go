@@ -39,7 +39,11 @@ func TestClassifyBootstrapLine(t *testing.T) {
 		{"anthropic bare block start", `{"type":"content_block_start"}`, bootstrapUndetermined},
 		{"anthropic text block start", `{"type":"content_block_start","content_block":{"type":"text","text":"ok"}}`, bootstrapOutput},
 		{"anthropic tool block start", `{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"f"}}`, bootstrapOutput},
-		{"anthropic server tool block start", `{"type":"content_block_start","content_block":{"type":"server_tool_use","id":"s1"}}`, bootstrapOutput},
+		// Gateway Hardening II (review round 2): a server_tool_use opening is
+		// consumed — the visible degradation marker arrives at block stop;
+		// not output until then (matches the shared classifier).
+		{"anthropic server tool block start", `{"type":"content_block_start","content_block":{"type":"server_tool_use","id":"s1"}}`, bootstrapUndetermined},
+		{"anthropic tool search result start", `{"type":"content_block_start","content_block":{"type":"tool_search_tool_result","content":[{"type":"tool_reference","tool_name":"Read"}]}}`, bootstrapOutput},
 		{"gemini executable code part", `{"candidates":[{"content":{"parts":[{"executableCode":{"language":"PYTHON"}}]}}]}`, bootstrapOutput},
 		{"gemini code execution result part", `{"candidates":[{"content":{"parts":[{"codeExecutionResult":{"outcome":"OK"}}]}}]}`, bootstrapOutput},
 		{"gemini file data part", `{"candidates":[{"content":{"parts":[{"fileData":{"mimeType":"image/png"}}]}}]}`, bootstrapOutput},

@@ -107,7 +107,9 @@ func ToolReferenceNames(content interface{}) []string {
 
 // CompactJSON renders a value as compact JSON, rune-safe under the byte
 // cap (Gateway Hardening II): degradation markers embed provider-controlled
-// payloads, and a mid-rune cut would coerce to U+FFFD at marshal.
+// payloads, and a mid-rune cut would coerce to U+FFFD at marshal. The back-off
+// also skips a trailing partial \uXXXX escape (review round 2) so a truncated
+// escape never reaches the client marker.
 func CompactJSON(v interface{}) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -118,10 +120,31 @@ func CompactJSON(v interface{}) string {
 		return s
 	}
 	out := s[:markerMaxBytes]
-	for len(out) > 0 && !utf8.ValidString(out) {
+	for len(out) > 0 && (!utf8.ValidString(out) || endsInPartialEscape(out)) {
 		out = out[:len(out)-1]
 	}
 	return out + "..."
+}
+
+// endsInPartialEscape reports whether s ends inside a \uXXXX escape (an
+// incomplete ASCII suffix a byte cut can leave behind).
+func endsInPartialEscape(s string) bool {
+	const escLen = 6 // \uXXXX
+	if len(s) < escLen {
+		return false
+	}
+	tail := s[len(s)-escLen:]
+	if tail[0] != '\\' || tail[1] != 'u' {
+		return false
+	}
+	for i := 2; i < escLen; i++ {
+		c := tail[i]
+		hex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !hex {
+			return false
+		}
+	}
+	return true
 }
 
 // markerMaxBytes bounds a degradation marker's embedded payload.
@@ -131,25 +154,52 @@ const markerMaxBytes = 200
 // before the remainder collapses into an ellipsis.
 const markerMaxTools = 16
 
+// markerMaxNameBytes bounds a single tool name inside a degradation marker;
+// names are client-controlled in replayed history.
+const markerMaxNameBytes = 64
+
+// truncateMarkerName rune-safely caps one tool name at markerMaxNameBytes.
+func truncateMarkerName(name string) string {
+	if len(name) <= markerMaxNameBytes {
+		return name
+	}
+	out := name[:markerMaxNameBytes]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out + "…"
+}
+
 // BoundedToolList renders a tool_reference name list for a degradation
-// marker: at most markerMaxTools names, rune-safe under markerMaxBytes
-// (Gateway Hardening II). Replayed history is client-controlled — the
+// marker: at most markerMaxTools names, each capped at markerMaxNameBytes,
+// the whole list rune-safe within markerMaxBytes including the trailing
+// ellipsis (Gateway Hardening II, review round 2). Replayed history is
+// client-controlled — the
 // marker must not inflate arbitrarily.
 func BoundedToolList(names []string) string {
-	shown := names
+	capped := make([]string, 0, len(names))
 	truncated := false
-	if len(shown) > markerMaxTools {
-		shown = shown[:markerMaxTools]
+	if len(names) > markerMaxTools {
+		names = names[:markerMaxTools]
 		truncated = true
 	}
-	list := strings.Join(shown, ", ")
-	for len(list) > markerMaxBytes && len(shown) > 1 {
-		shown = shown[:len(shown)-1]
-		list = strings.Join(shown, ", ")
+	for _, n := range names {
+		t := truncateMarkerName(n)
+		if t != n {
+			truncated = true
+		}
+		capped = append(capped, t)
+	}
+	ellipsis := ", ..."
+	budget := markerMaxBytes - len(ellipsis)
+	list := strings.Join(capped, ", ")
+	for len(list) > budget && len(capped) > 1 {
+		capped = capped[:len(capped)-1]
+		list = strings.Join(capped, ", ")
 		truncated = true
 	}
 	if truncated {
-		list += ", ..."
+		return list + ellipsis
 	}
 	return list
 }
