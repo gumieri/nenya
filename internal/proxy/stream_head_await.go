@@ -351,6 +351,12 @@ func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.C
 func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, providerName string, probe *cbProbe, retry func() (*http.Response, error), maxAttempts int) (*http.Response, headAwaitVerdict, bool) {
 	var lastVerdict headAwaitVerdict
 	for attempt := 1; ; attempt++ {
+		if resp == nil || resp.Body == nil {
+			// Defensive mirror of the responses-side guard (round 5):
+			// unreachable via http.Client.Do, but the pattern should match.
+			probe.success()
+			return resp, headAwaitCommit, true
+		}
 		ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
 		replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))
 		switch verdict {
@@ -377,7 +383,6 @@ func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context
 			return nil, lastVerdict, false
 		}
 		// Retry attempts gate themselves: each dispatch is a fresh slot.
-		var retryProbe *cbProbe
 		retryProbe, denied := admitCB(gw, headAwaitCBKey("proxy", providerName))
 		if denied {
 			return nil, headAwaitFailover, false

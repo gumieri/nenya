@@ -496,3 +496,28 @@ func TestPassthroughNonSSERetryHandback(t *testing.T) {
 		t.Fatalf("handback body wrong:\n%s", out)
 	}
 }
+
+// TestResponsesRefusalLeavesCircuitUntouched pins the NENYA-191 no-charge
+// invariant (round 5 mutation gap): flipping the refusal resolution to
+// RecordFailure must fail here — a refusal verdict leaves the circuit's
+// failure counters and state exactly as it found them.
+func TestResponsesRefusalLeavesCircuitUntouched(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		responsesSSE(w, responsesEvent("", `{"type":"message_delta","delta":{"stop_reason":"refusal"}}`))
+	}))
+	defer upstream.Close()
+
+	p := responsesTestProxy(t, upstream.URL, nil)
+	key := headAwaitCBKey("responses", "test-provider")
+
+	body := `{"model":"test-agent","input":"hi","stream":true}`
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, testutil.NewTestRequest(t, http.MethodPost, "/v1/responses", body))
+
+	if rec.Code == http.StatusOK {
+		t.Fatalf("a refusal-exhausted budget must not commit (status = 200)")
+	}
+	if state := p.Gateway().AgentState.CB.State(key); state != resilience.StateClosed {
+		t.Fatalf("circuit state = %v after a refusal-only sequence, want closed (a refusal is not a provider fault)", state)
+	}
+}
