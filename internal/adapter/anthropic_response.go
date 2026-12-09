@@ -66,28 +66,27 @@ func untypedBlockKind(block map[string]interface{}) string {
 	return bType
 }
 
-// serverToolUseMarker degrades a server-side tool search action to a
-// visible bracketed marker (Gateway Hardening II, GoModel #1209/#1214):
-// the OpenAI dialect has no block type for it, so the action surfaces as
-// text — preserving the turn's flow rather than a silent drop that would
-// repeat every turn.
-func serverToolUseMarker(block map[string]interface{}) string {
+// deferredToolMarker renders the visible degradation marker for one of the
+// server-side tool-search block shapes and names it for the drop report
+// (Gateway Hardening II, GoModel #1209/#1214): the OpenAI dialect has no
+// block type for Anthropic's server-side tool search, so the action
+// surfaces as text — preserving the turn's flow rather than a silent drop
+// that would repeat every turn.
+func deferredToolMarker(block map[string]interface{}) (marker, kind string) {
+	bType, _ := block["type"].(string)
+	if bType == "tool_search_tool_result" {
+		names := toolReferenceNames(block["content"])
+		if len(names) == 0 {
+			return "[deferred tools]", "tool_search_tool_result"
+		}
+		return "[deferred tools: " + strings.Join(names, ", ") + "]", "tool_search_tool_result"
+	}
 	name, _ := block["name"].(string)
 	input := compactJSONField(block["input"])
 	if input == "" {
-		return "[tool search: " + name + "]"
+		return "[tool search: " + name + "]", "server_tool_use"
 	}
-	return "[tool search: " + name + " " + input + "]"
-}
-
-// toolSearchResultMarker degrades a server-side tool-search result to a
-// visible marker naming the deferred tools the search surfaced.
-func toolSearchResultMarker(block map[string]interface{}) string {
-	names := toolReferenceNames(block["content"])
-	if len(names) == 0 {
-		return "[deferred tools]"
-	}
-	return "[deferred tools: " + strings.Join(names, ", ") + "]"
+	return "[tool search: " + name + " " + input + "]", "server_tool_use"
 }
 
 // toolReferenceNames extracts the tool names from a
@@ -169,17 +168,15 @@ func (a *AnthropicAdapter) extractContentBlocks(blocks []interface{}, report *Dr
 			}
 		case "redacted_thinking":
 			report.Add("redacted_thinking")
-		case "server_tool_use":
+		case "server_tool_use", "tool_search_tool_result":
 			// Gateway Hardening II (GoModel #1209/#1214): Anthropic's
 			// server-side tool search has no OpenAI block type. Degrade to a
 			// visible marker — surfaced AND reported (NENYA-176
 			// placeholder+record precedent) — instead of a silent drop that
 			// would repeat every turn.
-			textParts = append(textParts, serverToolUseMarker(bm))
-			report.Add("server_tool_use")
-		case "tool_search_tool_result":
-			textParts = append(textParts, toolSearchResultMarker(bm))
-			report.Add("tool_search_tool_result")
+			marker, kind := deferredToolMarker(bm)
+			textParts = append(textParts, marker)
+			report.Add(kind)
 		default:
 			report.Add(untypedBlockKind(bm))
 			slog.Debug("Unknown Anthropic content block type", "type", bType)
@@ -851,14 +848,12 @@ func (a *AnthropicAdapter) extractAssistantContent(content interface{}, report *
 			}
 		case "redacted_thinking":
 			report.Add("redacted_thinking")
-		case "server_tool_use":
+		case "server_tool_use", "tool_search_tool_result":
 			// Gateway Hardening II: degrade to the visible marker so the
 			// replayed turn keeps its flow against an OpenAI upstream.
-			textParts = append(textParts, serverToolUseMarker(block))
-			report.Add("server_tool_use")
-		case "tool_search_tool_result":
-			textParts = append(textParts, toolSearchResultMarker(block))
-			report.Add("tool_search_tool_result")
+			marker, kind := deferredToolMarker(block)
+			textParts = append(textParts, marker)
+			report.Add(kind)
 		default:
 			report.Add(untypedBlockKind(block))
 		}

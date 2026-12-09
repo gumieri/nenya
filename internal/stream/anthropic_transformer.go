@@ -198,32 +198,8 @@ func (t *AnthropicTransformer) handleContentBlockStart(event map[string]interfac
 		return nil, ErrEventConsumed
 	case "redacted_thinking":
 		return nil, ErrEventConsumed
-	case "server_tool_use":
-		// Gateway Hardening II (GoModel #1209/#1214): degrade the
-		// server-side search action to a visible marker; the subsequent
-		// input_json_delta stream stays consumed by the delta switch
-		// (server-internal payload).
-		name, _ := blockRaw["name"].(string)
-		return t.marshalChunk(t.makeOpenAIChunk(
-			map[string]interface{}{"content": "[tool search: " + name + "]"}, nil))
-	case "tool_search_tool_result":
-		// Degrade the server-side result to a visible marker naming the
-		// deferred tools the search surfaced.
-		var names []string
-		if refs, ok := blockRaw["content"].([]interface{}); ok {
-			for _, ref := range refs {
-				if m, ok := ref.(map[string]interface{}); ok {
-					if n, ok := m["tool_name"].(string); ok && n != "" {
-						names = append(names, n)
-					}
-				}
-			}
-		}
-		if len(names) == 0 {
-			return nil, ErrEventConsumed
-		}
-		return t.marshalChunk(t.makeOpenAIChunk(
-			map[string]interface{}{"content": "[deferred tools: " + strings.Join(names, ", ") + "]"}, nil))
+	case "server_tool_use", "tool_search_tool_result":
+		return t.handleDeferredToolBlock(blockRaw)
 	case "tool_use":
 		block.toolUseID, _ = blockRaw["id"].(string)
 		block.toolUseName, _ = blockRaw["name"].(string)
@@ -314,6 +290,46 @@ func (t *AnthropicTransformer) handleThinkingDelta(deltaRaw map[string]interface
 	}
 
 	return t.marshalChunk(t.makeOpenAIChunk(payload, nil))
+}
+
+// handleDeferredToolBlock degrades Anthropic's server-side tool-search
+// blocks to visible OpenAI content markers (Gateway Hardening II, GoModel
+// #1209/#1214). server_tool_use names the action; its input_json_delta
+// stream stays consumed by the delta switch (server-internal payload).
+// tool_search_tool_result names the deferred tools the search surfaced.
+func (t *AnthropicTransformer) handleDeferredToolBlock(blockRaw map[string]interface{}) ([]byte, error) {
+	bType, _ := blockRaw["type"].(string)
+	if bType == "tool_search_tool_result" {
+		names := toolReferenceNames(blockRaw["content"])
+		if len(names) == 0 {
+			return nil, ErrEventConsumed
+		}
+		return t.marshalChunk(t.makeOpenAIChunk(
+			map[string]interface{}{"content": "[deferred tools: " + strings.Join(names, ", ") + "]"}, nil))
+	}
+	name, _ := blockRaw["name"].(string)
+	return t.marshalChunk(t.makeOpenAIChunk(
+		map[string]interface{}{"content": "[tool search: " + name + "]"}, nil))
+}
+
+// toolReferenceNames extracts the tool names from a
+// tool_search_tool_result's content array (tool_reference blocks).
+func toolReferenceNames(content interface{}) []string {
+	refs, ok := content.([]interface{})
+	if !ok {
+		return nil
+	}
+	var names []string
+	for _, ref := range refs {
+		m, ok := ref.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if n, ok := m["tool_name"].(string); ok && n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 func (t *AnthropicTransformer) handleToolUseDelta(deltaRaw map[string]interface{}, deltaType string, index int, blocks map[int]*anthropicBlock) ([]byte, error) {
