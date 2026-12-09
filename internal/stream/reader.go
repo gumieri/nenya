@@ -158,6 +158,12 @@ type UsageData struct {
 	// chunk (empty when the provider reports none). Silent-substitution
 	// detection compares it with the routed model (NENYA-173).
 	Model string
+	// CacheCreation5mTokens / CacheCreation1hTokens are the response's
+	// per-TTL cache-write breakdown (state, not delta — copied on every
+	// usage-bearing chunk like Model). Gateway Hardening II: the warmth
+	// tracker resolves the pair's freshness window from the write TTL.
+	CacheCreation5mTokens int
+	CacheCreation1hTokens int
 }
 
 type ContentCallback func(content string)

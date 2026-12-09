@@ -63,6 +63,20 @@ type UsageTotals struct {
 	AmbiguousCacheSemantics bool
 }
 
+// CacheWriteTTLSeconds resolves the longest cache-write TTL in a usage
+// breakdown (Gateway Hardening II): ephemeral_1h writes keep the prefix
+// live an hour, ephemeral_5m five minutes; 0 when no breakdown was
+// reported (the consumer keeps its default freshness window).
+func CacheWriteTTLSeconds(creation5m, creation1h int) int {
+	if creation1h > 0 {
+		return 3600
+	}
+	if creation5m > 0 {
+		return 300
+	}
+	return 0
+}
+
 // UsageMapFromChunk returns the usage object carried by an upstream SSE chunk
 // across every placement Nenya accepts:
 //

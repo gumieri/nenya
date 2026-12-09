@@ -119,15 +119,18 @@ func RecordMCPIterationUsage(h Host, ctx context.Context, gw *gateway.NenyaGatew
 	h.RecordNonStreamingStats(gw, model, totals.Completion, totals.CacheHit, totals.CacheMiss, totals.CacheCreation, totals.Reasoning)
 	h.RecordNonStreamingMetrics(gw, target, agentName, totals.Completion, totals.CacheHit, totals.CacheMiss, totals.CacheCreation, totals.Reasoning)
 	h.RecordCostAndBilling(ctx, gw, target, buf.Model, totals.Prompt, totals.CacheHit, totals.CacheCreation, totals.Completion)
-	// NENYA-190: observe the pair's cache warmth at the same site that sees
-	// the normalized usage, exactly like the buffered chat path
-	// (recordNonStreamingUsage) and the streaming path (recordStreamUsage).
-	// Pre-fix this site skipped it, so NENYA-190's warm-cache reorder
-	// tie-break was blind to every request an MCP-configured agent makes
-	// (AUD-15 / NENYA-259). Prompt is the TOTAL input incl. cached
-	// (NENYA-167); BYOK dispatches stand down (NENYA-195).
+	// NENYA-190 + Gateway Hardening II: observe the pair's cache warmth at
+	// the same site that sees the normalized usage, exactly like the
+	// buffered chat path (recordNonStreamingUsage) and the streaming path
+	// (recordStreamUsage). Pre-fix this site skipped it, so NENYA-190's
+	// warm-cache reorder tie-break was blind to every request an
+	// MCP-configured agent makes (AUD-15 / NENYA-259). Prompt is the TOTAL
+	// input incl. cached (NENYA-167); the per-TTL cache-write breakdown
+	// threads through so a live 1h prefix keeps the pair warm past the
+	// fleet window. BYOK dispatches stand down (NENYA-195).
 	if gw.CacheState != nil && !target.BYOK {
-		gw.CacheState.Record(model, target.Provider, totals.CacheHit, totals.Prompt)
+		gw.CacheState.RecordWarmth(model, target.Provider, totals.CacheHit, totals.Prompt,
+			stream.CacheWriteTTLSeconds(totals.CacheCreation5m, totals.CacheCreation1h))
 	}
 	// The MCP loop replays a buffered response to the client, so the
 	// streaming usage callback never fires: the trace's GenAI-semconv

@@ -746,6 +746,10 @@ func (r *SSETransformingReader) extractUsageFromMap(chunk map[string]interface{}
 		// dead code — only the buffered path ever surfaced it.
 		AmbiguousCacheSemantics: totals.AmbiguousCacheSemantics,
 		Model:                   r.responseModel(chunk),
+		// State, not delta (like Model): the per-TTL breakdown describes
+		// the response's cache writes, not a per-chunk change.
+		CacheCreation5mTokens: totals.CacheCreation5m,
+		CacheCreation1hTokens: totals.CacheCreation1h,
 	})
 }
 

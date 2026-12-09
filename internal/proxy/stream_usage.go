@@ -135,12 +135,15 @@ func recordStreamUsageDimensions(gw *gateway.NenyaGateway, target routing.Upstre
 		gw.Stats.RecordCacheCreation(target.Model, u.CacheCreationTokens)
 		gw.Metrics.RecordCacheCreationTokens(target.Model, agentName, target.Provider, u.CacheCreationTokens)
 	}
-	// NENYA-190: observe the pair's cache warmth at the same site that sees
-	// the normalized usage (Prompt is the TOTAL input incl. cached, NENYA-167).
-	// BYOK dispatches stand down (NENYA-195): the caller's own account warmth
-	// must not feed the shared reorder signal.
+	// NENYA-190 + Gateway Hardening II: observe the pair's cache warmth at
+	// the same site that sees the normalized usage (Prompt is the TOTAL
+	// input incl. cached, NENYA-167), threading the per-TTL cache-write
+	// breakdown so a live 1h prefix keeps the pair warm past the fleet
+	// 10-minute window. BYOK dispatches stand down (NENYA-195): the
+	// caller's own account warmth must not feed the shared reorder signal.
 	if gw.CacheState != nil && !target.BYOK {
-		gw.CacheState.Record(target.Model, target.Provider, u.CacheHitTokens, u.PromptTokens)
+		gw.CacheState.RecordWarmth(target.Model, target.Provider, u.CacheHitTokens, u.PromptTokens,
+			stream.CacheWriteTTLSeconds(u.CacheCreation5mTokens, u.CacheCreation1hTokens))
 	}
 }
 
