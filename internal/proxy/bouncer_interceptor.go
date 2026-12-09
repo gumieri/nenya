@@ -85,6 +85,16 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
 	}
 
+	// Gateway Hardening II (7db825aa round 2): a SYSTEM-CLASS persona as
+	// the last message is not a summarization target — overwriting it
+	// with the engine summary would corrupt it (the same contract as the
+	// post-trim guard). There is no user turn to summarize; the other
+	// interceptors still scanned it.
+	if role, _ := lastMsg["role"].(string); util.IsSystemChatRole(role) {
+		b.logger.Debug("bouncer skipped: last message is system-class (no summarizable user turn)")
+		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
+	}
+
 	var actualHardLimit int
 	if b.gw.Config.Context.HardLimitTokens > 0 {
 		actualHardLimit = b.gw.Config.Context.HardLimitTokens
@@ -94,7 +104,26 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 
 	lastMsg, text, skip := b.trimBeforeEngine(req, lastMsg, text, actualHardLimit)
 	if skip {
-		return &pipeline.InterceptResult{Payload: req.Payload, Skip: true}, nil
+		// Round 4: the trim already mutated the payload, but the post-trim
+		// target is unavailable (a system-class tail or a non-string tail
+		// remains). Under fail-closed that is an enforcement decision —
+		// oversized content must not reach upstream with the engine
+		// unavailable — never a silent skip. Under fail-open the skip
+		// REPORTS the trim (Truncated/Reason) instead of logging nothing.
+		if !b.failOpen {
+			return nil, &pipeline.RejectError{
+				Err:     fmt.Errorf("bouncer post-trim payload has no summarizable message and fail_open is disabled"),
+				Kind:    infra.ErrorKindBouncerError,
+				Message: "request rejected: bouncer post-trim target unavailable (fail_open disabled)",
+			}
+		}
+		b.logger.Warn("post-trim payload has no summarizable message; reporting the trim")
+		return &pipeline.InterceptResult{
+			Payload:   req.Payload,
+			Truncated: true,
+			Reason:    "trim",
+			Skip:      true,
+		}, nil
 	}
 
 	summarized, err := b.summarize(ctx, text, req.Profile.IsIDE)
@@ -193,6 +222,11 @@ func (b *BouncerInterceptor) trimBeforeEngine(req *pipeline.InterceptRequest, la
 	b.gw.Metrics.RecordTokensSaved("trim", saved)
 	m, text, ok := resolvePostTrimMessage(req.Payload)
 	if !ok {
+		// Round 4: the refusal path resolves as an enforcement decision
+		// under fail-closed (the trim already mutated the payload; a
+		// system-class tail leaves nothing to summarize) and as a REPORTED
+		// skip under fail-open — Truncated/Reason carry the trim so it is
+		// never silent.
 		return nil, "", true
 	}
 	return m, text, false

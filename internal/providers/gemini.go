@@ -601,10 +601,10 @@ func demoteGeminiMidSessionSystem(deps *SanitizeDeps, messages []interface{}) bo
 	flushGeminiPending(&pending, &inToolRun, &result, demoted)
 
 	if changed {
+		// len(result) == len(messages) invariant: every message is appended
+		// exactly once (the pending buffer flushes into result before the
+		// loop ends), so no tail cleanup is needed here.
 		copy(messages, result)
-		if tail := len(messages) - len(result); tail > 0 {
-			clear(messages[len(result):]) // nil out drained tail slots
-		}
 		deps.Logger.Debug("demoted mid-session system messages for gemini prefix stability", "count", len(messages)-countGeminiLeadingSystem(result))
 	}
 	return changed

@@ -6,7 +6,7 @@ import (
 )
 
 // Harness envelopes are client-side scaffolding that coding-agent harnesses
-// (OpenCode, Claude Code, Aider) splice into their own system/user messages:
+// (OpenCode, Claude Code, Aider) splice into their own system/developer/user messages:
 // environment dumps, command echoes, and system reminders. Their text is
 // imperative ("NEVER ...", "MUST ...") by design, so the deterministic
 // injection scanner flags it — and the tier-2 classifier then judges harness
@@ -110,8 +110,9 @@ func nextHarnessSpan(text string) (harnessEnvelopeKind, int, bool) {
 func harnessSurface(msg map[string]interface{}) (string, harnessEnvelopeKind, bool) {
 	role, _ := msg["role"].(string)
 	// developer is system-class (7db825aa): a developer-role message that
-	// is entirely well-formed scaffolding gets the same exemption as its
-	// system twin (it hoists into the system prompt identically).
+	// is entirely well-formed scaffolding gets the same injection-action
+	// exemption as its system twin (the exemption suppresses the action;
+	// the system-class hoist policy places the message identically).
 	if role != "system" && role != "developer" && role != "user" {
 		return "", "", false
 	}
