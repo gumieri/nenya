@@ -1355,8 +1355,17 @@ type GovernanceConfig struct {
 	DispatchVerify  *DispatchVerifyConfig  `json:"dispatch_verify,omitempty"`
 	RequestFrame    *RequestFrameConfig    `json:"request_frame,omitempty"`
 	PackageAdvisory *PackageAdvisoryConfig `json:"package_advisory,omitempty"`
-	RatelimitMaxRPM *int                   `json:"ratelimit_max_rpm,omitempty"`
-	RatelimitMaxTPM *int                   `json:"ratelimit_max_tpm,omitempty"`
+	// SummaryValidation validates locally generated summary output (bouncer,
+	// window compaction, context-limit retry) for structural
+	// shape/termination/truncation before it may replace conversation
+	// history (Gateway Hardening II 06d4cf8a): a malformed summary is
+	// retried a bounded number of times and then fails closed at the call
+	// site (bouncer rejects/reports, window falls back to deterministic
+	// truncation, context-limit keeps the upstream error). Default ON with
+	// 2 attempts; the knob exists as a kill switch.
+	SummaryValidation *SummaryValidationConfig `json:"summary_validation,omitempty"`
+	RatelimitMaxRPM   *int                     `json:"ratelimit_max_rpm,omitempty"`
+	RatelimitMaxTPM   *int                     `json:"ratelimit_max_tpm,omitempty"`
 	// MaxConcurrentRequests is the global fallback cap on in-flight requests
 	// per provider+model when the provider config does not set its own limit
 	// (0 or omitted = unlimited).

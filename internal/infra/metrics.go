@@ -93,6 +93,10 @@ type Metrics struct {
 	// action (log|strict|error: strict = summary replaced by truncation,
 	// log/error = summary kept fail-open).
 	summaryGateFallbacks sync.Map
+	// summaryValidation counts engine-summary validation outcomes by site
+	// and outcome (valid | valid_retry | invalid_retry | invalid_terminal;
+	// 06d4cf8a).
+	summaryValidation sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -623,6 +627,8 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Advisory judgment engine-chain call duration in seconds.", &m.judgmentDur)
 	m.writeCounterMap(w, "nenya_summary_gate_fallbacks_total",
 		"Summary-fidelity gate fallbacks by action (strict = summary replaced by truncation; log/error = summary kept fail-open).", &m.summaryGateFallbacks)
+	m.writeCounterMap(w, "nenya_summary_validation_total",
+		"Engine-summary validation outcomes by site and outcome (valid | valid_retry | invalid_retry | invalid_terminal; invalid_terminal = the call site failed closed).", &m.summaryValidation)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -634,6 +640,19 @@ func (m *Metrics) RecordSummaryGateFallback(action string) {
 		return
 	}
 	e := getOrCreateEntry(&m.summaryGateFallbacks, map[string]string{"action": action})
+	e.value.Add(1)
+}
+
+// RecordSummaryValidation records one engine-summary validation outcome
+// (06d4cf8a): valid (first attempt accepted), valid_retry (accepted after a
+// failed attempt), invalid_retry (a failed attempt that will be retried), or
+// invalid_terminal (all attempts invalid — the call site fails closed).
+// Site is the closed set bouncer | window | context_limit. Nil-safe.
+func (m *Metrics) RecordSummaryValidation(site, outcome string) {
+	if m == nil || site == "" || outcome == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.summaryValidation, map[string]string{"site": site, "outcome": outcome})
 	e.value.Add(1)
 }
 

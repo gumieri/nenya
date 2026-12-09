@@ -68,6 +68,9 @@ type WindowDeps struct {
 	// judgment before falling back, and the compacted head is not
 	// stable across those turns (upstream prompt-cache misses).
 	FidelityGateStrict bool
+	// SummaryValidation is the governance policy for engine-summary
+	// validation (06d4cf8a); nil selects the defaults (enabled, 2 attempts).
+	SummaryValidation *config.SummaryValidationConfig
 	// Metrics records gate fallbacks; nil disables those counters.
 	Metrics *infra.Metrics
 }
@@ -325,9 +328,25 @@ func generateEngineSummary(ctx context.Context, deps WindowDeps, windowCfg confi
 		return TruncateHistory(historyText, windowCfg.SummaryMaxRunes), true, nil
 	}
 	agentName := windowAgentName(ref)
-	s, err := CallEngineChain(ctx, deps.ClientFor,
-		ref.ResolvedTargets, deps.Logger, deps.InjectAPIKey,
-		"window", agentName, systemPrompt, historyText)
+	// 06d4cf8a: the engine output is validated (shape/termination/truncation)
+	// with bounded retries before judging/caching/shipping. Any terminal —
+	// validation exhausted or a transport failure the chain already retried
+	// — takes the deterministic-truncation fallback below (fail-closed: the
+	// malformed summary never replaces the history; the fallback is the
+	// client's own text and is never cached, NENYA-219).
+	sv := deps.SummaryValidation
+	s, err := SummarizeValidated(ctx, SummaryEngineCall{
+		Site:           "window",
+		SkipValidation: !sv.EffectiveEnabled(),
+		Attempts:       sv.EffectiveMaxAttempts(),
+		Call: func(ctx context.Context, _ int) (string, error) {
+			return CallEngineChain(ctx, deps.ClientFor,
+				ref.ResolvedTargets, deps.Logger, deps.InjectAPIKey,
+				"window", agentName, systemPrompt, historyText)
+		},
+		Logger:  deps.Logger,
+		Metrics: deps.Metrics,
+	})
 	if err != nil {
 		deps.Logger.Warn("window summarization failed, falling back to truncation", "err", err)
 		return TruncateHistory(historyText, windowCfg.SummaryMaxRunes), true, nil

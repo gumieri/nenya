@@ -1,0 +1,270 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/nenya/config"
+	"github.com/nenya/internal/infra"
+)
+
+// Gateway Hardening II (work item 06d4cf8a): engine summaries are UNVALIDATED
+// model output today. These pins define the shared validator (shape /
+// termination / truncation signals), the bounded-retry wrapper, and the
+// window-site wiring: a malformed summary never replaces history; retries are
+// bounded with a structured terminal; outcomes are counted.
+
+func TestValidateEngineSummaryShapes(t *testing.T) {
+	t.Run("valid prose", func(t *testing.T) {
+		if err := ValidateEngineSummary("The user fixed the login bug. Tests pass."); err != nil {
+			t.Fatalf("valid prose rejected: %v", err)
+		}
+	})
+	t.Run("valid list ending", func(t *testing.T) {
+		if err := ValidateEngineSummary("Work so far:\n- fixed the login bug\n- added tests"); err != nil {
+			t.Fatalf("list-ended summary rejected: %v", err)
+		}
+	})
+	t.Run("valid fenced snippet", func(t *testing.T) {
+		s := "Discussed the parser.\n```go\nfmt.Println(\"hi\")\n```\nNext: benchmarks were run."
+		if err := ValidateEngineSummary(s); err != nil {
+			t.Fatalf("balanced-fence summary rejected: %v", err)
+		}
+	})
+	t.Run("blank is invalid", func(t *testing.T) {
+		var invalid *SummaryInvalid
+		if err := ValidateEngineSummary("   \n\t "); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidBlank {
+			t.Fatalf("err = %v, want blank", err)
+		}
+	})
+	t.Run("unterminated fence is invalid", func(t *testing.T) {
+		s := "Discussed the parser.\n```go\nfmt.Println(\"hi\")"
+		var invalid *SummaryInvalid
+		if err := ValidateEngineSummary(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidUnterminatedFence {
+			t.Fatalf("err = %v, want unterminated_code_fence", err)
+		}
+	})
+	t.Run("fully wrapped output is invalid", func(t *testing.T) {
+		s := "```\nthe whole summary sits inside one fence\n```"
+		var invalid *SummaryInvalid
+		if err := ValidateEngineSummary(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidFullyWrapped {
+			t.Fatalf("err = %v, want fully_fenced", err)
+		}
+	})
+	t.Run("long prose tail without punctuation is invalid", func(t *testing.T) {
+		s := "The session covered the retry loop and the failover ordering in detail, keeping the summary"
+		var invalid *SummaryInvalid
+		if err := ValidateEngineSummary(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidUnterminatedTail {
+			t.Fatalf("err = %v, want unterminated_tail", err)
+		}
+	})
+	t.Run("short unpunctuated tail is style, not truncation", func(t *testing.T) {
+		if err := ValidateEngineSummary("The session covered the retry loop in great detail\nand so forth"); err != nil {
+			t.Fatalf("short unpunctuated tail rejected: %v", err)
+		}
+	})
+}
+
+func TestSummarizeValidatedRetriesUntilValid(t *testing.T) {
+	metrics := infra.NewMetrics()
+	responses := []string{"valid start\n```go\nunclosed", "clean summary."}
+	attempt := 0
+	out, err := SummarizeValidated(context.Background(), SummaryEngineCall{
+		Site:     "bouncer",
+		Attempts: 2,
+		Call: func(context.Context, int) (string, error) {
+			out := responses[attempt]
+			attempt++
+			return out, nil
+		},
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Metrics: metrics,
+	})
+	if err != nil {
+		t.Fatalf("retry should recover a valid summary: %v", err)
+	}
+	if out != "clean summary." {
+		t.Fatalf("out = %q, want the second attempt's valid output", out)
+	}
+	if attempt != 2 {
+		t.Fatalf("engine calls = %d, want 2", attempt)
+	}
+	var buf bytes.Buffer
+	metrics.WritePrometheus(&buf)
+	rendered := buf.String()
+	if !strings.Contains(rendered, `nenya_summary_validation_total{outcome="invalid_retry"`) ||
+		!strings.Contains(rendered, `nenya_summary_validation_total{outcome="valid_retry"`) {
+		t.Fatalf("metric outcomes missing invalid_retry/valid_retry:\n%s", rendered)
+	}
+}
+
+func TestSummarizeValidatedTerminalAfterExhaustion(t *testing.T) {
+	metrics := infra.NewMetrics()
+	calls := 0
+	_, err := SummarizeValidated(context.Background(), SummaryEngineCall{
+		Site:     "window",
+		Attempts: 3,
+		Call: func(context.Context, int) (string, error) {
+			calls++
+			return "```go\nnever closed", nil
+		},
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Metrics: metrics,
+	})
+	var terminal *SummaryValidationError
+	if !errors.As(err, &terminal) {
+		t.Fatalf("err = %v, want *SummaryValidationError", err)
+	}
+	if terminal.Reason != SummaryInvalidUnterminatedFence || terminal.Attempts != 3 || terminal.Site != "window" {
+		t.Fatalf("terminal = %+v, want reason/attempts/site populated", terminal)
+	}
+	if calls != 3 {
+		t.Fatalf("engine calls = %d, want the bounded 3", calls)
+	}
+	var buf bytes.Buffer
+	metrics.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), `nenya_summary_validation_total{outcome="invalid_terminal"`) {
+		t.Fatalf("invalid_terminal outcome not counted:\n%s", buf.String())
+	}
+}
+
+func TestSummarizeValidatedTransportErrorNoRetry(t *testing.T) {
+	calls := 0
+	boom := errors.New("engine chain failed")
+	_, err := SummarizeValidated(context.Background(), SummaryEngineCall{
+		Site:     "bouncer",
+		Attempts: 3,
+		Call: func(context.Context, int) (string, error) {
+			calls++
+			return "", boom
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the transport error passed through", err)
+	}
+	if calls != 1 {
+		t.Fatalf("engine calls = %d, want 1 (transport errors are the chain's own retry domain)", calls)
+	}
+}
+
+func TestSummarizeValidatedDisabledPassthrough(t *testing.T) {
+	calls := 0
+	out, err := SummarizeValidated(context.Background(), SummaryEngineCall{
+		Site:           "bouncer",
+		SkipValidation: true,
+		Attempts:       2,
+		Call: func(context.Context, int) (string, error) {
+			calls++
+			return "```go\nunclosed", nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("disabled validation must pass the output through: %v", err)
+	}
+	if out != "```go\nunclosed" || calls != 1 {
+		t.Fatalf("out=%q calls=%d, want single unvalidated passthrough", out, calls)
+	}
+}
+
+// newScriptedWindowHarness builds a window harness whose engine returns the
+// given responses in order (the last one repeats on further calls).
+func newScriptedWindowHarness(t *testing.T, responses []string) (WindowDeps, config.WindowConfig, *atomicCounter) {
+	t.Helper()
+	var calls atomicCounter
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		n := int(calls.Add(1))
+		if n > len(responses) {
+			n = len(responses)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":` + jsonQuote(responses[n-1]) + `}}]}`))
+	}))
+	t.Cleanup(up.Close)
+
+	provider := &config.Provider{URL: up.URL}
+	deps := WindowDeps{
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Providers:    map[string]*config.Provider{"engine-provider": provider},
+		ClientFor:    func(string) *http.Client { return up.Client() },
+		InjectAPIKey: func(string, http.Header) error { return nil },
+		CountTokens:  func(string) int { return 1 },
+	}
+	cfg := config.WindowConfig{
+		Enabled:         true,
+		Mode:            "summarize",
+		TriggerRatio:    0.1,
+		MaxContext:      100,
+		ActiveMessages:  2,
+		SummaryMaxRunes: 5000,
+		Engine: config.EngineRef{
+			ResolvedTargets: []config.EngineTarget{{Provider: provider}},
+		},
+	}
+	return deps, cfg, &calls
+}
+
+func scriptedHistoryText() string {
+	return "user: summarize the retry loop\nassistant: the loop retries three times then fails over"
+}
+
+// TestWindowEngineSummaryRetryThenValid pins the window site: an invalid
+// first engine output is retried and the VALID output is what compacts the
+// history (the malformed one never replaces it).
+func TestWindowEngineSummaryRetryThenValid(t *testing.T) {
+	deps, cfg, calls := newScriptedWindowHarness(t, []string{"valid start\n```go\nunclosed", "clean window summary."})
+	summary, _, _, engineGenerated, err := generateWindowSummaryTracked(context.Background(), deps, windowSummaryInput{
+		windowCfg:   cfg,
+		historyText: scriptedHistoryText(),
+		summarize:   true,
+		historyLen:  2,
+	})
+	if err != nil {
+		t.Fatalf("generateWindowSummaryTracked: %v", err)
+	}
+	if !engineGenerated {
+		t.Fatalf("a retried-but-valid engine summary must stay engine-generated (not the truncation fallback)")
+	}
+	if summary != "clean window summary." {
+		t.Fatalf("summary = %q, want the valid retry output", summary)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("engine calls = %d, want 2 (one invalid, one valid)", calls.Load())
+	}
+}
+
+// TestWindowEngineSummaryTerminalInvalidFallsBackToTruncation pins the
+// fail-closed swap: when every attempt is invalid, the malformed summary is
+// NEVER swapped in — the deterministic truncation fallback (the client's own
+// history) replaces it.
+func TestWindowEngineSummaryTerminalInvalidFallsBackToTruncation(t *testing.T) {
+	deps, cfg, calls := newScriptedWindowHarness(t, []string{"```go\nnever closed"})
+	history := scriptedHistoryText()
+	summary, _, _, engineGenerated, err := generateWindowSummaryTracked(context.Background(), deps, windowSummaryInput{
+		windowCfg:   cfg,
+		historyText: history,
+		summarize:   true,
+		historyLen:  2,
+	})
+	if err != nil {
+		t.Fatalf("generateWindowSummaryTracked: %v", err)
+	}
+	if engineGenerated {
+		t.Fatalf("a terminal-invalid engine summary must fall back to the deterministic truncation")
+	}
+	if summary != TruncateHistory(history, cfg.SummaryMaxRunes) {
+		t.Fatalf("summary = %q, want the deterministic truncation of the history", summary)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("engine calls = %d, want the bounded 2", calls.Load())
+	}
+}

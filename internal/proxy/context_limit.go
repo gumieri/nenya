@@ -40,13 +40,33 @@ func (p *Proxy) summarizeMessages(ctx context.Context, gw *gateway.NenyaGateway,
 	}
 
 	start := time.Now()
-	summary, err := pipeline.CallEngineChain(
-		ctx, gw.ClientFor,
-		gw.Config.Bouncer.Engine.ResolvedTargets, gw.Logger,
-		func(providerName string, headers http.Header) error {
-			return routing.InjectAPIKeyWithGateway(providerName, gw, headers)
+	// 06d4cf8a: the summary is validated (shape/termination/truncation) with
+	// bounded retries before it may replace the history — a blank or
+	// malformed summary must not swap the conversation for an empty
+	// envelope. Any terminal (validation exhausted, or a transport failure
+	// the chain already retried) fails closed: the caller keeps the
+	// original context-limit error path.
+	sv := gw.Config.Governance.SummaryValidation
+	summary, err := pipeline.SummarizeValidated(ctx, pipeline.SummaryEngineCall{
+		Site:           "context_limit",
+		SkipValidation: !sv.EffectiveEnabled(),
+		Attempts:       sv.EffectiveMaxAttempts(),
+		Call: func(ctx context.Context, _ int) (string, error) {
+			return pipeline.CallEngineChain(
+				ctx, gw.ClientFor,
+				gw.Config.Bouncer.Engine.ResolvedTargets, gw.Logger,
+				func(providerName string, headers http.Header) error {
+					return routing.InjectAPIKeyWithGateway(providerName, gw, headers)
+				},
+				"context_limit_retry", gw.Config.Bouncer.Engine.AgentName, retrySystemPrompt, textForSummary.String())
 		},
-		"context_limit_retry", gw.Config.Bouncer.Engine.AgentName, retrySystemPrompt, textForSummary.String())
+		Logger:  gw.Logger,
+		Metrics: gw.Metrics,
+	})
+	if summary == "" && err == nil {
+		// Belt for the validation-disabled mode: blank output must never swap.
+		err = fmt.Errorf("summarization produced empty output")
+	}
 
 	if gw.Metrics != nil {
 		gw.Metrics.RecordSummarizationDuration(agentName, providerName, modelName, time.Since(start))

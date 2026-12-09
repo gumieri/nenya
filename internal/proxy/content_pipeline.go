@@ -189,6 +189,7 @@ func buildWindowDeps(gw *gateway.NenyaGateway) pipeline.WindowDeps {
 		HeadCache:          gw.WindowHeads,
 		FidelityGate:       gw.WindowFidelityGate,
 		FidelityGateStrict: jc != nil && jc.Action == "strict",
+		SummaryValidation:  gw.Config.Governance.SummaryValidation,
 		Metrics:            gw.Metrics,
 	}
 }

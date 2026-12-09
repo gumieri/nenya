@@ -143,7 +143,7 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 		}, nil
 	}
 
-	summarized, err := b.summarize(ctx, text, req.Profile.IsIDE)
+	summarized, err := b.summarizeValidated(ctx, text, req.Profile.IsIDE)
 	if err == nil {
 		// NENYA-148: the rewrite must not INTRODUCE an action plan the source
 		// text did not have (the signature of a prompt-injected local engine).
@@ -157,7 +157,19 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 		// any trim that already happened (Truncated reports it).
 		reason := "engine_error"
 		logErr := err
-		if err == nil {
+		var terminal *pipeline.SummaryValidationError
+		var validationReason string
+		if errors.As(err, &terminal) {
+			// 06d4cf8a: every bounded attempt produced structurally invalid
+			// output (blank, unterminated fence, fully wrapped, truncated
+			// tail) — the malformed summary never replaces the message.
+			reason = "invalid_summary"
+			validationReason = terminal.Reason
+			if terminal.Reason == pipeline.SummaryInvalidBlank {
+				reason = "empty_engine_output"
+			}
+			logErr = errors.New(reason)
+		} else if err == nil {
 			reason = "empty_engine_output"
 			logErr = nil
 			err = errors.New(reason)
@@ -172,7 +184,11 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 				Message: "request rejected: bouncer engine unavailable (fail_open disabled)",
 			}
 		}
-		b.logger.Warn("engine summarization failed", "err", logErr, "reason", reason)
+		logAttrs := []any{"err", logErr, "reason", reason}
+		if validationReason != "" {
+			logAttrs = append(logAttrs, "validation_reason", validationReason)
+		}
+		b.logger.Warn("engine summarization failed", logAttrs...)
 		return &pipeline.InterceptResult{
 			Payload:   req.Payload,
 			Truncated: true,
@@ -277,6 +293,24 @@ func resolvePostTrimMessage(payload map[string]any) (map[string]any, string, boo
 		return nil, "", false
 	}
 	return m, rawText, true
+}
+
+// summarizeValidated runs the engine chain under the shared summary
+// validation policy (06d4cf8a): bounded retries on structurally invalid
+// output, a structured *SummaryValidationError terminal the caller fails
+// closed on. Transport errors pass through (the chain's own retry domain).
+func (b *BouncerInterceptor) summarizeValidated(ctx context.Context, heavyText string, isIDE bool) (string, error) {
+	sv := b.gw.Config.Governance.SummaryValidation
+	return pipeline.SummarizeValidated(ctx, pipeline.SummaryEngineCall{
+		Site:           "bouncer",
+		SkipValidation: !sv.EffectiveEnabled(),
+		Attempts:       sv.EffectiveMaxAttempts(),
+		Call: func(ctx context.Context, _ int) (string, error) {
+			return b.summarize(ctx, heavyText, isIDE)
+		},
+		Logger:  b.logger,
+		Metrics: b.gw.Metrics,
+	})
 }
 
 func (b *BouncerInterceptor) summarize(ctx context.Context, heavyText string, isIDE bool) (string, error) {
