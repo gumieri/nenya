@@ -169,7 +169,7 @@ func TestAwaitStreamHeadCommitsAtByteBudget(t *testing.T) {
 	ha := beginHeadAwait(context.Background(), gw, io.NopCloser(src), "test-provider")
 	defer ha.teardown(nil)
 
-	replay, verdict := p.awaitStreamHead(context.Background(), ha)
+	replay, verdict := p.awaitStreamHead(context.Background(), ha, 0)
 	if verdict != headAwaitCommit {
 		t.Fatalf("verdict = %v, want commit at the budget", verdict)
 	}
@@ -186,12 +186,24 @@ func TestAwaitStreamHeadCommitsAtByteBudget(t *testing.T) {
 func TestAwaitStreamHeadFailsOverAtHoldDeadline(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "data: "+`{"type":"response.created","response":{"id":"slow"}}`+"\n\n")
-		if f, ok := w.(http.Flusher); ok {
+		f, _ := w.(http.Flusher)
+		if f != nil {
 			f.Flush()
 		}
-		time.Sleep(3 * time.Second) // the next frame arrives after the hold ceiling
-		_, _ = fmt.Fprint(w, "data: "+`{"type":"response.output_text.delta","delta":"late"}`+"\n\n")
+		// Trickle undecided handshake frames forever: the maxHold ceiling
+		// (checked between reads) must abandon the attempt even though the
+		// stream never stalls silent.
+		for i := 0; ; i++ {
+			_, _ = fmt.Fprint(w, "data: "+fmt.Sprintf(`{"type":"response.created","response":{"id":"slow-%d"}}`, i)+"\n\n")
+			if f != nil {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(400 * time.Millisecond):
+			}
+		}
 	}))
 	defer upstream.Close()
 
@@ -210,11 +222,11 @@ func TestAwaitStreamHeadFailsOverAtHoldDeadline(t *testing.T) {
 	start := time.Now()
 	ha := beginHeadAwait(parent, gw, httpResp.Body, "test-provider")
 	defer ha.teardown(nil)
-	_, verdict := p.awaitStreamHead(parent, ha)
+	_, verdict := p.awaitStreamHead(parent, ha, time.Second)
 	elapsed := time.Since(start)
 
 	if verdict != headAwaitFailover {
-		t.Fatalf("verdict = %v, want failover at the hold deadline (committing would ship a ctx-dead reader)", verdict)
+		t.Fatalf("verdict = %v, want failover at the hold ceiling (an undecided head past maxHold abandons the attempt)", verdict)
 	}
 	if elapsed >= 3*time.Second {
 		t.Fatalf("await waited %v, want the ~1s hold ceiling", elapsed)
@@ -238,7 +250,7 @@ func TestAwaitStreamHeadZeroIdleTimeoutReadsRaw(t *testing.T) {
 	if ha.stall != nil {
 		t.Fatalf("stall reader built for a 0 idle timeout — it would fire immediately")
 	}
-	replay, verdict := p.awaitStreamHead(context.Background(), ha)
+	replay, verdict := p.awaitStreamHead(context.Background(), ha, 0)
 	if verdict != headAwaitCommit {
 		t.Fatalf("verdict = %v, want commit", verdict)
 	}
@@ -257,7 +269,7 @@ func TestAwaitStreamHeadZeroReadCutoff(t *testing.T) {
 	defer ha.teardown(nil)
 	done := make(chan headAwaitVerdict, 1)
 	go func() {
-		_, verdict := p.awaitStreamHead(context.Background(), ha)
+		_, verdict := p.awaitStreamHead(context.Background(), ha, 0)
 		done <- verdict
 	}()
 	select {
@@ -303,5 +315,99 @@ func TestResponsesStreamHeadAwaitReplaysBufferedHead(t *testing.T) {
 	done := strings.Index(out, "response.completed")
 	if created < 0 || delta < 0 || done < 0 || created >= delta || delta >= done {
 		t.Fatalf("frame sequence broken (created=%d delta=%d done=%d):\n%s", created, delta, done, out)
+	}
+}
+
+// TestResponsesStreamOutlivesMaxHold pins the round-3 [H] fix at the route
+// level: the maxHold ceiling abandons only UNDECIDED heads — a committed
+// stream keeps flowing past the ceiling (its reader runs on the parent
+// context, bounded only by the idle stall timeout).
+func TestResponsesStreamOutlivesMaxHold(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, responsesEvent("response.created", `{"type":"response.created","response":{"id":"resp_live"}}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(1500 * time.Millisecond) // past a 1s ceiling
+		_, _ = fmt.Fprint(w, responsesEvent("response.output_text.delta", `{"type":"response.output_text.delta","delta":"after ceiling"}`))
+		time.Sleep(200 * time.Millisecond)
+		_, _ = fmt.Fprint(w, responsesEvent("response.output_text.delta", `{"type":"response.output_text.delta","delta":" still flowing"}`))
+	}))
+	defer upstream.Close()
+
+	p := responsesTestProxy(t, upstream.URL, func(c *config.Config) {
+		c.Governance.StreamBootstrapMaxHoldSeconds = 1
+	})
+	body := `{"model":"test-agent","input":"hi","stream":true}`
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, testutil.NewTestRequest(t, http.MethodPost, "/v1/responses", body))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (the verdict was decidable; body: %s)", rec.Code, rec.Body.String())
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "after ceiling") || !strings.Contains(out, "still flowing") {
+		t.Fatalf("committed stream truncated past the maxHold ceiling:\n%s", out)
+	}
+}
+
+// TestResponsesDispatchGatedByOpenCircuit pins the fail-fast gate (round 3):
+// with the head-await circuit forced open, the dispatch fails with ZERO
+// upstream hits — the charge gates, it does not merely count.
+func TestResponsesDispatchGatedByOpenCircuit(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		responsesSSE(w, responsesEvent("response.created", `{"type":"response.created"}`))
+	}))
+	defer upstream.Close()
+
+	p := responsesTestProxy(t, upstream.URL, nil)
+	p.Gateway().AgentState.CB.ForceOpen(headAwaitCBKey("responses", "test-provider"), time.Minute)
+
+	body := `{"model":"test-agent","input":"hi","stream":true}`
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, testutil.NewTestRequest(t, http.MethodPost, "/v1/responses", body))
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("upstream hits = %d, want 0 (open circuit fails fast)", got)
+	}
+	if rec.Code == http.StatusOK {
+		t.Fatalf("status = 200 through an open circuit")
+	}
+}
+
+// TestResponsesCircuitRecoversAfterHalfOpenCommit pins the round-3 [H]
+// pairing fix: Allow consumes a half-open probe slot and the charge opens
+// circuits — without RecordSuccess on commit a RECOVERED provider would
+// stick HalfOpen forever and refuse every subsequent request. After the
+// cooldown lapses, the first request commits through the half-open slot
+// and every later request passes with the circuit closed.
+func TestResponsesCircuitRecoversAfterHalfOpenCommit(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		responsesSSE(w,
+			responsesEvent("response.created", `{"type":"response.created","response":{"id":"resp_ok"}}`),
+			responsesEvent("response.output_text.delta", `{"type":"response.output_text.delta","delta":"healthy"}`))
+	}))
+	defer upstream.Close()
+
+	p := responsesTestProxy(t, upstream.URL, nil)
+	key := headAwaitCBKey("responses", "test-provider")
+	p.Gateway().AgentState.CB.ForceOpen(key, 50*time.Millisecond)
+	time.Sleep(120 * time.Millisecond) // cooldown lapses → next Allow is the half-open probe
+
+	for i := 1; i <= 2; i++ {
+		body := `{"model":"test-agent","input":"hi","stream":true}`
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, testutil.NewTestRequest(t, http.MethodPost, "/v1/responses", body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200 (circuit must close after the half-open commit; body: %s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("upstream hits = %d, want 2 (both requests served)", got)
 	}
 }

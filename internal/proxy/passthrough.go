@@ -39,6 +39,17 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 		"path", subPath,
 	)
 
+	// Gateway Hardening II (round 3): the head-await circuit gates the
+	// INITIAL dispatch too — an open circuit fails fast with zero upstream
+	// dispatches instead of feeding a poisoned provider one request per
+	// client attempt (Allow consumes a half-open probe slot; the commit
+	// path records success, so a recovered provider re-admits).
+	if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey("proxy", providerName)) {
+		ctxLogger.Warn("passthrough dispatch gated by open circuit", "provider", providerName)
+		writeStructuredError(w, http.StatusBadGateway, infra.ErrorKindNetworkError, "Upstream provider error")
+		return
+	}
+
 	resp, err := p.executePassthroughUpstream(gw, ctx, r, upstreamURL, bodyBytes, provider)
 	if err != nil {
 		ctxLogger.Error("upstream request failed", "err", err)
@@ -68,7 +79,7 @@ func (p *Proxy) handlePassthrough(gw *gateway.NenyaGateway, w http.ResponseWrite
 		// contaminate the retried stream or the structured 502.
 		maxAttempts := passthroughMaxAttempts(gw, provider)
 		guarded := func() (*http.Response, error) {
-			if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey(gw, "proxy", providerName, "")) {
+			if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey("proxy", providerName)) {
 				// The head-await charges opened this circuit: fail fast
 				// (round 2: the charge must gate, not just count).
 				return nil, fmt.Errorf("circuit open for proxy:%s", providerName)

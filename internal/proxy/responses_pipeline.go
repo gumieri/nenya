@@ -130,7 +130,7 @@ func mergeInstructionsMarker(fields map[string]json.RawMessage, marker string) (
 // reach the relay, so an error payload at the stream head fails the attempt
 // (charging the guilty provider) instead of committing a poisoned 200.
 func (p *Proxy) dispatchResponsesAttempt(gw *gateway.NenyaGateway, ctx context.Context, r *http.Request, targetURL string, bodyBytes []byte, provider *config.Provider, responsesModel string) (*http.Response, error) {
-	if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey(gw, "responses", provider.Name, responsesModel)) {
+	if gw.AgentState != nil && !gw.AgentState.CB.Allow(headAwaitCBKey("responses", provider.Name)) {
 		// Gateway Hardening II (round 2): the head-await charges opened
 		// this circuit — fail fast instead of feeding a poisoned provider
 		// its full dispatch budget (the charge must gate, not just count).

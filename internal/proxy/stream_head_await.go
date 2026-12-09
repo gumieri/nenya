@@ -42,7 +42,7 @@ const (
 	headAwaitCommit headAwaitVerdict = iota
 	// headAwaitFailover: an error payload arrived before any effective
 	// output, a transport fault aborted the read, or the maxHold ceiling
-	// expired with the parent request alive — the attempt is abandoned and
+	// elapsed with the head still undecided — the attempt is abandoned and
 	// re-enters the retry budget.
 	headAwaitFailover
 	// headAwaitRefused: a policy refusal/safeguard terminal arrived before
@@ -54,19 +54,14 @@ const (
 
 // headAwaitCBKey builds the circuit-breaker key for one of these routes.
 // The leading colon makes the namespace collision-proof against chat keys
-// ("<agent>:<provider>:<model>"): validateAgentNames rejects empty agent
-// names, so a chat CoolKey can never start with ':'. The model field runs
-// the NENYA-144 label guard — the /v1/responses model string is
-// client-controlled and would otherwise decorate the breaker snapshot with
-// attacker-chosen keys.
-func headAwaitCBKey(gw *gateway.NenyaGateway, route, providerName, model string) string {
-	if model != "" && gw != nil && gw.Metrics != nil {
-		model = gw.Metrics.ModelLabel(model)
-	}
-	if model == "" {
-		return ":" + route + ":" + providerName
-	}
-	return ":" + route + ":" + providerName + ":" + model
+// ("<agent>:<provider>:<model>"): agent names can never be empty or contain
+// ':', so a chat CoolKey can never start with ':'. The key is
+// PROVIDER-scoped by design (round 3): embedding the client-controlled
+// model string would let hostile clients churn the global CB registry and
+// evict other routes' protective state, and the head-await breaker judges
+// provider health, not per-model health.
+func headAwaitCBKey(route, providerName string) string {
+	return ":" + route + ":" + providerName
 }
 
 // headStallTimeout is the cooldown duration charged to the guilty provider
@@ -80,34 +75,23 @@ var headStallTimeout = routing.DefaultAgentCooldownSec * time.Second
 // head read runs through a stall reader exactly like the chat bootstrap
 // (NENYA-45 reads through stallR) — a bare body.Read would park the
 // goroutine, the upstream connection and the client request indefinitely on
-// a headers-then-silent upstream, defeating NENYA-155/156. When
-// stream_bootstrap_max_hold_seconds is set, the reader runs under a
-// maxHold-bounded context so the hold ceiling bounds the VERDICT WAIT, not
-// just the checks between reads: expiry abandons the attempt (data-safe
-// failover — nothing was committed), mirroring the chat bootstrap's
-// documented hold-timeout abandon. With stall detection disabled (timeout
-// 0, an operator's explicit choice) the await reads the raw body like the
-// sibling pipe paths (pipeSSERaw).
+// a headers-then-silent upstream, defeating NENYA-155/156. The stall reader
+// runs on the PARENT request context (round 3): a committed stream must
+// outlive any head ceiling, bounded only by the idle stall timeout. With
+// stall detection disabled (timeout 0, an operator's explicit choice) the
+// await reads the raw body like the sibling pipe paths (pipeSSERaw).
 type headAwait struct {
 	parent context.Context
 	stall  *stallReader // nil when stall detection is disabled
 	raw    io.ReadCloser
-	cancel context.CancelFunc // non-nil when the stall ctx is maxHold-bounded
 }
 
 // beginHeadAwait builds the attempt's head-phase reader.
 func beginHeadAwait(ctx context.Context, gw *gateway.NenyaGateway, body io.ReadCloser, providerName string) *headAwait {
 	ha := &headAwait{parent: ctx, raw: body}
-	timeout := resolveStreamIdleTimeout(gw, providerName)
-	if timeout <= 0 {
-		// Stall detection disabled by config: unbounded raw reads, like
-		// pipeSSERaw. maxHold cannot interrupt a raw read mid-call.
-		return ha
+	if timeout := resolveStreamIdleTimeout(gw, providerName); timeout > 0 {
+		ha.stall = newStallReader(ctx, body, timeout, 0)
 	}
-	if s := gw.Config.Governance.StreamBootstrapMaxHoldSeconds; s > 0 {
-		ctx, ha.cancel = context.WithTimeout(ctx, time.Duration(s)*time.Second)
-	}
-	ha.stall = newStallReader(ctx, body, timeout, 0)
 	return ha
 }
 
@@ -119,19 +103,9 @@ func (ha *headAwait) read(p []byte) (int, error) {
 	return ha.raw.Read(p)
 }
 
-// boundedExpired reports whether the maxHold-bounded context expired while
-// the parent request is still alive.
-func (ha *headAwait) boundedExpired() bool {
-	return ha.cancel != nil && ha.stall != nil && ha.stall.ctx.Err() != nil
-}
-
-// teardown releases the attempt on a failover or an abandoned wait: cancel
-// the bounded context, stop the reader goroutine, drain its state, close
-// the body.
+// teardown releases the attempt on a failover or an abandoned wait: stop
+// the reader goroutine, drain its state, close the body.
 func (ha *headAwait) teardown(body io.Closer) {
-	if ha.cancel != nil {
-		ha.cancel()
-	}
 	if ha.stall != nil {
 		ha.stall.Stop()
 		ha.stall.DrainBuffered()
@@ -143,16 +117,14 @@ func (ha *headAwait) teardown(body io.Closer) {
 
 // own hands the attempt's resources to the committed response body: the
 // replay prefix (when non-empty) rides ahead of the still-stall-bounded
-// live stream; closing the body (both routes defer it) cancels the bounded
-// context, stops the reader goroutine, drains its state and closes the
-// underlying body.
+// live stream; closing the body (both routes defer it) stops the reader
+// goroutine, drains its buffered state and closes the underlying body.
 func (ha *headAwait) own(resp *http.Response, replay []byte) {
 	switch {
 	case ha.stall != nil:
 		resp.Body = &stallOwnedBody{
 			prefixedReadCloser: &prefixedReadCloser{prefix: replay, reader: ha.stall},
 			stall:              ha.stall,
-			cancel:             ha.cancel,
 		}
 	case len(replay) > 0:
 		// No stall bound (disabled by config): the raw body under the
@@ -168,18 +140,22 @@ func (ha *headAwait) own(resp *http.Response, replay []byte) {
 // decidable: the first effective frame (stream.HasEffectiveOutput rules via
 // the shared bootstrap scanner, NENYA-178 — the same source of truth as the
 // chat bootstrap so the routes cannot drift), an error payload, a policy
-// refusal terminal, or a bound. Bounds: the byte budget, the
-// maxHold-bounded reader context (expiry = failover, data-safe: nothing was
-// committed), the stall reader's idle timeout, and the body's own EOF. A
-// clean EOF with no decision COMMITS the buffered prefix — an output-less
-// but clean stream forwards exactly as before; a transport fault or a
-// maxHold expiry fails the attempt (retried by the caller's budget). The
-// caller owns the attempt's lifecycle: teardown on failover, own on commit.
-func (p *Proxy) awaitStreamHead(ctx context.Context, ha *headAwait) ([]byte, headAwaitVerdict) {
+// refusal terminal, or a bound. Bounds: the byte budget, the stall reader's
+// idle timeout, and maxHold — an elapsed wall-clock check BETWEEN reads
+// (round 3: the deadline must never ride the reader itself; a committed
+// stream outlives any head ceiling, bounded only by the idle stall
+// timeout). A maxHold expiry with the head still undecided is a data-safe
+// FAILOVER: nothing was committed, the attempt re-enters the retry budget.
+// A clean EOF with no decision COMMITS the buffered prefix — an
+// output-less but clean stream forwards exactly as before; a transport
+// fault fails the attempt. The caller owns the attempt's lifecycle:
+// teardown on failover, own on commit.
+func (p *Proxy) awaitStreamHead(ctx context.Context, ha *headAwait, maxHold time.Duration) ([]byte, headAwaitVerdict) {
 	acc := make([]byte, 0, 4096)
 	scanned := 0
 	buf := make([]byte, 8192)
 	zeroReads := 0
+	start := time.Now()
 	for {
 		n, readErr := ha.read(buf)
 		if n > 0 {
@@ -193,7 +169,6 @@ func (p *Proxy) awaitStreamHead(ctx context.Context, ha *headAwait) ([]byte, hea
 			if len(acc) >= headAwaitBudgetBytes {
 				return acc, headAwaitCommit
 			}
-			continue
 		}
 		if n == 0 && readErr == nil {
 			// NENYA-332 class: a source in OUR stack returning (0, nil)
@@ -204,7 +179,14 @@ func (p *Proxy) awaitStreamHead(ctx context.Context, ha *headAwait) ([]byte, hea
 			}
 		}
 		if readErr != nil {
-			return acc, classifyHeadReadError(ctx, ha, readErr)
+			return acc, classifyHeadReadError(ctx, readErr)
+		}
+		// maxHold is the chat-bootstrap pattern: an elapsed check BETWEEN
+		// reads. An undecided head past the ceiling abandons the attempt
+		// (data-safe); a decided verdict always wins — a committed stream
+		// is bounded only by the idle stall timeout.
+		if maxHold > 0 && time.Since(start) > maxHold {
+			return acc, headAwaitFailover
 		}
 		if ctx.Err() != nil {
 			return acc, headAwaitCommit
@@ -229,16 +211,11 @@ func bootstrapToHeadVerdict(v bootstrapVerdict) headAwaitVerdict {
 // EOF is NOT a failure — the undetermined head forwards as today (the
 // NENYA-160 always-on counter owns the empty-stream signal). A dead REQUEST
 // context commits too: the relay dies on the same dead context, so
-// ownership closes out cleanly either way. A maxHold expiry with the parent
-// still alive is a data-safe FAILOVER (nothing was committed; committing
-// would transfer a ctx-dead reader and truncate the stream right after the
-// prefix). Any other transport fault or stall abort fails the attempt.
-func classifyHeadReadError(ctx context.Context, ha *headAwait, readErr error) headAwaitVerdict {
+// ownership closes out cleanly either way. Any other transport fault or
+// stall abort fails the attempt.
+func classifyHeadReadError(ctx context.Context, readErr error) headAwaitVerdict {
 	if errors.Is(readErr, io.EOF) {
 		return headAwaitCommit
-	}
-	if ha.boundedExpired() && ctx.Err() == nil {
-		return headAwaitFailover
 	}
 	if ctx.Err() != nil {
 		return headAwaitCommit
@@ -246,12 +223,23 @@ func classifyHeadReadError(ctx context.Context, ha *headAwait, readErr error) he
 	return headAwaitFailover
 }
 
+// recordHeadAwaitSuccess closes the attempt's circuit entry on a committed
+// stream (round 3): Allow consumes a half-open probe slot and
+// RecordFailure charges faults — without RecordSuccess a recovered
+// provider's circuit would stick HalfOpen forever and refuse every
+// subsequent request.
+func recordHeadAwaitSuccess(gw *gateway.NenyaGateway, coolKey string) {
+	if gw == nil || gw.AgentState == nil {
+		return
+	}
+	gw.AgentState.CB.RecordSuccess(coolKey)
+}
+
 // chargeHeadAwaitFailure records a head-await failover: the early-stream
 // error metric (the NENYA-45 family) and, for provider faults, the
-// circuit-breaker/cooldown state of the guilty pair under the
-// route-namespaced key (see headAwaitCBKey — a bare UpstreamTarget would
-// silently no-op: RecordFailure ignores empty CoolKeys). A policy refusal
-// skips the charge (NENYA-191).
+// circuit-breaker/cooldown state of the guilty provider under the
+// route-namespaced key (see headAwaitCBKey). A policy refusal skips the
+// charge (NENYA-191).
 func chargeHeadAwaitFailure(gw *gateway.NenyaGateway, coolKey, model, providerName, outcome string, refusal bool) {
 	if gw == nil {
 		return
@@ -266,20 +254,16 @@ func chargeHeadAwaitFailure(gw *gateway.NenyaGateway, coolKey, model, providerNa
 }
 
 // stallOwnedBody couples the replay prefix with the head stall reader's
-// lifecycle: closing the body (both routes defer it) cancels the bounded
-// context, stops the background read goroutine, drains its buffered state
-// and closes the underlying body. Without this the head stall reader's
-// goroutine would live until the request context cancels.
+// lifecycle: closing the body (both routes defer it) stops the background
+// read goroutine, drains its buffered state and closes the underlying
+// body. Without this the head stall reader's goroutine would live until
+// the request context cancels.
 type stallOwnedBody struct {
 	*prefixedReadCloser
-	stall  *stallReader
-	cancel context.CancelFunc // nil without the maxHold ceiling
+	stall *stallReader
 }
 
 func (s *stallOwnedBody) Close() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
 	s.stall.Stop()
 	s.stall.DrainBuffered()
 	return s.prefixedReadCloser.Close()
@@ -289,24 +273,27 @@ func (s *stallOwnedBody) Close() error {
 // SSE body is held at the head before it can reach the relay (and the
 // client). Returns a non-nil error when the attempt failed at the head (the
 // DoWithRetryResp budget retries it); on commit the body replays the
-// buffered head ahead of the live stream through the stall-bounded reader.
+// buffered head ahead of the live stream through the stall-bounded reader
+// and the attempt's circuit entry records success.
 func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, model, providerName string) error {
 	if resp == nil || resp.Body == nil {
 		return nil
 	}
 	ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
-	replay, verdict := p.awaitStreamHead(ctx, ha)
+	coolKey := headAwaitCBKey("responses", providerName)
+	replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))
 	switch verdict {
 	case headAwaitCommit:
 		ha.own(resp, replay)
+		recordHeadAwaitSuccess(gw, coolKey)
 		return nil
 	case headAwaitFailover:
 		ha.teardown(resp.Body)
-		chargeHeadAwaitFailure(gw, headAwaitCBKey(gw, "responses", providerName, model), model, providerName, "responses_head_failover", false)
+		chargeHeadAwaitFailure(gw, coolKey, model, providerName, "responses_head_failover", false)
 		return &headAwaitError{verdict: headAwaitFailover, msg: fmt.Sprintf("responses stream head rejected by %s", providerName)}
 	default:
 		ha.teardown(resp.Body)
-		chargeHeadAwaitFailure(gw, headAwaitCBKey(gw, "responses", providerName, model), model, providerName, "responses_head_refusal", true)
+		chargeHeadAwaitFailure(gw, coolKey, model, providerName, "responses_head_refusal", true)
 		return &headAwaitError{verdict: headAwaitRefused, msg: fmt.Sprintf("responses stream head policy refusal by %s", providerName)}
 	}
 }
@@ -321,19 +308,21 @@ func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.C
 // every sleep.
 func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, providerName string, retry func() (*http.Response, error), maxAttempts int) (*http.Response, headAwaitVerdict, bool) {
 	var lastVerdict headAwaitVerdict
+	coolKey := headAwaitCBKey("proxy", providerName)
 	for attempt := 1; ; attempt++ {
 		ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
-		replay, verdict := p.awaitStreamHead(ctx, ha)
+		replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))
 		switch verdict {
 		case headAwaitCommit:
 			ha.own(resp, replay)
+			recordHeadAwaitSuccess(gw, coolKey)
 			return resp, verdict, true
 		case headAwaitFailover:
 			ha.teardown(resp.Body)
-			chargeHeadAwaitFailure(gw, headAwaitCBKey(gw, "proxy", providerName, ""), "", providerName, "passthrough_head_failover", false)
+			chargeHeadAwaitFailure(gw, coolKey, "", providerName, "passthrough_head_failover", false)
 		default:
 			ha.teardown(resp.Body)
-			chargeHeadAwaitFailure(gw, headAwaitCBKey(gw, "proxy", providerName, ""), "", providerName, "passthrough_head_refusal", true)
+			chargeHeadAwaitFailure(gw, coolKey, "", providerName, "passthrough_head_refusal", true)
 		}
 		lastVerdict = verdict
 		if attempt >= maxAttempts {
@@ -358,6 +347,19 @@ func (p *Proxy) awaitPassthroughStreamHead(gw *gateway.NenyaGateway, ctx context
 			return resp, headAwaitCommit, true
 		}
 	}
+}
+
+// headMaxHold resolves the head-await verdict ceiling
+// (governance.stream_bootstrap_max_hold_seconds; 0 = no ceiling).
+func headMaxHold(gw *gateway.NenyaGateway) time.Duration {
+	if gw == nil {
+		return 0
+	}
+	s := gw.Config.Governance.StreamBootstrapMaxHoldSeconds
+	if s <= 0 {
+		return 0
+	}
+	return time.Duration(s) * time.Second
 }
 
 // resolveHeadAwaitErrorKind picks the structured error kind for an
