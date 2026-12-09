@@ -51,7 +51,11 @@ func TestHasEffectiveOutput(t *testing.T) {
 		{name: "anthropic thinking delta, excluded", payload: `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"t"}}`, want: false},
 		{name: "anthropic thinking delta, included", payload: `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"t"}}`, includeReasoning: true, want: true},
 		{name: "anthropic signature delta", payload: `{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"s"}}`, want: false},
-		{name: "anthropic tool input delta", payload: `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}`, want: true},
+		{name: "anthropic tool input delta", payload: `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}`, want: false},
+		// Gateway Hardening II (review round 3): a server_tool_use's deltas
+		// are server-internal — the clock fires at its stop-time marker, not
+		// on consumed input frames.
+		{name: "anthropic server tool input delta", payload: `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"nenya\"}"}}`, want: false},
 		{name: "anthropic thinking delta spelled with text stays excluded", payload: `{"type":"content_block_delta","delta":{"type":"thinking_delta","text":"reasoning"}}`, want: false},
 		{name: "anthropic content_block_stop", payload: `{"type":"content_block_stop","index":0}`, want: false},
 		{name: "anthropic message_start", payload: `{"type":"message_start","message":{"role":"assistant"}}`, want: false},

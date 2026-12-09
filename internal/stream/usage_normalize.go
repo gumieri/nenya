@@ -108,8 +108,8 @@ func ToolReferenceNames(content interface{}) []string {
 // CompactJSON renders a value as compact JSON, rune-safe under the byte
 // cap (Gateway Hardening II): degradation markers embed provider-controlled
 // payloads, and a mid-rune cut would coerce to U+FFFD at marshal. The back-off
-// also skips a trailing partial \uXXXX escape (review round 2) so a truncated
-// escape never reaches the client marker.
+// also removes a trailing partial \uXXXX escape (review round 2, corrected in
+// round 4) so a cut hex fragment never reaches the client marker.
 func CompactJSON(v interface{}) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -120,31 +120,55 @@ func CompactJSON(v interface{}) string {
 		return s
 	}
 	out := s[:markerMaxBytes]
-	for len(out) > 0 && (!utf8.ValidString(out) || endsInPartialEscape(out)) {
-		out = out[:len(out)-1]
-	}
-	return out + "..."
-}
-
-// endsInPartialEscape reports whether s ends inside a \uXXXX escape (an
-// incomplete ASCII suffix a byte cut can leave behind).
-func endsInPartialEscape(s string) bool {
-	const escLen = 6 // \uXXXX
-	if len(s) < escLen {
-		return false
-	}
-	tail := s[len(s)-escLen:]
-	if tail[0] != '\\' || tail[1] != 'u' {
-		return false
-	}
-	for i := 2; i < escLen; i++ {
-		c := tail[i]
-		hex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-		if !hex {
-			return false
+	for len(out) > 0 {
+		switch trim := trailingMarkerTrim(out); trim {
+		case 0:
+			return out + "..."
+		case len(out):
+			return "..." // everything after the cut is one broken fragment
+		default:
+			out = out[:len(out)-trim]
 		}
 	}
-	return true
+	return "..."
+}
+
+// trailingMarkerTrim returns how many trailing bytes of s form an incomplete
+// fragment a display cut must remove: an incomplete \uXXXX escape (a '\u'
+// whose hex run is shorter than four digits, including a lone trailing
+// backslash) or a partial UTF-8 sequence. Returns 0 when s ends clean.
+// (Review round 4: the round-2 detector only ever matched a COMPLETE escape
+// — the 6-byte window never aligned with a cut fragment — and then trimmed
+// valid text; this scans back to the candidate backslash instead.)
+func trailingMarkerTrim(s string) int {
+	if !utf8.ValidString(s) {
+		return 1
+	}
+	const maxEscape = 6 // \uXXXX
+	start := len(s) - maxEscape
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) || s[i+1] != 'u' {
+			continue
+		}
+		hex := 0
+		for j := i + 2; j < len(s) && isASCIIHex(s[j]); j++ {
+			hex++
+		}
+		if hex < 4 {
+			return len(s) - i
+		}
+		// A complete \uXXXX here is valid text; later backslashes in the
+		// window still get checked by the loop.
+	}
+	return 0
+}
+
+// isASCIIHex reports whether c is a hexadecimal ASCII digit.
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // markerMaxBytes bounds a degradation marker's embedded payload.

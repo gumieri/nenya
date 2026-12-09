@@ -231,14 +231,21 @@ func TestReverseConvertToolChoiceAnyAndNone(t *testing.T) {
 
 // Review round 2 (L6): server-side tool-search shapes inside a preserved
 // system-role block slice degrade to markers even on the verbatim path.
+// Review round 4: a cache_control mark on the degraded block survives the
+// substitution — system-role messages skip the NENYA-207 hoist, so dropping
+// the mark would flip the auto-cache-anchor stand-down (NENYA-185).
 func TestPreserveSystemContentDegradesDeferredShapes(t *testing.T) {
 	a := &AnthropicAdapter{}
 	report := NewDropReport()
 	content := []interface{}{
 		map[string]interface{}{"type": "text", "text": "reminder", "cache_control": map[string]interface{}{"type": "ephemeral"}},
-		map[string]interface{}{"type": "tool_search_tool_result", "content": []interface{}{
-			map[string]interface{}{"type": "tool_reference", "tool_name": "Read"},
-		}},
+		map[string]interface{}{
+			"type":          "tool_search_tool_result",
+			"cache_control": map[string]interface{}{"type": "ephemeral"},
+			"content": []interface{}{
+				map[string]interface{}{"type": "tool_reference", "tool_name": "Read"},
+			},
+		},
 	}
 	out := a.preserveSystemContent(content, report)
 	blocks, ok := out.([]interface{})
@@ -256,14 +263,14 @@ func TestPreserveSystemContentDegradesDeferredShapes(t *testing.T) {
 	if second["type"] != "text" || !strings.Contains(second["text"].(string), "[deferred tools: Read]") {
 		t.Errorf("deferred block = %v, want the degradation marker", blocks[1])
 	}
+	if _, has := second["cache_control"]; !has {
+		t.Error("the degraded block's cache_control must carry onto the marker block (NENYA-185 stand-down)")
+	}
 	if !strings.Contains(strings.Join(report.Kinds(), ","), "tool_search_tool_result") {
 		t.Errorf("kinds = %v, want the degradation recorded", report.Kinds())
 	}
 }
 
-// Review round 2 (L3): one client-controlled tool name cannot inflate the
-// marker — over-long names truncate, and the whole list stays within
-// markerMaxBytes plus the ellipsis.
 func TestBoundedToolListBounds(t *testing.T) {
 	huge := strings.Repeat("n", 5000)
 	list := stream.BoundedToolList([]string{huge})

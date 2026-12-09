@@ -101,6 +101,52 @@ func TestAnthropicTransformerToolSearchResultEmptyContentBareMarker(t *testing.T
 	}
 }
 
+// Review round 4 (L7): the delta-side gate itself is pinned — the cap is
+// exact (writes are sliced to the remaining room), so two half-cap frames
+// fill it and one more must be dropped without growing the accumulator.
+func TestAnthropicTransformerServerToolUseCapBoundary(t *testing.T) {
+	tr := NewAnthropicTransformer()
+	feedTransformerEvent(t, tr, map[string]interface{}{
+		"type":  "content_block_start",
+		"index": float64(5),
+		"content_block": map[string]interface{}{
+			"type": "server_tool_use",
+			"id":   "srvtoolu_5",
+			"name": "web_search",
+		},
+	})
+	half := strings.Repeat("q", deferredInputMaxBytes/2)
+	feedTransformerEvent(t, tr, map[string]interface{}{
+		"type": "content_block_delta", "index": float64(5),
+		"delta": map[string]interface{}{"type": "input_json_delta", "partial_json": half},
+	})
+	feedTransformerEvent(t, tr, map[string]interface{}{
+		"type": "content_block_delta", "index": float64(5),
+		"delta": map[string]interface{}{"type": "input_json_delta", "partial_json": half},
+	})
+	block := tr.blockMap[5]
+	if block == nil || block.inputJSON.Len() != deferredInputMaxBytes {
+		t.Fatalf("accumulated %d bytes, want exactly the cap", func() int {
+			if block == nil {
+				return -1
+			}
+			return block.inputJSON.Len()
+		}())
+	}
+	// Over-cap deltas are dropped whole (the accumulator stays capped).
+	feedTransformerEvent(t, tr, map[string]interface{}{
+		"type": "content_block_delta", "index": float64(5),
+		"delta": map[string]interface{}{"type": "input_json_delta", "partial_json": "zzz"},
+	})
+	if block.inputJSON.Len() != deferredInputMaxBytes {
+		t.Fatalf("post-overrun accumulation = %d bytes, want still the cap", block.inputJSON.Len())
+	}
+	out := feedTransformerEvent(t, tr, map[string]interface{}{"type": "content_block_stop", "index": float64(5)})
+	if !strings.Contains(out, "[tool search: web_search]") || strings.Contains(out, "qqqq") {
+		t.Fatalf("stop chunk = %q, want the name-only fail-closed marker", out)
+	}
+}
+
 // Review round 2 (M1/M-L5): accumulation is capped — an upstream streaming
 // more than deferredInputMaxBytes of partial_json gets the name-only marker
 // (fail closed), and a repeated content_block_stop cannot re-emit.

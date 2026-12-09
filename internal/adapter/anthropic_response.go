@@ -465,10 +465,7 @@ func (a *AnthropicAdapter) buildOpenAISystemMessage(systemContent interface{}, r
 				// Gateway Hardening II: degrade to the visible marker
 				// (surfaced AND reported) — replayed history of any turn
 				// position keeps its flow.
-				if marker, kind := deferredToolMarker(block); marker != "" {
-					parts = append(parts, marker)
-					report.Add(kind)
-				}
+				appendDeferredMarker(block, &parts, report)
 				continue
 			}
 			// A non-text system block (a document attachment, a
@@ -1038,7 +1035,17 @@ func (a *AnthropicAdapter) degradeDeferredBlocks(blocks []interface{}, report *D
 		t, _ := block["type"].(string)
 		if t == "server_tool_use" || t == "tool_search_tool_result" {
 			if marker, kind := deferredToolMarker(block); marker != "" {
-				out = append(out, map[string]interface{}{"type": "text", "text": marker})
+				markerBlock := map[string]interface{}{"type": "text", "text": marker}
+				// A mark on the degraded block must survive the
+				// substitution: system-role messages skip the NENYA-207
+				// hoist, so dropping cache_control here would flip the
+				// auto-cache-anchor stand-down from skipped_client_marks
+				// to injected when the deferred block held the only mark
+				// (review round 4).
+				if cc, has := block["cache_control"]; has {
+					markerBlock["cache_control"] = cc
+				}
+				out = append(out, markerBlock)
 				report.Add(kind)
 				continue
 			}
@@ -1125,10 +1132,7 @@ func (a *AnthropicAdapter) stringPartsFromBlocks(blocks []interface{}, report *D
 			continue
 		}
 		if typ == "server_tool_use" || typ == "tool_search_tool_result" {
-			if marker, kind := deferredToolMarker(block); marker != "" {
-				parts = append(parts, marker)
-				report.Add(kind)
-			}
+			appendDeferredMarker(block, &parts, report)
 			continue
 		}
 		// Every other block kind has no string representation here:

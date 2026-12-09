@@ -325,15 +325,22 @@ func (t *AnthropicTransformer) handleDeferredToolBlockStart(index int, block *an
 
 // handleDeferredToolDelta accumulates a server_tool_use input_json_delta
 // into the block; nothing reaches the client until content_block_stop.
-// Accumulation is bounded (deferredInputMaxBytes): a hostile upstream can
-// otherwise stream unlimited delta frames into memory; once the cap is hit
-// the stop marker falls back to the name-only form.
+// Accumulation is capped EXACTLY at deferredInputMaxBytes (the write is
+// sliced to the remaining room): a hostile upstream can otherwise stream
+// unlimited delta frames into memory; once the cap is hit the stop marker
+// falls back to the name-only form.
 func (t *AnthropicTransformer) handleDeferredToolDelta(block *anthropicBlock, deltaType string, deltaRaw map[string]interface{}) ([]byte, error) {
-	if deltaType == "input_json_delta" {
-		if partial, ok := deltaRaw["partial_json"].(string); ok && block.inputJSON.Len() < deferredInputMaxBytes {
-			block.inputJSON.WriteString(partial)
-		}
+	if deltaType != "input_json_delta" {
+		return nil, ErrEventConsumed
 	}
+	partial, ok := deltaRaw["partial_json"].(string)
+	if !ok || block.inputJSON.Len() >= deferredInputMaxBytes {
+		return nil, ErrEventConsumed
+	}
+	if room := deferredInputMaxBytes - block.inputJSON.Len(); len(partial) > room {
+		partial = partial[:room]
+	}
+	block.inputJSON.WriteString(partial)
 	return nil, ErrEventConsumed
 }
 
@@ -362,8 +369,8 @@ func (t *AnthropicTransformer) handleDeferredToolStop(event map[string]interface
 	delete(t.blockMap, index)
 	accumulated := block.inputJSON.String()
 	if len(accumulated) >= deferredInputMaxBytes {
-		// The accumulation hit the cap: the payload is incomplete, and a
-		// compacted fragment would misrepresent the query.
+		// The accumulation filled the cap: the payload may be truncated,
+		// and a compacted fragment could misrepresent the query.
 		return t.marshalChunk(t.makeOpenAIChunk(
 			map[string]interface{}{"content": "[tool search: " + block.toolUseName + "]"}, nil))
 	}
