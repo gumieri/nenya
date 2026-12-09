@@ -1,0 +1,148 @@
+package adapter
+
+import (
+	"strings"
+	"testing"
+)
+
+// Gateway Hardening II (GoModel #1209/#1214 evidence): Anthropic's
+// server-side tool search surfaces shapes the OpenAI dialect cannot
+// represent — server_tool_use / tool_search_tool_result blocks in content,
+// and tool_search_tool_* definitions (plus defer_loading flags) in the
+// tools array. The typed degradation: blocks degrade to visible bracketed
+// text (surfaced AND reported per NENYA-176), search-tool definitions are
+// dropped (an OpenAI upstream cannot serve them; deferred tools ride in
+// full), and regular tools convert without the anthropic-only flag.
+
+func TestExtractContentBlocksServerToolUseDegradesToText(t *testing.T) {
+	report := NewDropReport()
+	a := &AnthropicAdapter{}
+	blocks := []interface{}{
+		map[string]interface{}{
+			"type": "server_tool_use",
+			"id":   "srvtoolu_1",
+			"name": "web_search",
+			"input": map[string]interface{}{
+				"query": "nenya gateway",
+			},
+		},
+	}
+	textParts, toolCalls, _ := a.extractContentBlocks(blocks, report)
+
+	if len(textParts) != 1 {
+		t.Fatalf("textParts = %v, want one degraded marker", textParts)
+	}
+	if !strings.Contains(textParts[0], "web_search") || !strings.Contains(textParts[0], "[tool search") {
+		t.Errorf("marker = %q, want a [tool search: ...] degradation naming the tool", textParts[0])
+	}
+	if len(toolCalls) != 0 {
+		t.Errorf("toolCalls = %v, want none (the search is not a client-executable call)", toolCalls)
+	}
+	if report.Empty() {
+		t.Error("the degradation must be recorded on the report (NENYA-176 placeholder+record precedent)")
+	}
+}
+
+func TestExtractContentBlocksToolSearchResultDegradesToText(t *testing.T) {
+	report := NewDropReport()
+	a := &AnthropicAdapter{}
+	blocks := []interface{}{
+		map[string]interface{}{
+			"type": "tool_search_tool_result",
+			"id":   "srvtoolu_result_1",
+			"content": []interface{}{
+				map[string]interface{}{"type": "tool_reference", "tool_name": "Read"},
+				map[string]interface{}{"type": "tool_reference", "tool_name": "Bash"},
+			},
+		},
+	}
+	textParts, _, _ := a.extractContentBlocks(blocks, report)
+
+	if len(textParts) != 1 {
+		t.Fatalf("textParts = %v, want one degraded marker", textParts)
+	}
+	if !strings.Contains(textParts[0], "Read") || !strings.Contains(textParts[0], "Bash") {
+		t.Errorf("marker = %q, want the referenced tool names surfaced", textParts[0])
+	}
+	if report.Empty() {
+		t.Error("the degradation must be recorded on the report")
+	}
+}
+
+func TestReverseConvertMessagesAssistantHistoryDegradation(t *testing.T) {
+	// Cross-format history: a Claude Code conversation whose assistant turn
+	// used server-side tool search replays against an OpenAI upstream. The
+	// degraded markers must preserve the turn's flow (no silent loss that
+	// repeats every turn).
+	a := &AnthropicAdapter{}
+	report := NewDropReport()
+	anthropic := map[string]interface{}{
+		"model": "gpt-x",
+		"messages": []interface{}{
+			map[string]interface{}{
+				"role": "assistant",
+				"content": []interface{}{
+					map[string]interface{}{"type": "text", "text": "searching docs"},
+					map[string]interface{}{
+						"type":  "server_tool_use",
+						"id":    "srvtoolu_1",
+						"name":  "web_search",
+						"input": map[string]interface{}{"query": "nenya"},
+					},
+					map[string]interface{}{
+						"type":    "tool_search_tool_result",
+						"id":      "srvtoolu_r1",
+						"content": []interface{}{map[string]interface{}{"type": "tool_reference", "tool_name": "Read"}},
+					},
+				},
+			},
+		},
+	}
+	msgs, _ := anthropic["messages"].([]interface{})
+	out := a.reverseConvertMessages(anthropic, msgs, report)
+
+	if len(out) != 1 {
+		t.Fatalf("messages = %d, want 1", len(out))
+	}
+	content, _ := out[0].(map[string]interface{})["content"].(string)
+	for _, want := range []string{"searching docs", "[tool search", "web_search", "[deferred tools", "Read"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("degraded content missing %q: %q", want, content)
+		}
+	}
+}
+
+func TestReverseConvertToolsDropsSearchDefinitions(t *testing.T) {
+	a := &AnthropicAdapter{}
+	report := NewDropReport()
+	tools := []interface{}{
+		// Server-side search definitions: an OpenAI upstream cannot serve
+		// them — dropped, not converted into degenerate function tools.
+		map[string]interface{}{"type": "tool_search_tool_regex_20250919", "name": "regex_search"},
+		map[string]interface{}{"type": "tool_search_tool_bm25_20250919", "name": "bm25_search"},
+		// A regular tool declared with the anthropic-only defer_loading
+		// flag rides in full, minus the flag (not an OpenAI field).
+		map[string]interface{}{
+			"name":          "Read",
+			"description":   "read a file",
+			"input_schema":  map[string]interface{}{"type": "object"},
+			"defer_loading": true,
+		},
+	}
+	out := a.reverseConvertTools(tools, report)
+
+	if len(out) != 1 {
+		t.Fatalf("tools = %d entries, want exactly the regular function tool", len(out))
+	}
+	fn, _ := out[0].(map[string]interface{})["function"].(map[string]interface{})
+	if fn["name"] != "Read" {
+		t.Errorf("function name = %v, want Read", fn["name"])
+	}
+	if _, has := out[0].(map[string]interface{})["defer_loading"]; has {
+		t.Error("defer_loading must not leak onto the OpenAI tool shape")
+	}
+	kinds := strings.Join(report.Kinds(), ",")
+	if !strings.Contains(kinds, "tool_search_tool_definition") {
+		t.Errorf("drop report kinds = %q, want the dropped search definitions recorded", kinds)
+	}
+}

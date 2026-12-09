@@ -198,6 +198,32 @@ func (t *AnthropicTransformer) handleContentBlockStart(event map[string]interfac
 		return nil, ErrEventConsumed
 	case "redacted_thinking":
 		return nil, ErrEventConsumed
+	case "server_tool_use":
+		// Gateway Hardening II (GoModel #1209/#1214): degrade the
+		// server-side search action to a visible marker; the subsequent
+		// input_json_delta stream stays consumed by the delta switch
+		// (server-internal payload).
+		name, _ := blockRaw["name"].(string)
+		return t.marshalChunk(t.makeOpenAIChunk(
+			map[string]interface{}{"content": "[tool search: " + name + "]"}, nil))
+	case "tool_search_tool_result":
+		// Degrade the server-side result to a visible marker naming the
+		// deferred tools the search surfaced.
+		var names []string
+		if refs, ok := blockRaw["content"].([]interface{}); ok {
+			for _, ref := range refs {
+				if m, ok := ref.(map[string]interface{}); ok {
+					if n, ok := m["tool_name"].(string); ok && n != "" {
+						names = append(names, n)
+					}
+				}
+			}
+		}
+		if len(names) == 0 {
+			return nil, ErrEventConsumed
+		}
+		return t.marshalChunk(t.makeOpenAIChunk(
+			map[string]interface{}{"content": "[deferred tools: " + strings.Join(names, ", ") + "]"}, nil))
 	case "tool_use":
 		block.toolUseID, _ = blockRaw["id"].(string)
 		block.toolUseName, _ = blockRaw["name"].(string)
