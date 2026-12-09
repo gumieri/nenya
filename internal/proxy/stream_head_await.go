@@ -313,8 +313,10 @@ func (s *stallOwnedBody) Close() error {
 // and the attempt's circuit entry records success.
 func (p *Proxy) awaitResponsesStreamHead(gw *gateway.NenyaGateway, ctx context.Context, resp *http.Response, model, providerName string, probe *cbProbe) error {
 	if resp == nil || resp.Body == nil {
-		probe.success() // the dispatch itself completed cleanly
-		return nil
+		// Round-5 close symmetry with the passthrough guard: fail safe —
+		// returning nil here would nil-deref the relay at the header copy.
+		probe.failure()
+		return &headAwaitError{verdict: headAwaitFailover, msg: "responses stream head: empty dispatch response"}
 	}
 	ha := beginHeadAwait(ctx, gw, resp.Body, providerName)
 	replay, verdict := p.awaitStreamHead(ctx, ha, headMaxHold(gw))
