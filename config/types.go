@@ -401,6 +401,13 @@ type SpotlightConfig struct {
 	// HistoryEnabled envelopes incoming role:"tool" messages in request
 	// history. Defaults to the Enabled value when unset.
 	HistoryEnabled *bool `json:"history_enabled,omitempty"`
+	// Skills envelopes SKILL.md-class instruction blocks (skill tags,
+	// skill frontmatter, fenced skill definitions) found in MESSAGE
+	// content as untrusted data (work item 901e40cb): skill surfaces are a
+	// supply-chain hole upstream clients never closed (#19195/#19123).
+	// Default OFF — the opt-in posture matches the spotlight (envelope
+	// bytes invalidate provider prompt caches).
+	Skills *bool `json:"skills,omitempty"`
 	// MaxToolResultBytes caps Nenya-managed MCP tool results before
 	// enveloping (0 applies DefaultMaxToolResultBytes).
 	MaxToolResultBytes int `json:"max_tool_result_bytes,omitempty"`

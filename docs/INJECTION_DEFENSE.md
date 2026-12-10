@@ -143,6 +143,28 @@ correct itself; a rejected auto-search surfaces as a failed search and a
 rejected auto-save falls back to the next server. The client response is
 unaffected in every case.
 
+**Layer 6b — Skill-derived instruction content (901e40cb).** SKILL.md-class
+material from repo and MCP skill surfaces enters model context as fully
+trusted instructions — the supply-chain hole opencode never closed (#19195
+closed unmerged at the V1→V2 cutover, #19123 stale-closed, zero
+security-defense commits across the V2 window; SEP-2640's MCP skills load
+behind a per-version prompt that was then defaulted OFF — a loosening).
+With `governance.spotlight.skills` enabled (per-agent override
+`agents.<name>.spotlight.skills`; default OFF — envelope bytes invalidate
+provider prompt caches, the opt-in posture matches the spotlight), the
+skill interceptor (priority 13, between the spotlight and the injection
+scanner) envelops skill-shaped instruction blocks in message content —
+`<skill>` tag blocks, SKILL.md-style frontmatter (`---` pairs carrying
+`name:`/`description:` keys), and fenced blocks with a skill info string —
+in the same untrusted-content delimiters the spotlight applies, with the
+skill provenance source. Detection skips blocks already inside a
+gateway-authored envelope (history re-enters the chain every request;
+envelope spans derive from the production constants, so tag-spelling
+changes cannot silently break idempotence). The enveloped context stays
+under the canary tripwire's coverage: an echo of the injected skill
+content into output is detectable. Outcomes counted in
+`nenya_skill_blocks_enveloped_total`.
+
 **Layer 7 — Locally generated summaries (NENYA-148).** Nenya generates summary
 text locally (window compaction, the bouncer's redaction rewrite, the
 context-limit retry summarizer) and that text re-enters the conversation, so it

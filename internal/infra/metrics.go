@@ -100,6 +100,9 @@ type Metrics struct {
 	// mcpStaleServes counts injections that served a stale MCP server's
 	// last-known catalog (transport dead, catalog retained — c255b375).
 	mcpStaleServes sync.Map
+	// skillBlocksEnveloped counts skill-shaped instruction blocks enveloped
+	// as untrusted by the skill interceptor (901e40cb).
+	skillBlocksEnveloped sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -635,6 +638,8 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Engine-summary validation outcomes by site and outcome (valid | valid_retry | invalid_retry | invalid_terminal; invalid_terminal = the call site failed closed).", &m.summaryValidation)
 	m.writeCounterMap(w, "nenya_mcp_stale_catalog_serves_total",
 		"Injections that served a stale MCP server's last-known catalog (transport dead, catalog retained; the next tool call lazily reconnects).", &m.mcpStaleServes)
+	m.writeCounterMap(w, "nenya_skill_blocks_enveloped_total",
+		"Skill-shaped instruction blocks enveloped as untrusted data by the skill interceptor (901e40cb).", &m.skillBlocksEnveloped)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -1897,6 +1902,17 @@ func (m *Metrics) RecordParamRejectRetry(agent, provider, model string) {
 		"model":    model,
 	})
 	e.value.Add(1)
+}
+
+// RecordSkillBlocksEnveloped records skill-shaped instruction blocks
+// enveloped as untrusted data by the skill interceptor (901e40cb).
+// Nil-safe; non-positive n is ignored.
+func (m *Metrics) RecordSkillBlocksEnveloped(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	e := getOrCreateEntry(&m.skillBlocksEnveloped, map[string]string{})
+	e.value.Add(uint64(n))
 }
 
 // RecordMCPStaleCatalogServe records one injection that served a stale
