@@ -328,21 +328,30 @@ func generateEngineSummary(ctx context.Context, deps WindowDeps, windowCfg confi
 		return TruncateHistory(historyText, windowCfg.SummaryMaxRunes), true, nil
 	}
 	agentName := windowAgentName(ref)
-	// 06d4cf8a: the engine output is validated (shape/termination/truncation)
-	// with bounded retries before judging/caching/shipping. Any terminal —
-	// validation exhausted or a transport failure the chain already retried
-	// — takes the deterministic-truncation fallback below (fail-closed: the
-	// malformed summary never replaces the history; the fallback is the
-	// client's own text and is never cached, NENYA-219).
+	// 06d4cf8a round 2: the engine output is trimmed to its FINAL shipped
+	// size (headRuneBudget reserves the envelope overhead) INSIDE the
+	// validation loop, so the validated artifact is the shipped one —
+	// trimming after validation can cut the closing fence or the tail and
+	// void both guarantees (round-1 H finding). The engine path is
+	// summarize-mode with an engine-generated head by construction; any
+	// terminal — validation exhausted, or a transport failure the chain
+	// already retried — takes the deterministic-truncation fallback below
+	// (fail-closed: the malformed summary never replaces the history; the
+	// fallback is the client's own text and is never cached, NENYA-219).
+	budget := headRuneBudget(windowCfg, true, true)
 	sv := deps.SummaryValidation
 	s, err := SummarizeValidated(ctx, SummaryEngineCall{
 		Site:           "window",
 		SkipValidation: !sv.EffectiveEnabled(),
 		Attempts:       sv.EffectiveMaxAttempts(),
 		Call: func(ctx context.Context, _ int) (string, error) {
-			return CallEngineChain(ctx, deps.ClientFor,
+			out, callErr := CallEngineChain(ctx, deps.ClientFor,
 				ref.ResolvedTargets, deps.Logger, deps.InjectAPIKey,
 				"window", agentName, systemPrompt, historyText)
+			if callErr != nil {
+				return "", callErr
+			}
+			return trimSummaryToMaxRunes(out, budget), nil
 		},
 		Logger:  deps.Logger,
 		Metrics: deps.Metrics,
@@ -392,7 +401,10 @@ func generateWindowSummaryTracked(ctx context.Context, deps WindowDeps, in windo
 	// The gate judges engine output only: deterministic truncation
 	// fallback output is what the strict fallback would produce anyway.
 	// Trim before judging and caching so the judged artifact is the
-	// shipped one.
+	// shipped one: the engine path trims INSIDE the validation loop to
+	// headRuneBudget (the final shipped size), so this belt trim is a
+	// no-op for engine output; the caller's :141 trim guards stale cache
+	// entries from before the envelope reservation.
 	generated = trimSummaryToMaxRunes(generated, windowCfg.SummaryMaxRunes)
 	if summarize && deps.FidelityGate != nil && !deterministic {
 		generated = applyFidelityGate(ctx, deps, windowAgentName(windowCfg.Engine), generated, historyText)

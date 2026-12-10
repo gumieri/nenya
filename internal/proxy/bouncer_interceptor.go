@@ -34,6 +34,12 @@ import (
 // unmutated, and rejecting would hard-break persona-heavy clients (the
 // post-trim refusal still rejects under fail-closed: that payload was
 // already mutated by the trim, so the enforcement decision stands).
+// STRUCTURALLY INVALID OUTPUT (06d4cf8a): the engine output is validated
+// (blank, unterminated fence, fully wrapped, truncated tail) with bounded
+// retries; the validation terminal is an engine-failure subclass — it
+// takes the same fail-closed reject / reported skip as a transport
+// failure, including the never-mutated soft-limit-only shape (the
+// pre-existing engine_error contract).
 type BouncerInterceptor struct {
 	name     string
 	priority int
@@ -116,7 +122,7 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 		actualHardLimit = req.HardLimit
 	}
 
-	lastMsg, text, skip := b.trimBeforeEngine(req, lastMsg, text, actualHardLimit)
+	lastMsg, text, trimmed, skip := b.trimBeforeEngine(req, lastMsg, text, actualHardLimit)
 	if skip {
 		// Round 4: the trim already mutated the payload, but the post-trim
 		// target is unavailable (a system-class tail or a non-string tail
@@ -153,9 +159,9 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 	}
 	if err != nil || strings.TrimSpace(summarized) == "" {
 		// Empty engine output would destroy the message content for just
-		// the header — treat it as a summarize failure. The payload keeps
-		// any trim that already happened (Truncated reports it).
-		return b.handleSummarizeFailure(req, err, summarized)
+		// the header — treat it as a summarize failure. Truncated reports
+		// only a trim that actually happened.
+		return b.handleSummarizeFailure(req, err, trimmed)
 	}
 
 	b.gw.Metrics.RecordInterception("engine")
@@ -198,20 +204,16 @@ func (b *BouncerInterceptor) rejectRichContent() error {
 	}
 }
 
-// trimBeforeEngine trims the payload to the hard limit when the last
-// message exceeds it, re-reading the authoritative last message afterwards
-// (TrimPayload may replace the message map inside the payload slice, while
-// req.Messages holds stale pointers to the pre-trim maps). Returns the
-// possibly-updated last message, its text, and skip=true when the trimmed
-// payload's last message has no string content to summarize.
 // handleSummarizeFailure classifies the summarize step's failure and applies
 // the interceptor's failure contract: a *SummaryValidationError (06d4cf8a —
 // every bounded attempt produced structurally invalid output; the malformed
 // summary never replaces the message) reports the validation reason, a nil
 // error with blank output classifies as empty_engine_output, and everything
-// else is engine_error. Fail-closed rejects; fail-open reports the skip (the
-// trim, if any, already happened and Truncated carries it).
-func (b *BouncerInterceptor) handleSummarizeFailure(req *pipeline.InterceptRequest, err error, summarized string) (*pipeline.InterceptResult, error) {
+// else is engine_error. Fail-closed rejects; fail-open reports the skip —
+// trimmed reports whether trimBeforeEngine already mutated the payload, so
+// Truncated/Reason are truthful (a soft-limit-only path without a trim is
+// not reported as a trim).
+func (b *BouncerInterceptor) handleSummarizeFailure(req *pipeline.InterceptRequest, err error, trimmed bool) (*pipeline.InterceptResult, error) {
 	reason := "engine_error"
 	logErr := err
 	var terminal *pipeline.SummaryValidationError
@@ -245,20 +247,27 @@ func (b *BouncerInterceptor) handleSummarizeFailure(req *pipeline.InterceptReque
 	b.logger.Warn("engine summarization failed", logAttrs...)
 	return &pipeline.InterceptResult{
 		Payload:   req.Payload,
-		Truncated: true,
+		Truncated: trimmed,
 		Reason:    "trim",
 		Skip:      true,
 	}, nil
 }
 
-func (b *BouncerInterceptor) trimBeforeEngine(req *pipeline.InterceptRequest, lastMsg map[string]any, text string, actualHardLimit int) (map[string]any, string, bool) {
+// trimBeforeEngine trims the payload to the hard limit when the last
+// message exceeds it, re-reading the authoritative last message afterwards
+// (TrimPayload may replace the message map inside the payload slice, while
+// req.Messages holds stale pointers to the pre-trim maps). Returns the
+// possibly-updated last message, its text, whether the payload was trimmed,
+// and skip=true when the trimmed payload's last message has no string
+// content to summarize.
+func (b *BouncerInterceptor) trimBeforeEngine(req *pipeline.InterceptRequest, lastMsg map[string]any, text string, actualHardLimit int) (map[string]any, string, bool, bool) {
 	contentTokens := b.gw.CountTokens(text)
 	if contentTokens <= actualHardLimit {
-		return lastMsg, text, false
+		return lastMsg, text, false, false
 	}
 	modified, saved := pipeline.TrimPayload(b.logger, req.Payload, actualHardLimit, b.gw.CountTokens, b.gw.Config.Context)
 	if !modified {
-		return lastMsg, text, false
+		return lastMsg, text, false, false
 	}
 	b.gw.Metrics.RecordTokensSaved("trim", saved)
 	m, text, ok := resolvePostTrimMessage(req.Payload)
@@ -268,9 +277,9 @@ func (b *BouncerInterceptor) trimBeforeEngine(req *pipeline.InterceptRequest, la
 		// system-class tail leaves nothing to summarize) and as a REPORTED
 		// skip under fail-open — Truncated/Reason carry the trim so it is
 		// never silent.
-		return nil, "", true
+		return nil, "", true, true
 	}
-	return m, text, false
+	return m, text, true, false
 }
 
 // resolvePostTrimMessage reads the authoritative last message from the
@@ -310,9 +319,13 @@ func resolvePostTrimMessage(payload map[string]any) (map[string]any, string, boo
 func (b *BouncerInterceptor) summarizeValidated(ctx context.Context, heavyText string, isIDE bool) (string, error) {
 	sv := b.gw.Config.Governance.SummaryValidation
 	return pipeline.SummarizeValidated(ctx, pipeline.SummaryEngineCall{
-		Site:           "bouncer",
-		SkipValidation: !sv.EffectiveEnabled(),
-		Attempts:       sv.EffectiveMaxAttempts(),
+		Site: "bouncer",
+		// The redaction contract preserves structure: a payload that WAS one
+		// code block redacts to exactly one fenced block (legitimate output,
+		// not the summarizer's wrapping pathology).
+		AllowFullyFenced: true,
+		SkipValidation:   !sv.EffectiveEnabled(),
+		Attempts:         sv.EffectiveMaxAttempts(),
 		Call: func(ctx context.Context, _ int) (string, error) {
 			return b.summarize(ctx, heavyText, isIDE)
 		},

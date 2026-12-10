@@ -49,8 +49,10 @@ func (e *SummaryInvalid) Error() string {
 }
 
 // SummaryValidationError is the structured terminal of the bounded retry:
-// every attempt produced invalid output (or the engine failed on the last
-// attempt's transport — never retried here). Call sites fail closed on it.
+// every attempt produced invalid output. Call sites fail closed on it.
+// Transport errors pass through untouched and are NOT this type — a
+// transport failure returns the chain's raw error, so errors.As against
+// this type classifies validation exhaustion only.
 type SummaryValidationError struct {
 	Site     string
 	Reason   string
@@ -71,6 +73,16 @@ func (e *SummaryValidationError) Error() string {
 // conservative: only signatures that (a) prove the text was cut or wrapped
 // and (b) corrupt the re-inserted conversation are hard failures.
 func ValidateEngineSummary(summary string) error {
+	return validateEngineSummary(summary, false)
+}
+
+// validateEngineSummary is ValidateEngineSummary with the site-scoped knobs:
+// allowFullyFenced exempts the fully-wrapped check for contracts whose
+// legitimate output IS one code block (the bouncer's redaction rewrite
+// preserves structure, so a payload that was one code block redacts to
+// exactly one — rejecting it would fail-closed the IDE-shaped requests the
+// proxy serves).
+func validateEngineSummary(summary string, allowFullyFenced bool) error {
 	if strings.TrimSpace(summary) == "" {
 		return &SummaryInvalid{Reason: SummaryInvalidBlank}
 	}
@@ -84,7 +96,7 @@ func ValidateEngineSummary(summary string) error {
 	if fences%2 != 0 {
 		return &SummaryInvalid{Reason: SummaryInvalidUnterminatedFence}
 	}
-	if fences == 2 && isFenceLine(lines[0]) && isFenceLine(lines[len(lines)-1]) {
+	if fences == 2 && !allowFullyFenced && isFenceLine(lines[0]) && isFenceLine(lines[len(lines)-1]) {
 		// Exactly one head+tail fence pair with nothing outside it: the
 		// engine wrapped the whole summary instead of writing it.
 		return &SummaryInvalid{Reason: SummaryInvalidFullyWrapped}
@@ -97,10 +109,12 @@ func ValidateEngineSummary(summary string) error {
 
 // tailTermination classifies the summary's final line: "" when the output
 // ends at a natural boundary (closing fence, list item, heading, table row,
-// punctuation, or a short unpunctuated fragment), unterminated_tail when a
-// long prose line stops without any terminal punctuation.
+// indented continuation, punctuation, or a short unpunctuated fragment),
+// unterminated_tail when a long prose line stops without any terminal
+// punctuation.
 func tailTermination(last string) string {
 	if isFenceLine(last) || listItemRe.MatchString(last) ||
+		isIndentedLine(last) ||
 		strings.HasPrefix(strings.TrimSpace(last), "#") ||
 		strings.HasPrefix(strings.TrimSpace(last), "|") {
 		return ""
@@ -109,17 +123,22 @@ func tailTermination(last string) string {
 	if runes <= 40 {
 		return ""
 	}
-	lastRune := runesEnding(last)
-	switch lastRune {
-	case '.', '!', '?', ':', ';', '…', ')', ']', '”', '’', '»', '"', '\'', '-', '—':
+	switch runesEnding(last) {
+	case '.', '!', '?', ':', ';', '…', ')', ']', '”', '’', '»', '"', '\'', '-', '—',
+		// CJK sentence terminators: qwen2.5-coder and the other multilingual
+		// engines summarize in the conversation's language; a systematic CJK
+		// locale would otherwise fail-closed every oversized request.
+		'。', '！', '？', '；', '：':
 		return ""
 	}
 	return SummaryInvalidUnterminatedTail
 }
 
 // runesEnding returns the final rune of a trimmed string, or 0 when empty.
+// TrimSpace (not just blank spaces): a CRLF-terminated line must not read
+// its terminator as '\r' and flag unterminated_tail.
 func runesEnding(s string) rune {
-	s = strings.TrimRight(s, " \t")
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0
 	}
@@ -157,6 +176,10 @@ type SummaryEngineCall struct {
 	// SkipValidation disables the validator (operator opt-out): a single
 	// unvalidated passthrough call, no outcome metrics.
 	SkipValidation bool
+	// AllowFullyFenced exempts the fully-wrapped check (validateEngineSummary
+	// doc): set for contracts whose legitimate output IS one code block —
+	// the bouncer's redaction rewrite preserves structure.
+	AllowFullyFenced bool
 	// Attempts is the total engine invocations on invalid output; values
 	// below 1 clamp to 1. Transport errors are never retried here.
 	Attempts int
@@ -194,7 +217,7 @@ func SummarizeValidated(ctx context.Context, c SummaryEngineCall) (string, error
 		if err != nil {
 			return "", err
 		}
-		verr := ValidateEngineSummary(out)
+		verr := validateEngineSummary(out, c.AllowFullyFenced)
 		if verr == nil {
 			if retried {
 				c.record("valid_retry")

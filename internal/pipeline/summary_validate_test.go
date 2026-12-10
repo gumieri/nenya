@@ -268,3 +268,94 @@ func TestWindowEngineSummaryTerminalInvalidFallsBackToTruncation(t *testing.T) {
 		t.Fatalf("engine calls = %d, want the bounded 2", calls.Load())
 	}
 }
+
+// Gateway Hardening II (work item 06d4cf8a, round 2 findings).
+
+func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
+	t.Run("CRLF-terminated tail is not truncated", func(t *testing.T) {
+		s := "The session covered the retry loop and the failover ordering in great detail.\r\n"
+		if err := ValidateEngineSummary(s); err != nil {
+			t.Fatalf("CRLF tail rejected: %v", err)
+		}
+	})
+	t.Run("CJK sentence terminators close a tail", func(t *testing.T) {
+		s := "セッションはリトライループとフェイルオーバーの順序を詳細に検討しました。"
+		if err := ValidateEngineSummary(s); err != nil {
+			t.Fatalf("CJK-terminated tail rejected: %v", err)
+		}
+	})
+	t.Run("indented continuation line is not truncated", func(t *testing.T) {
+		s := "The session covered the retry loop and the failover ordering\n    in detail across all targets"
+		if err := ValidateEngineSummary(s); err != nil {
+			t.Fatalf("indented continuation rejected: %v", err)
+		}
+	})
+}
+
+// TestWindowEngineSummaryValidatedAtShippedSize pins the round-2 [H] fix:
+// the window validates the FINAL shipped size (headRuneBudget reserves the
+// envelope overhead), not the pre-trim text — a summary whose length lands
+// in the re-trim band must not ship with its fence cut off; the retry
+// recovers a valid summary and that is what ships (and caches).
+func TestWindowEngineSummaryValidatedAtShippedSize(t *testing.T) {
+	deps, cfg, _ := newScriptedWindowHarness(t, nil)
+	budget := headRuneBudget(cfg, true, true)
+	longFenced := strings.Repeat("x", budget+40) + "\n```\ncode\n```"
+	if len([]rune(longFenced)) > cfg.SummaryMaxRunes {
+		t.Fatalf("fixture must land in the re-trim band (<= summary_max_runes)")
+	}
+	// Re-script the harness server with the band fixture then a valid short one.
+	responses := []string{longFenced, "clean window summary."}
+	n := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		idx := n
+		if idx > len(responses)-1 {
+			idx = len(responses) - 1
+		}
+		n++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":` + jsonQuote(responses[idx]) + `}}]}`))
+	}))
+	t.Cleanup(up.Close)
+	provider := &config.Provider{URL: up.URL}
+	deps.Providers = map[string]*config.Provider{"engine-provider": provider}
+	deps.ClientFor = func(string) *http.Client { return up.Client() }
+	cfg.Engine.ResolvedTargets = []config.EngineTarget{{Provider: provider}}
+
+	summary, _, _, engineGenerated, err := generateWindowSummaryTracked(context.Background(), deps, windowSummaryInput{
+		windowCfg:   cfg,
+		historyText: scriptedHistoryText(),
+		summarize:   true,
+		historyLen:  2,
+	})
+	if err != nil {
+		t.Fatalf("generateWindowSummaryTracked: %v", err)
+	}
+	if !engineGenerated {
+		t.Fatalf("the recovered summary must stay engine-generated")
+	}
+	if summary != "clean window summary." {
+		t.Fatalf("shipped summary = %q, want the valid retry output (the band-cut fence text must never ship)", summary)
+	}
+	if n != 2 {
+		t.Fatalf("engine calls = %d, want 2 (band-cut output invalid at shipped size, retry recovered)", n)
+	}
+}
+
+// TestStripImperativeSectionsKeepsFences pins the round-2 fence-stop: the
+// imperative-section sweep never removes fence lines (an indented fence
+// inside a section used to be swept as list-body continuation, unbalancing
+// the surviving text).
+func TestStripImperativeSectionsKeepsFences(t *testing.T) {
+	s := "Next steps:\n- run the migration\n    ```go\n    doWork()\n    ```"
+	out := StripImperativeSections(s)
+	for _, marker := range []string{"```go", "doWork()", "```"} {
+		if !strings.Contains(out, marker) {
+			t.Fatalf("the sweep removed fence content %q from: %q", marker, out)
+		}
+	}
+	if strings.Contains(out, "run the migration") {
+		t.Fatalf("the plan list item should still be swept: %q", out)
+	}
+}

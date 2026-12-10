@@ -183,3 +183,55 @@ func TestSummarizeMessagesRetriesInvalidThenValid(t *testing.T) {
 		t.Fatalf("engine calls = %d, want 2", *calls)
 	}
 }
+
+// Gateway Hardening II (work item 06d4cf8a, round 2 findings).
+
+// TestBouncerAllowsFullyFencedOutput pins the site-scoped fully-wrapped
+// exemption: the redaction contract preserves structure, so a payload that
+// WAS one code block redacts to exactly one fenced block — legitimate
+// output that must ship on the first attempt, not fail-closed.
+func TestBouncerAllowsFullyFencedOutput(t *testing.T) {
+	gw, calls := newScriptedEngineGateway(t, false, []string{"```\nredacted code block AKIA[REDACTED]\n```"})
+	b := NewBouncerInterceptor(gw, gw.Logger)
+	msg := map[string]any{"role": "user", "content": strings.Repeat("heavy text ", 500)}
+	payload := map[string]any{"messages": []any{msg}}
+	req := &pipeline.InterceptRequest{
+		Payload:    payload,
+		Messages:   []map[string]any{msg},
+		SoftLimit:  10,
+		HardLimit:  500000,
+		TokenCount: 4000,
+	}
+	res, err := b.Process(context.Background(), req)
+	if err != nil {
+		t.Fatalf("a single fenced redaction block is legitimate output: %v", err)
+	}
+	if res.Skip {
+		t.Fatalf("the fenced output must ship, not skip: %+v", res)
+	}
+	content, _ := payload["messages"].([]any)[0].(map[string]any)["content"].(string)
+	if !strings.Contains(content, "redacted code block") {
+		t.Fatalf("shipped content = %q, want the fenced block", content)
+	}
+	if *calls != 1 {
+		t.Fatalf("engine calls = %d, want 1 (no validation retry for a legitimate shape)", *calls)
+	}
+}
+
+// TestSummarizeMessagesBeltRefusesBlankWhenValidationDisabled pins the belt:
+// with summary_validation disabled the validator is off, and the explicit
+// blank guard is the only defense against swapping the history for an empty
+// envelope — it must hold in that mode too.
+func TestSummarizeMessagesBeltRefusesBlankWhenValidationDisabled(t *testing.T) {
+	gw, _ := newScriptedEngineGateway(t, true, []string{""})
+	gw.Config.Governance.SummaryValidation = &config.SummaryValidationConfig{Enabled: config.PtrTo(false)}
+	p := &Proxy{}
+	messages := []interface{}{
+		map[string]interface{}{"role": "user", "content": "turn one"},
+		map[string]interface{}{"role": "assistant", "content": "answer one"},
+	}
+	_, err := p.summarizeMessages(context.Background(), gw, messages, "agent", "provider", "model")
+	if err == nil {
+		t.Fatalf("the belt must refuse a blank swap even with validation disabled")
+	}
+}

@@ -46,6 +46,14 @@ func (p *Proxy) summarizeMessages(ctx context.Context, gw *gateway.NenyaGateway,
 	// envelope. Any terminal (validation exhausted, or a transport failure
 	// the chain already retried) fails closed: the caller keeps the
 	// original context-limit error path.
+	//
+	// Budget envelope: up to max_attempts × chain-length × per-target
+	// timeout of engine work inside this ONE context-limit retry
+	// (RecordSummarizationDuration now spans the whole validated loop, not
+	// one chain call — the metric reads as total summarization time). The
+	// retry loop's `summarized` flag (retry.go) is only set on success, so
+	// each failover target's context-limit error can re-run the budget —
+	// pre-existing flag shape, multiplied by the attempts here.
 	sv := gw.Config.Governance.SummaryValidation
 	summary, err := pipeline.SummarizeValidated(ctx, pipeline.SummaryEngineCall{
 		Site:           "context_limit",
