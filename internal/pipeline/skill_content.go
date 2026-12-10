@@ -50,15 +50,23 @@ var (
 	// mandates BOTH keys, so a frontmatter block counts only when both
 	// appear — a single name: or description: line between two --- rules
 	// is ordinary markdown (an FP class reviewers probe-confirmed).
+	// skillFenceHeadRe is the defang target for a skill fence's info
+	// string (the fence line keeps its triple backticks).
+	// skillFrontmatterKeyRe is the frontmatter-key defang target (round 2):
+	// name:/description: heads become name_:/description_: inside an
+	// envelope, killing the detector's key trigger while staying readable.
+	skillFrontmatterKeyRe  = regexp.MustCompile(`(?mi)^(name|description):`)
 	skillFrontmatterNameRe = regexp.MustCompile(`(?mi)^name:\s*\S`)
 	skillFrontmatterDescRe = regexp.MustCompile(`(?mi)^description:\s*\S`)
 	frontmatterDelimiterRe = regexp.MustCompile(`(?m)^---\s*$`)
 	fenceLineRe            = regexp.MustCompile("(?m)^```[^\\n]*$")
+	skillFenceHeadRe       = regexp.MustCompile("(?im)^(`{3})skill\\b")
 )
 
 // isSkillFenceInfo reports whether a fence's info string denotes a skill
-// reference: exactly "skill", or a path-segment-bounded "skill.md"
-// (myskill.md is a filename, not a skill reference).
+// reference: exactly "skill", or a segment-bounded "skill.md" (bounded on
+// BOTH sides — myskill.md and skill.md.bak are filenames, not skill
+// references; round 2 added the right boundary).
 func isSkillFenceInfo(info string) bool {
 	lower := strings.ToLower(strings.TrimSpace(info))
 	if lower == "skill" {
@@ -69,7 +77,16 @@ func isSkillFenceInfo(info string) bool {
 		return false
 	}
 	before := lower[:idx]
-	return before == "" || strings.HasSuffix(before, "/")
+	if before != "" && !strings.HasSuffix(before, "/") {
+		return false
+	}
+	after := lower[idx+len("skill.md"):]
+	return after == "" || !isAlphaNum(after[0])
+}
+
+// isAlphaNum reports whether the byte is ASCII alphanumeric.
+func isAlphaNum(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
 }
 
 // SkillBlocks returns the skill-shaped instruction blocks in content,
@@ -105,6 +122,17 @@ func SkillBlocks(content string) []SkillBlock {
 			depth = 0 // stray close outside any block: verbatim content
 		}
 	}
+	// A still-open block at EOF is a TRUNCATED skill (the supply-chain
+	// truncation case): it envelops to end-of-content — nothing ships with
+	// live skill tags, even when the closing tag never arrives (round 2).
+	if depth > 0 && blockStart >= 0 {
+		blocks = append(blocks, SkillBlock{
+			Content: content[blockStart:],
+			Start:   blockStart,
+			End:     len(content),
+			Source:  SkillSourceRepo,
+		})
+	}
 
 	blocks = appendFrontmatterSkillBlocks(blocks, content)
 	blocks = appendFencedSkillBlocks(blocks, content)
@@ -138,14 +166,14 @@ func appendFrontmatterSkillBlocks(blocks []SkillBlock, content string) []SkillBl
 			continue
 		}
 		body := content[bodyStart : bodyStart+endLoc[0]]
-		close := bodyStart + endLoc[1]
+		closeIdx := bodyStart + endLoc[1]
 		if !skillFrontmatterNameRe.MatchString(body) || !skillFrontmatterDescRe.MatchString(body) {
 			continue
 		}
 		blocks = append(blocks, SkillBlock{
-			Content: content[loc[0]:close],
+			Content: content[loc[0]:closeIdx],
 			Start:   loc[0],
-			End:     close,
+			End:     closeIdx,
 			Source:  SkillSourceRepo,
 		})
 	}
@@ -153,7 +181,10 @@ func appendFrontmatterSkillBlocks(blocks []SkillBlock, content string) []SkillBl
 }
 
 // appendFencedSkillBlocks appends fenced blocks with a skill info string
-// (fence indices precomputed once — linear in the fence count).
+// (fence indices precomputed once — linear in the fence count). Heuristic:
+// the NEXT fence line terminates the block — an intermediate ```go line
+// after a ```skill opener ends the block early (inherited from the round-0
+// shape; verbatim content, bounded harm).
 func appendFencedSkillBlocks(blocks []SkillBlock, content string) []SkillBlock {
 	fences := fenceLineRe.FindAllStringIndex(content, -1)
 	for i, fence := range fences {
@@ -187,11 +218,16 @@ func EnvelopeSkillBlock(block SkillBlock, first bool) string {
 	return envelope
 }
 
-// defangSkillTags neutralizes skill-tag heads inside an envelope so the
-// tags stay readable but inert: a re-scan cannot re-detect (idempotence)
-// and a forged tag cannot break out.
+// defangSkillTags neutralizes EVERY detector trigger inside an envelope —
+// tag heads, skill fence info strings, and frontmatter keys — so the tags
+// stay readable but inert: a re-scan cannot re-detect (idempotence) and a
+// forged trigger cannot break out. (Round 2: defanging only the tag heads
+// left the fence-info and frontmatter triggers live, so fenced and
+// frontmatter envelopes STACKED every turn — probe-verified.)
 func defangSkillTags(content string) string {
-	return skillTagHeadRe.ReplaceAllString(content, "<_skill")
+	out := skillTagHeadRe.ReplaceAllString(content, "<_skill")
+	out = skillFenceHeadRe.ReplaceAllString(out, "$1_skill")
+	return skillFrontmatterKeyRe.ReplaceAllString(out, "$1_:")
 }
 
 // SkillInterceptor envelops skill-shaped instruction blocks in message
@@ -299,12 +335,15 @@ func (s *SkillInterceptor) Process(ctx context.Context, req *InterceptRequest) (
 	enveloped := 0
 	for _, msg := range req.Messages {
 		first := &preamblePending
-		changed := WalkMessageText(msg, func(text string) string {
+		// Round 2: the ARGS surface keeps its identity function —
+		// arguments are machine-consumed JSON; splicing an envelope into
+		// them broke JSON validity and wholesale-neutralized the tool call
+		// (probe-verified). Text surfaces envelope; args do not.
+		WalkMessageTextArgs(msg, func(text string) string {
 			out, n := s.envelopeText(text, first)
 			enveloped += n
 			return out
-		})
-		_ = changed
+		}, func(text string) string { return text })
 	}
 	if enveloped == 0 {
 		return &InterceptResult{Payload: req.Payload, Skip: true}, nil
@@ -314,8 +353,10 @@ func (s *SkillInterceptor) Process(ctx context.Context, req *InterceptRequest) (
 }
 
 // envelopeText replaces every detected skill block with its envelope,
-// right-to-left so the byte offsets stay valid. The FIRST enveloped block
-// in a request carries the preamble (exactly one rule per request).
+// right-to-left so the byte offsets stay valid. The preamble rides the
+// POSITIONALLY FIRST block (round 2: the right-to-left loop used to flip
+// the pending flag on its first iteration — the LAST block), and only
+// when the request has not spent it yet (exactly one rule per request).
 func (s *SkillInterceptor) envelopeText(content string, preamblePending *bool) (string, int) {
 	blocks := SkillBlocks(content)
 	if len(blocks) == 0 {
@@ -323,8 +364,10 @@ func (s *SkillInterceptor) envelopeText(content string, preamblePending *bool) (
 	}
 	for i := len(blocks) - 1; i >= 0; i-- {
 		block := blocks[i]
-		envelope := EnvelopeSkillBlock(block, *preamblePending)
-		*preamblePending = false
+		envelope := EnvelopeSkillBlock(block, i == 0 && *preamblePending)
+		if i == 0 {
+			*preamblePending = false
+		}
 		content = content[:block.Start] + envelope + content[block.End:]
 	}
 	return content, len(blocks)
