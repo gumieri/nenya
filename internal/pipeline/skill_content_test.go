@@ -130,6 +130,18 @@ func TestSkillInterceptorNonSkillUntouched(t *testing.T) {
 	if req.Messages[0]["content"].(string) != content {
 		t.Fatalf("non-skill content was mutated:\n%q", req.Messages[0]["content"].(string))
 	}
+
+	// A frontmatter pair WITHOUT the skill keys is an ordinary document
+	// separator, not a skill block (the key check is the discriminator).
+	doc := "---\ntitle: some document\n---\n\nOrdinary document content."
+	req2 := skillReq(doc)
+	res2, err := interceptor.Process(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if !res2.Skip || req2.Messages[0]["content"].(string) != doc {
+		t.Fatalf("a non-skill frontmatter pair must stay verbatim: %q", req2.Messages[0]["content"].(string))
+	}
 }
 
 func TestSkillInterceptorPerAgentOverride(t *testing.T) {
