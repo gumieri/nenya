@@ -173,6 +173,13 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	if cfg.Server.MaxBodyBytes < 0 {
 		errors = append(errors, fmt.Sprintf("server.max_body_bytes must be >= 0, got %d", cfg.Server.MaxBodyBytes))
 	}
+	// Upper sanity bound (f52630ed round 3): a cap above ~1 PiB would
+	// overflow the decode-budget arithmetic (cap x 4) into negatives,
+	// silently 503'ing every gzip request. No legitimate body cap
+	// approaches a pebibyte.
+	if cfg.Server.MaxBodyBytes > maxSaneMaxBodyBytes {
+		errors = append(errors, fmt.Sprintf("server.max_body_bytes must be <= %d (%d PiB), got %d", maxSaneMaxBodyBytes, maxSaneMaxBodyBytes>>50, cfg.Server.MaxBodyBytes))
+	}
 	if v := cfg.Governance.StreamBootstrapMaxHoldSeconds; v < 0 || v > MaxTimeoutSeconds {
 		errors = append(errors, fmt.Sprintf("governance.stream_bootstrap_max_hold_seconds must be between 0 and %d seconds, got %d", MaxTimeoutSeconds, v))
 	}

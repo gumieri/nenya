@@ -384,9 +384,11 @@ func TestCollectValidationErrors(t *testing.T) {
 }
 
 // TestValidateMaxBodyBytesNegative pins the negative max_body_bytes load
-// rejection (f52630ed round 2): a negative cap would poison the decode
-// budget's sign-sensitive reservation arithmetic — load validation refuses
-// it before any gateway can serve.
+// rejection (f52630ed round 2) and the overflow upper bound (round 3): a
+// negative cap would poison the decode budget's sign-sensitive reservation
+// arithmetic, and a cap near MaxInt64 would overflow the budget multiply
+// into negatives — load validation refuses both before any gateway can
+// serve.
 func TestValidateMaxBodyBytesNegative(t *testing.T) {
 	logger := testLogger()
 
@@ -402,7 +404,19 @@ func TestValidateMaxBodyBytesNegative(t *testing.T) {
 		t.Fatalf("negative max_body_bytes not rejected: %v", errs)
 	}
 
-	for _, valid := range []int64{0, 1 << 20} {
+	overflow := &Config{Server: ServerConfig{MaxBodyBytes: int64(1) << 62}}
+	errs = collectValidationErrors(context.Background(), overflow, map[string]*Provider{}, false, logger)
+	found = false
+	for _, e := range errs {
+		if strings.Contains(e, "server.max_body_bytes must be <=") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("overflowing max_body_bytes not rejected: %v", errs)
+	}
+
+	for _, valid := range []int64{0, 1 << 20, 1 << 40} {
 		ok := &Config{Server: ServerConfig{MaxBodyBytes: valid}}
 		errs := collectValidationErrors(context.Background(), ok, map[string]*Provider{}, false, logger)
 		for _, e := range errs {

@@ -526,8 +526,6 @@ func TestReleaseCloserIdempotent(t *testing.T) {
 // vocabulary, for the primary credential too.
 func TestDecodeFailureRecordsAuthDenial(t *testing.T) {
 	up := newCapturingChatUpstream(t)
-	// Constructed from parts: a credential-shaped literal in this file
-	// trips the harness file-guard (observed rewriting it to REDACTED).
 	// Constructed from runes: credential-shaped literals in this file trip
 	// the harness file-guard (observed rewriting them to REDACTED).
 	primaryRunes := []rune{'p', 'r', 'i', 'm', 'a', 'r', 'y', '-', 't', 'o', 'k', 'e', 'n', '-', '0', '1'}

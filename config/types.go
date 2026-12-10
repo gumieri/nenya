@@ -11,6 +11,12 @@ import (
 
 const MaxTimeoutSeconds = 86400 // 24 hours
 
+// maxSaneMaxBodyBytes bounds server.max_body_bytes (f52630ed round 3): a
+// cap near MaxInt64 would overflow the decode-budget arithmetic (cap x
+// multiplier) into negatives, silently refusing every compressed request.
+// One pebibyte is far above any legitimate body cap.
+const maxSaneMaxBodyBytes = int64(1) << 50
+
 const (
 	CacheModeExplicit  = "explicit"
 	CacheModeAutomatic = "automatic"
