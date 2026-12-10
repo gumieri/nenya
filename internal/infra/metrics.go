@@ -103,6 +103,9 @@ type Metrics struct {
 	// skillBlocksEnveloped counts skill-shaped instruction blocks enveloped
 	// as untrusted by the skill interceptor (901e40cb).
 	skillBlocksEnveloped sync.Map
+	// requestCompression counts request-body decompression outcomes by
+	// encoding (f52630ed).
+	requestCompression sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -640,6 +643,8 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Injections that served a stale MCP server's last-known catalog (transport dead, catalog retained; the next tool call lazily reconnects).", &m.mcpStaleServes)
 	m.writeCounterMap(w, "nenya_skill_blocks_enveloped_total",
 		"Skill-shaped instruction blocks enveloped as untrusted data by the skill interceptor (901e40cb).", &m.skillBlocksEnveloped)
+	m.writeCounterMap(w, "nenya_request_compression_total",
+		"Request-body decompression outcomes by encoding and outcome (decoded | bomb_rejected | budget_rejected | corrupt | unsupported; f52630ed).", &m.requestCompression)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -1913,6 +1918,19 @@ func (m *Metrics) RecordSkillBlocksEnveloped(n int) {
 	}
 	e := getOrCreateEntry(&m.skillBlocksEnveloped, map[string]string{})
 	e.value.Add(uint64(n))
+}
+
+// RecordRequestCompression records one request-body decompression outcome
+// (f52630ed): decoded (transparent decompression), bomb_rejected (the
+// ratio/hard-cap guard), budget_rejected (503 backpressure), corrupt
+// (invalid gzip), or unsupported (an encoding without a decoder).
+// Nil-safe.
+func (m *Metrics) RecordRequestCompression(encoding, outcome string) {
+	if m == nil || encoding == "" || outcome == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.requestCompression, map[string]string{"encoding": encoding, "outcome": outcome})
+	e.value.Add(1)
 }
 
 // RecordMCPStaleCatalogServe records one injection that served a stale
