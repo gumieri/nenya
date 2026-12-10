@@ -218,6 +218,15 @@ func (p *Proxy) chainEndpoint(method, path string, requireAuth bool, handler fun
 		var apiKey *config.ApiKey
 		var ok bool
 		if requireAuth {
+			// f52630ed (round 2): authentication may transparently replace
+			// r.Body with a budget-carrying decoded stream, and net/http
+			// only closes the PRE-handler body it captured — every path
+			// that never reads the replaced body (GET /v1/models, 429
+			// denials, method early-returns, pprof) would leak the decoded
+			// reservation permanently. Close whatever is installed when
+			// this chain returns (releaseCloser's release is idempotent;
+			// double-closing an untouched net/http body is safe).
+			defer func() { _ = r.Body.Close() }()
 			apiKey, ok = p.authenticateAndAuthorize(r, w)
 			if !ok {
 				return
@@ -428,7 +437,7 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 	// or the admin credential alone would ship compressed bodies to the
 	// handlers and 400 on every gzip request — round 1).
 	if apiKey == nil {
-		if !p.decodeInboundBody(gw, w, r) {
+		if !p.decodeInboundBody(gw, w, r, apiKey) {
 			return nil, false
 		}
 		gw.Metrics.RecordAuthSuccess("client_token", "primary")
@@ -467,7 +476,7 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 	// agent scoping and every downstream body cap bound the DECOMPRESSED
 	// size; all authed body-reading endpoints (chat routes, /v1/embeddings,
 	// /v1/responses, /proxy/*) decode here.
-	if !p.decodeInboundBody(gw, w, r) {
+	if !p.decodeInboundBody(gw, w, r, apiKey) {
 		return nil, false
 	}
 
@@ -511,16 +520,33 @@ func expiredKeyReason(apiKey *config.ApiKey) (string, bool) {
 }
 
 // decodeInboundBody transparently decompresses a gzip/x-gzip request body
-// after authentication (f52630ed); on failure it writes the structured
-// error and returns false. Both credential paths — the primary token and
-// API keys — decode before any body read, so no authed handler ever
-// receives a still-compressed body.
-func (p *Proxy) decodeInboundBody(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) bool {
+// after authentication (f52630ed); on failure it records the auth denial
+// telemetry, writes the structured error, and returns false. Both
+// credential paths — the primary token and API keys — decode before any
+// body read, so no authed handler ever receives a still-compressed body.
+func (p *Proxy) decodeInboundBody(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) bool {
 	if herr := p.decodeRequestEnvelope(gw, r, gw.Config.Server.MaxBodyBytes); herr != nil {
+		// Auth-denial telemetry: a failing decode after successful
+		// authentication was previously invisible to auth metrics
+		// (round 2) — only request_compression saw it.
+		gw.Metrics.IncAuthDenials(apiKey.Name, decodeDenialReason(herr.Code))
 		writeStructuredError(w, herr.Code, herr.Kind, herr.Message)
 		return false
 	}
 	return true
+}
+
+// decodeDenialReason maps a decode rejection onto the closed auth-denial
+// reason vocabulary (round 2).
+func decodeDenialReason(code int) string {
+	switch code {
+	case http.StatusRequestEntityTooLarge:
+		return "payload_too_large"
+	case http.StatusServiceUnavailable:
+		return "rate_limited"
+	default:
+		return "invalid_body"
+	}
 }
 
 // enforceChatAgentScoping enforces per-key agent scoping on the chat wire

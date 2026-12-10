@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/nenya/internal/gateway"
@@ -103,16 +104,20 @@ func (a *decodedAccountingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// releaseCloser releases the budget reservation on Close.
+// releaseCloser releases the budget reservation exactly once on Close
+// (idempotent — round 2: the close may come from extractAgentName, the
+// chain-level deferred close, or net/http's own pre-handler-body close,
+// in any combination).
 type releaseCloser struct {
-	rc        io.ReadCloser
-	inFlight  *atomic.Int64
-	_reserved int64
+	rc       io.ReadCloser
+	inFlight *atomic.Int64
+	once     sync.Once
+	reserved int64
 }
 
 func (r *releaseCloser) Read(p []byte) (int, error) { return r.rc.Read(p) }
 func (r *releaseCloser) Close() error {
-	r.inFlight.Add(-r._reserved)
+	r.once.Do(func() { r.inFlight.Add(-r.reserved) })
 	return r.rc.Close()
 }
 
@@ -198,9 +203,9 @@ func (p *Proxy) decodeRequestEnvelope(gw *gateway.NenyaGateway, r *http.Request,
 		encoding:  encoding,
 	}
 	r.Body = &releaseCloser{
-		rc:        io.NopCloser(accounting),
-		inFlight:  &decodedInFlight,
-		_reserved: maxBodyBytes,
+		rc:       io.NopCloser(accounting),
+		inFlight: &decodedInFlight,
+		reserved: maxBodyBytes,
 	}
 	// The downstream now sees decoded bytes: the transport framing headers
 	// no longer describe it, and the declared length (the WIRE size) would

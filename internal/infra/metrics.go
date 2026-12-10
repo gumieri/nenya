@@ -1923,8 +1923,9 @@ func (m *Metrics) RecordSkillBlocksEnveloped(n int) {
 // RecordRequestCompression records one request-body decompression outcome
 // (f52630ed): decoded (transparent decompression), bomb_rejected (the
 // ratio/hard-cap guard), budget_rejected (503 backpressure), corrupt
-// (invalid gzip), or unsupported (an encoding without a decoder).
-// Nil-safe.
+// (invalid gzip), or unsupported (an encoding without a decoder — unknown
+// encodings collapse to the closed _unsupported_ label, never the raw
+// client-controlled value). Nil-safe.
 func (m *Metrics) RecordRequestCompression(encoding, outcome string) {
 	if m == nil || encoding == "" || outcome == "" {
 		return

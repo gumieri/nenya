@@ -150,9 +150,10 @@ func TestUnauthenticatedGzipBombIsUnauthorized(t *testing.T) {
 }
 
 // TestUnsupportedEncoding415 pins the decoder boundary: encodings without
-// a decoder (zstd — the stdlib has none and dependencies require human
-// authorization — deflate, brotli) are refused with 415, not decoded
-// garbage.
+// an implementation (zstd — the stdlib has no decoder and dependencies
+// require human authorization; deflate and brotli are unimplemented by the
+// same scope choice — compress/zlib exists but the encoding set is
+// deliberate) are refused with 415, not decoded garbage.
 func TestUnsupportedEncoding415(t *testing.T) {
 	up := newCapturingChatUpstream(t)
 	p := newSessionProxy(t, up.srv.URL)
@@ -234,6 +235,9 @@ func TestIdentityEncodingUntouched(t *testing.T) {
 func TestGzipDecodeFailureBudgetReleased(t *testing.T) {
 	up := newCapturingChatUpstream(t)
 	p := newSessionProxy(t, up.srv.URL)
+	// The counter is package-global: assert the delta, never an absolute
+	// zero (round 2).
+	before := decodedInFlight.Load()
 	bomb := gzippedBody(t, strings.Repeat("\x00", 64<<20))
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bomb))
 	req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
@@ -243,8 +247,8 @@ func TestGzipDecodeFailureBudgetReleased(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413", rec.Code)
 	}
-	if inFlight := decodedInFlight.Load(); inFlight != 0 {
-		t.Fatalf("decoded budget leaked: %d bytes still reserved", inFlight)
+	if after := decodedInFlight.Load(); after != before {
+		t.Fatalf("decoded budget leaked: %d → %d bytes reserved", before, after)
 	}
 	// The next decompressed request must succeed (the budget freed).
 	compressed := gzippedBody(t, gzipTestBody)
@@ -303,9 +307,10 @@ func TestDecodeRequestEnvelopeFramingReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read decoded: %v", err)
 	}
-	// Mirror net/http's post-handler close so the budget reservation is
-	// released — this pin bypasses extractAgentName's close (non-chat
-	// invocation shape), and the counter is package-global.
+	// Release the budget reservation: production releases via the
+	// chainEndpoint deferred close (net/http only closes the PRE-handler
+	// body — round 2), which this manual invocation bypasses; the counter
+	// is package-global.
 	_ = req.Body.Close()
 	if !strings.Contains(string(raw), "compress me please") {
 		t.Fatalf("the body is not the decoded payload: %q", string(raw)[:min(80, len(raw))])
@@ -363,7 +368,7 @@ func TestPrimaryTokenGzipRoundTrip(t *testing.T) {
 		t.Fatalf("status = %d, want 200 (primary path must decode): %s", rec.Code, rec.Body.String())
 	}
 	if body, _ := up.snapshot(); !strings.Contains(body, "compress me please") {
-		t.Fatalf("the upstream received compressed/lossy bytes:\\n%s", body)
+		t.Fatalf("the upstream received compressed/lossy bytes:\n%s", body)
 	}
 }
 
@@ -471,5 +476,31 @@ func TestDecodeNegativeCapClamps(t *testing.T) {
 	}
 	if after := decodedInFlight.Load(); after != before {
 		t.Fatalf("the nil-body path leaked the reservation: %d → %d", before, after)
+	}
+}
+
+// TestIgnoredBodyReleasesBudget pins the round-2 [H] fix: net/http closes
+// only the PRE-handler body, so any authed path that never READS the
+// decoded body (GET /v1/models ignores bodies entirely) previously leaked
+// the reservation permanently — a few such requests 503'd ALL gzip
+// decoding until restart. The chain-level deferred close must release it.
+func TestIgnoredBodyReleasesBudget(t *testing.T) {
+	up := newCapturingChatUpstream(t)
+	p := newSessionProxy(t, up.srv.URL)
+	before := decodedInFlight.Load()
+
+	for i := range 4 {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models",
+			bytes.NewReader(gzippedBody(t, gzipTestBody)))
+		req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
+		req.Header.Set("Content-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if after := decodedInFlight.Load(); after != before {
+		t.Fatalf("the ignored-body path leaked the reservation: %d → %d (4 requests = 40 MiB of dead budget)", before, after)
 	}
 }
