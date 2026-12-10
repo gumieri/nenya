@@ -110,16 +110,23 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 	if gotEntries == 0 {
 		t.Fatal("the recovered engine summary was not cached")
 	}
-	// The cached head is the ENGINE summary (the compaction wraps it in the
-	// summary envelope, so assert on the cache entry itself).
+	// The cached head is the ENGINE summary at its SHIPPED size (round 2 of
+	// 06d4cf8a: the window caches the validated, final-size artifact — what
+	// ships is what's cached). SummaryMaxRunes=64 is below the envelope
+	// overhead, so headRuneBudget degenerates to 1 and the engine text
+	// trims to its leading rune; the invariant under test is that the
+	// cached entry is the engine output (never the truncation fallback).
 	cache.mu.Lock()
 	var cachedSummary string
 	for _, elem := range cache.entries {
 		cachedSummary = elem.Value.(*summaryCacheEntry).summary
 	}
 	cache.mu.Unlock()
-	if !strings.Contains(cachedSummary, "summary-") {
-		t.Fatalf("the cached head is not the engine summary: %q", cachedSummary)
+	if cachedSummary == "" || strings.Contains(cachedSummary, "alpha") {
+		t.Fatalf("the cached head is the truncation fallback, not the engine summary: %q", cachedSummary)
+	}
+	if !strings.HasPrefix("summary-2", cachedSummary) {
+		t.Fatalf("the cached head is not the engine summary at its shipped size: %q", cachedSummary)
 	}
 	if strings.Contains(serialize(payload2), "alpha") {
 		t.Fatalf("the engine summary must replace truncated history: %s", serialize(payload2))
