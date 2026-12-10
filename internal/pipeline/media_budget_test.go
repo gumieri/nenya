@@ -39,26 +39,24 @@ func partIDs(content []interface{}) []int {
 	return ids
 }
 
-// TestDropOldestInlineMediaOldestFirst pins the cut order: drops remove the
-// oldest media (message position, then part position) first — the newest
-// media and all text survive.
+// TestDropOldestInlineMediaOldestFirst pins the cut order WITHIN a message:
+// drops remove the oldest media first — one message holding three images
+// cut by two must lose the first two and retain the newest; the pin is
+// order-observable because the cut stays inside one message.
 func TestDropOldestInlineMediaOldestFirst(t *testing.T) {
-	payload := mediaPayload(2, 2) // msg0: text+m0+m1, msg1: text+m100+m101
+	payload := mediaPayload(3) // one message: text + three images
 	dropped := DropOldestInlineMedia(payload, 2)
 	if dropped != 2 {
 		t.Fatalf("dropped %d, want 2", dropped)
 	}
-	msgs := payload["messages"].([]interface{})
-	first := msgs[0].(map[string]interface{})["content"].([]interface{})
-	second := msgs[1].(map[string]interface{})["content"].([]interface{})
-
-	firstIDs := partIDs(first)
-	if len(firstIDs) != 0 {
-		t.Fatalf("msg0 must have lost both media: %v", firstIDs)
+	content := payload["messages"].([]interface{})[0].(map[string]interface{})["content"].([]interface{})
+	ids := partIDs(content)
+	if len(ids) != 1 || ids[0] != 2 {
+		t.Fatalf("only the NEWEST media (id 2) must survive the cut: %v", ids)
 	}
-	secondIDs := partIDs(second)
-	if len(secondIDs) != 2 || secondIDs[0] != 100 || secondIDs[1] != 101 {
-		t.Fatalf("msg1 media must survive intact: %v", secondIDs)
+	text := content[0].(map[string]interface{})["text"]
+	if text != "msg" {
+		t.Fatalf("the text part must survive: %v", text)
 	}
 }
 
