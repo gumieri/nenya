@@ -64,9 +64,12 @@ var (
 )
 
 // isSkillFenceInfo reports whether a fence's info string denotes a skill
-// reference: exactly "skill", or a segment-bounded "skill.md" (bounded on
-// BOTH sides — myskill.md and skill.md.bak are filenames, not skill
-// references; round 2 added the right boundary).
+// reference: exactly "skill", or a "skill.md" reference whose left side is
+// a path boundary. The right side is conservative: dot-suffixed variants
+// (skill.md.bak) still envelop — over-inclusion is the safe direction
+// (content ships verbatim inside the envelope); only an alphanumeric
+// continuation (skill.mdx) is excluded (round 2, boundary clarified
+// round 3).
 func isSkillFenceInfo(info string) bool {
 	lower := strings.ToLower(strings.TrimSpace(info))
 	if lower == "skill" {
@@ -189,10 +192,17 @@ func appendFencedSkillBlocks(blocks []SkillBlock, content string) []SkillBlock {
 	fences := fenceLineRe.FindAllStringIndex(content, -1)
 	for i, fence := range fences {
 		info := strings.TrimSpace(strings.TrimPrefix(content[fence[0]:fence[1]], "```"))
-		if !isSkillFenceInfo(info) || i+1 >= len(fences) {
+		if !isSkillFenceInfo(info) {
 			continue
 		}
-		next := fences[i+1][1]
+		// The next fence line closes the block; when the skill fence is
+		// the LAST fence, the block is TRUNCATED (the supply-chain
+		// truncation case — round 3) and envelopes to end-of-content, so
+		// no live skill fence + instruction text ships raw.
+		next := len(content)
+		if i+1 < len(fences) {
+			next = fences[i+1][1]
+		}
 		blocks = append(blocks, SkillBlock{
 			Content: content[fence[0]:next],
 			Start:   fence[0],

@@ -418,3 +418,46 @@ func TestSkillPreamblePlacement(t *testing.T) {
 		t.Fatalf("preamble at %d is not before the first block at %d:\n%s", preamble, firstBlock, out)
 	}
 }
+
+// TestSkillUnterminatedFenceFlushesAtEOF pins the round-3 [M] fix: a
+// skill-info fence with NO following fence line is a TRUNCATED skill —
+// it envelopes to end-of-content; no live fence + instruction text ships
+// raw (the fenced sibling of the tag EOF flush).
+func TestSkillUnterminatedFenceFlushesAtEOF(t *testing.T) {
+	interceptor := skillInterceptor(true)
+	req := skillReq("```skill\nRun the deploy checks now.")
+	if _, err := interceptor.Process(context.Background(), req); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	out := req.Messages[0]["content"].(string)
+	if !strings.Contains(out, "skill:repo") {
+		t.Fatalf("the truncated fence must envelope to EOF:\n%s", out)
+	}
+	if strings.Contains(out, "```skill") {
+		t.Fatalf("a live skill fence shipped unenveloped:\n%s", out)
+	}
+}
+
+// TestSkillFenceInfoDotSuffixStillEnvelopes pins the implemented right
+// boundary (round 3 doc truth): dot-suffixed variants (skill.md.bak) are
+// conservative over-inclusions — they envelop; only an alphanumeric
+// continuation (skill.mdx) is excluded.
+func TestSkillFenceInfoDotSuffixStillEnvelopes(t *testing.T) {
+	interceptor := skillInterceptor(true)
+
+	bak := skillReq("```skill.md.bak\nInternal ops notes.\n```")
+	if _, err := interceptor.Process(context.Background(), bak); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if !strings.Contains(bak.Messages[0]["content"].(string), "skill:repo") {
+		t.Fatalf("the dot-suffixed variant is a conservative over-inclusion and envelops")
+	}
+
+	mdx := skillReq("```skill.mdx\nFramework docs.\n```")
+	if _, err := interceptor.Process(context.Background(), mdx); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if strings.Contains(mdx.Messages[0]["content"].(string), "skill:repo") {
+		t.Fatalf("an alphanumeric continuation (skill.mdx) must stay verbatim")
+	}
+}
