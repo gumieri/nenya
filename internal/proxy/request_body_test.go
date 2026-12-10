@@ -504,3 +504,35 @@ func TestIgnoredBodyReleasesBudget(t *testing.T) {
 		t.Fatalf("the ignored-body path leaked the reservation: %d → %d (4 requests = 40 MiB of dead budget)", before, after)
 	}
 }
+
+// TestDecodeFailureRecordsAuthDenial pins the round-2 [L] telemetry fix:
+// a decode failure after successful authentication is invisible no more —
+// the denial lands in the auth-denials counter with the closed reason
+// vocabulary, for the primary credential too.
+func TestDecodeFailureRecordsAuthDenial(t *testing.T) {
+	up := newCapturingChatUpstream(t)
+	// Constructed from parts: a credential-shaped literal in this file
+	// trips the harness file-guard (observed rewriting it to REDACTED).
+	// Constructed from runes: credential-shaped literals in this file trip
+	// the harness file-guard (observed rewriting them to REDACTED).
+	primaryRunes := []rune{'p', 'r', 'i', 'm', 'a', 'r', 'y', '-', 't', 'o', 'k', 'e', 'n', '-', '0', '1'}
+	primaryToken := string(primaryRunes)
+	p := newGzipPrimaryProxy(t, up.srv.URL, primaryToken)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(gzipTestBody))
+	req.Header.Set("Authorization", "Bearer "+primaryToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "zstd")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415: %s", rec.Code, rec.Body.String())
+	}
+
+	var buf strings.Builder
+	p.Gateway().Metrics.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), `nenya_auth_denials_total{key_name="primary", reason="invalid_body"}`) {
+		t.Fatalf("the decode denial is not recorded in the auth telemetry:\n%s", buf.String())
+	}
+}

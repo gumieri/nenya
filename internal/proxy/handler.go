@@ -437,11 +437,12 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 	// or the admin credential alone would ship compressed bodies to the
 	// handlers and 400 on every gzip request — round 1).
 	if apiKey == nil {
-		if !p.decodeInboundBody(gw, w, r, apiKey) {
+		primary := &config.ApiKey{Name: "primary", Roles: []string{"admin"}, Enabled: true}
+		if !p.decodeInboundBody(gw, w, r, primary) {
 			return nil, false
 		}
 		gw.Metrics.RecordAuthSuccess("client_token", "primary")
-		return &config.ApiKey{Name: "primary", Roles: []string{"admin"}, Enabled: true}, true
+		return primary, true
 	}
 
 	if !apiKey.Enabled {
