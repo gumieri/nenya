@@ -39,7 +39,12 @@ type Client struct {
 	// re-mark the client initialized and leave a live SSE session on a
 	// "closed" client (AUD-09 review — realistic under the reload drain,
 	// where Close lands while in-flight CallTools still recover).
-	closed     atomic.Bool
+	closed atomic.Bool
+	// gone records a PROVABLY removed endpoint (404/410 on the connect or
+	// reconnect handshake — ErrServerGone): a permanent mark, so the
+	// gateway stops serving the stale catalog and fails selection closed
+	// instead of retrying a removed URL forever (c255b375).
+	gone       atomic.Bool
 	serverInfo ImplementationInfo
 	// instructions is the initialize result's usage guidance (NENYA-371),
 	// guarded by mu like serverInfo.
@@ -137,6 +142,7 @@ func (c *Client) currentTransport() Transport {
 func (c *Client) Initialize(ctx context.Context) error {
 	tr := c.currentTransport()
 	if err := tr.Connect(ctx); err != nil {
+		c.markGoneIfRemoved(err)
 		return fmt.Errorf("connect failed: %w", err)
 	}
 
@@ -162,6 +168,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 	}
 	if err != nil {
 		_ = tr.Close()
+		c.markGoneIfRemoved(err)
 		return fmt.Errorf("initialize failed: %w", err)
 	}
 
@@ -324,6 +331,23 @@ func (c *Client) Ready() bool {
 	return c.initialized.Load() && c.currentTransport().Ready()
 }
 
+// Gone reports whether the endpoint was PROVABLY removed (404/410 on a
+// connect or reconnect handshake): the mark is permanent — recovery cannot
+// succeed against a removed URL — so the gateway hard-drops the server
+// (fails selection closed, stops serving the stale catalog) instead of
+// retrying forever (c255b375).
+func (c *Client) Gone() bool {
+	return c.gone.Load()
+}
+
+// markGoneIfRemoved records the permanent gone mark when err classifies as
+// ErrServerGone.
+func (c *Client) markGoneIfRemoved(err error) {
+	if errors.Is(err, ErrServerGone) {
+		c.gone.Store(true)
+	}
+}
+
 // Recover rebuilds the transport and re-runs the initialization handshake
 // after a broken or expired server session (server restart, endpoint
 // rotation). Recovery is single-flight: the first caller performs the
@@ -350,6 +374,7 @@ func (c *Client) Recover(ctx context.Context) error {
 	}
 
 	if err := c.reinitialize(ctx); err != nil {
+		c.markGoneIfRemoved(err)
 		return err
 	}
 

@@ -98,9 +98,19 @@ func InjectMCPTools(h Host, gw *gateway.NenyaGateway, payload map[string]interfa
 func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, req *chatRequest) ([]map[string]any, []mcp.Tool) {
 	agentName := req.AgentName
 	client, ok := gw.MCPClients[serverName]
-	if !ok || !client.Ready() {
-		gw.Logger.Warn("MCP server not available, skipping tool injection",
+	if !ok {
+		gw.Logger.Warn("MCP server not configured, skipping tool injection",
 			"server", serverName, "agent", agentName)
+		return nil, nil
+	}
+	if client.Gone() {
+		// c255b375: a provably removed endpoint never serves its catalog —
+		// mark the unavailability here too: a RUNTIME drop (the endpoint
+		// answered 404/410 on a mid-session reconnect) has no discovery
+		// pass to record it, so selection fails closed from this request on.
+		gw.Logger.Warn("MCP server endpoint removed; skipping tool injection",
+			"server", serverName, "agent", agentName)
+		gw.MarkMCPUnavailable(serverName, "endpoint removed (404/410)")
 		return nil, nil
 	}
 	tools := client.ListTools()
@@ -108,6 +118,18 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Logger.Warn("MCP server returned no tools",
 			"server", serverName, "agent", agentName)
 		return nil, nil
+	}
+	if !client.Ready() {
+		// c255b375: the transport broke mid-session but the last-known
+		// catalog survives — serve it MARKED STALE instead of blanking the
+		// server's tool surface. The next tool call lazily reconnects
+		// (CallTool's single-flight Recover); a reconnect that classifies
+		// the endpoint as removed hard-drops the server (Gone above).
+		gw.Logger.Warn("MCP server unavailable; serving the last-known catalog as stale",
+			"server", serverName, "agent", agentName, "tools", len(tools))
+		gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusStale, nil)
+		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
+		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
 	granted := grantedToolsForServer(gw, req.APIKey, serverName, agentName, tools)
 	if len(granted) == 0 {

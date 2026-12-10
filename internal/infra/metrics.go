@@ -97,6 +97,9 @@ type Metrics struct {
 	// and outcome (valid | valid_retry | invalid_retry | invalid_terminal;
 	// 06d4cf8a).
 	summaryValidation sync.Map
+	// mcpStaleServes counts injections that served a stale MCP server's
+	// last-known catalog (transport dead, catalog retained — c255b375).
+	mcpStaleServes sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -629,6 +632,8 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Summary-fidelity gate fallbacks by action (strict = summary replaced by truncation; log/error = summary kept fail-open).", &m.summaryGateFallbacks)
 	m.writeCounterMap(w, "nenya_summary_validation_total",
 		"Engine-summary validation outcomes by site and outcome (valid | valid_retry | invalid_retry | invalid_terminal; invalid_terminal = the call site failed closed).", &m.summaryValidation)
+	m.writeCounterMap(w, "nenya_mcp_stale_catalog_serves_total",
+		"Injections that served a stale MCP server's last-known catalog (transport dead, catalog retained; the next tool call lazily reconnects).", &m.mcpStaleServes)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -1886,6 +1891,17 @@ func (m *Metrics) RecordParamRejectRetry(agent, provider, model string) {
 		"provider": provider,
 		"model":    model,
 	})
+	e.value.Add(1)
+}
+
+// RecordMCPStaleCatalogServe records one injection that served a stale
+// (transport-dead but catalog-retained) MCP server's last-known tools
+// (c255b375). Nil-safe.
+func (m *Metrics) RecordMCPStaleCatalogServe(server string) {
+	if m == nil || server == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.mcpStaleServes, map[string]string{"server": server})
 	e.value.Add(1)
 }
 

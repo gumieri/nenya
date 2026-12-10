@@ -1624,6 +1624,12 @@ const (
 	MCPServerStatusOK          = "ok"
 	MCPServerStatusDiscovering = "discovering"
 	MCPServerStatusFailed      = "failed"
+	// MCPServerStatusStale marks a server whose transport broke mid-session
+	// but whose last-known catalog is still being SERVED (c255b375): the
+	// surface stays alive, the next tool call lazily reconnects, and the
+	// state is visible in /statsz instead of the server silently dropping
+	// out of the injected set.
+	MCPServerStatusStale = "stale"
 )
 
 // MCPServerStatusEntry is the last discovery outcome for one configured MCP
@@ -1641,7 +1647,7 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 		return
 	}
 	switch status {
-	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed:
+	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed, MCPServerStatusStale:
 	default:
 		return
 	}
@@ -1863,6 +1869,17 @@ func (g *NenyaGateway) buildMCPToolIndex(ctx context.Context, logger *slog.Logge
 			}
 			// NENYA-152: a dead server stays skipped, but the failure is
 			// visible (WARN + /statsz status + counter), never silent.
+			// c255b375: a 404/410 handshake is a PROVABLY removed endpoint —
+			// hard-drop it (fail selection closed) instead of the plain
+			// skip a merely-down server gets.
+			if errors.Is(err, mcp.ErrServerGone) || client.Gone() {
+				logger.Error("MCP endpoint removed (404/410); hard-dropping the server",
+					"server", name, "err", err)
+				g.MarkMCPUnavailable(name, "endpoint removed (404/410)")
+				g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+				g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+				continue
+			}
 			logger.Warn("MCP server unreachable, skipping tool discovery",
 				"server", name, "err", err)
 			g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
@@ -1874,6 +1891,14 @@ func (g *NenyaGateway) buildMCPToolIndex(ctx context.Context, logger *slog.Logge
 		tools, err := client.RefreshTools(toolsCtx)
 		cancel()
 		if err != nil {
+			if errors.Is(err, mcp.ErrServerGone) || client.Gone() {
+				logger.Error("MCP endpoint removed (404/410); hard-dropping the server",
+					"server", name, "err", err)
+				g.MarkMCPUnavailable(name, "endpoint removed (404/410)")
+				g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+				g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+				continue
+			}
 			logger.Warn("MCP tool list refresh failed",
 				"server", name, "err", err)
 			g.SetMCPServerStatus(name, MCPServerStatusFailed, err)

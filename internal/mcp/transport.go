@@ -29,6 +29,12 @@ var (
 	// closed on it: a server the operator declared credentialed must not
 	// silently degrade into a tool-less request (NENYA-183).
 	ErrAuthRejected = errors.New("MCP server rejected the configured credential")
+	// ErrServerGone classifies a 404/410 that proves the endpoint is
+	// removed: a 410 in any state, or a 404 on the legacy SSE handshake
+	// (which has no session semantics — the URL is neither a streamable nor
+	// a legacy endpoint). Callers hard-drop the server instead of serving a
+	// stale catalog forever (c255b375).
+	ErrServerGone = errors.New("MCP endpoint removed (404/410)")
 	// ErrTransportClosed is returned when the transport has been closed.
 	ErrTransportClosed = errors.New("mcp transport: closed")
 	// ErrTransportNotReady is returned when no live SSE stream is available.
@@ -117,6 +123,12 @@ type sseEvent struct {
 func classifyConnectStatus(status int) error {
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return fmt.Errorf("%w: status %d", ErrAuthRejected, status)
+	}
+	if status == http.StatusNotFound || status == http.StatusGone {
+		// The legacy SSE handshake has no session semantics: a 404 here
+		// means the URL is neither a streamable nor a legacy endpoint —
+		// the endpoint is removed (c255b375).
+		return fmt.Errorf("%w: status %d", ErrServerGone, status)
 	}
 	return fmt.Errorf("SSE connection returned status %d", status)
 }
