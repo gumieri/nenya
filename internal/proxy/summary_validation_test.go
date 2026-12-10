@@ -223,7 +223,9 @@ func TestBouncerAllowsFullyFencedOutput(t *testing.T) {
 // blank guard is the only defense against swapping the history for an empty
 // envelope — it must hold in that mode too.
 func TestSummarizeMessagesBeltRefusesBlankWhenValidationDisabled(t *testing.T) {
-	gw, _ := newScriptedEngineGateway(t, true, []string{""})
+	// Whitespace-only output must refuse the swap exactly like "" — the
+	// belt is blank-shaped, not exact-empty.
+	gw, _ := newScriptedEngineGateway(t, true, []string{"   \n\t"})
 	gw.Config.Governance.SummaryValidation = &config.SummaryValidationConfig{Enabled: config.PtrTo(false)}
 	p := &Proxy{}
 	messages := []interface{}{

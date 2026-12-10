@@ -288,8 +288,15 @@ func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 			t.Fatalf("CJK-terminated tail rejected: %v", err)
 		}
 		quoted := "「このセッションではリトライループの設計とフェイルオーバーの順序、そしてクールダウン戦略について詳細に検討した」"
+		if len([]rune(quoted)) <= 40 {
+			t.Fatalf("fixture must exceed the 40-rune short-tail exemption")
+		}
 		if err := ValidateEngineSummary(quoted); err != nil {
 			t.Fatalf("CJK closing-bracket tail rejected: %v", err)
+		}
+		corner := "このセッションではリトライループの設計とフェイルオーバーの順序、そしてクールダウン戦略について詳細に検討した。『続報を待つ』"
+		if err := ValidateEngineSummary(corner); err != nil {
+			t.Fatalf("CJK corner-bracket tail rejected: %v", err)
 		}
 	})
 	t.Run("indented continuation line is not truncated", func(t *testing.T) {
