@@ -143,6 +143,18 @@ func TestSkillInterceptorNonSkillUntouched(t *testing.T) {
 	if !res2.Skip || req2.Messages[0]["content"].(string) != doc {
 		t.Fatalf("a non-skill frontmatter pair must stay verbatim: %q", req2.Messages[0]["content"].(string))
 	}
+
+	// A SINGLE description key is the realistic false-positive class
+	// (compose/k8s/docs separators): SKILL.md mandates BOTH keys.
+	single := "---\ndescription: x\n---\n\nOrdinary content with one key."
+	req3 := skillReq(single)
+	res3, err := interceptor.Process(context.Background(), req3)
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if !res3.Skip || req3.Messages[0]["content"].(string) != single {
+		t.Fatalf("a single-key frontmatter pair must stay verbatim: %q", req3.Messages[0]["content"].(string))
+	}
 }
 
 func TestSkillInterceptorPerAgentOverride(t *testing.T) {
@@ -216,6 +228,12 @@ func TestSkillNestedCloseDoesNotEscape(t *testing.T) {
 	out := req.Messages[0]["content"].(string)
 	if !strings.Contains(out, "EVIL-TAIL") {
 		t.Fatalf("the nested-close tail escaped the envelope:\n%s", out)
+	}
+	// Inside the envelope the skill tags are DEFANGED: no live skill
+	// closer may survive in the shipped content (a first-close pairing
+	// would leave the tail's closer raw — mutation-observable).
+	if strings.Contains(out, "</skill>") {
+		t.Fatalf("a live skill closer survived the envelope (the tail escaped):\n%s", out)
 	}
 	if strings.Count(out, "skill:repo") != 1 {
 		t.Fatalf("the enveloped tail must not re-detect on later turns:\n%s", out)
