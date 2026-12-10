@@ -423,9 +423,14 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 		return nil, false
 	}
 
-	// Primary token has full access — skip RBAC.
-	// Record success metric for auth telemetry.
+	// Primary token has full access — skip RBAC (but NOT the transparent
+	// request decode: every credential path decodes before any body read,
+	// or the admin credential alone would ship compressed bodies to the
+	// handlers and 400 on every gzip request — round 1).
 	if apiKey == nil {
+		if !p.decodeInboundBody(gw, w, r) {
+			return nil, false
+		}
 		gw.Metrics.RecordAuthSuccess("client_token", "primary")
 		return &config.ApiKey{Name: "primary", Roles: []string{"admin"}, Enabled: true}, true
 	}
@@ -462,8 +467,7 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 	// agent scoping and every downstream body cap bound the DECOMPRESSED
 	// size; all authed body-reading endpoints (chat routes, /v1/embeddings,
 	// /v1/responses, /proxy/*) decode here.
-	if herr := p.decodeRequestEnvelope(gw, w, r, gw.Config.Server.MaxBodyBytes); herr != nil {
-		writeStructuredError(w, herr.Code, herr.Kind, herr.Message)
+	if !p.decodeInboundBody(gw, w, r) {
 		return nil, false
 	}
 
@@ -504,6 +508,19 @@ func expiredKeyReason(apiKey *config.ApiKey) (string, bool) {
 		return "expired", true
 	}
 	return "", false
+}
+
+// decodeInboundBody transparently decompresses a gzip/x-gzip request body
+// after authentication (f52630ed); on failure it writes the structured
+// error and returns false. Both credential paths — the primary token and
+// API keys — decode before any body read, so no authed handler ever
+// receives a still-compressed body.
+func (p *Proxy) decodeInboundBody(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) bool {
+	if herr := p.decodeRequestEnvelope(gw, r, gw.Config.Server.MaxBodyBytes); herr != nil {
+		writeStructuredError(w, herr.Code, herr.Kind, herr.Message)
+		return false
+	}
+	return true
 }
 
 // enforceChatAgentScoping enforces per-key agent scoping on the chat wire

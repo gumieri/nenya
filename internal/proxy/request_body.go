@@ -42,7 +42,11 @@ const (
 
 // decodedBudgetMultiplier is the decoded-bytes budget multiplier (x
 // MaxBodyBytes per concurrent decompressed request); a var so the
-// backpressure pin can zero it (f52630ed).
+// backpressure pin can zero it (f52630ed). The budget bounds CONCURRENT
+// DECODES, not resident memory: actual decoded memory can reach the
+// multiplier times the 50 MiB hard cap (test-settable and process-global —
+// package tests touching it must stay sequential; a t.Parallel test or a
+// leaking test would make the backpressure pins order-dependent).
 var decodedBudgetMultiplier = int64(4)
 
 // decodedInFlight tracks reserved decoded-bytes budget across concurrent
@@ -62,9 +66,9 @@ func (w *wireCountingReader) Read(p []byte) (int, error) {
 }
 
 // decodedAccountingReader wraps the decompressed stream: it counts decoded
-// bytes, enforces the ratio/hard-cap bomb guard as a *http.MaxBytesError
-// (the existing 413 mapping), and mirrors the decoded count for budget
-// release accounting.
+// bytes and enforces the ratio/hard-cap bomb guard as a *http.MaxBytesError
+// (the existing 413 mapping). decodedN does NOT feed budget release — the
+// reservation is a flat per-request charge released in Close.
 type decodedAccountingReader struct {
 	decoded   io.Reader // the gzip stream
 	wireCount *int64
@@ -79,13 +83,22 @@ func (a *decodedAccountingReader) Read(p []byte) (int, error) {
 	a.decodedN += int64(n)
 	// The effective decoded cap is the tighter of the wire-ratio guard
 	// (a tiny wire expanding hugely is a bomb) and the absolute hard cap.
-	cap := *a.wireCount * maxDecompressionRatio
-	if cap > a.hardCap {
-		cap = a.hardCap
+	// Overflow fail-safe: wireCount*ratio needs > ~46 PB of wire to wrap;
+	// a wrapped negative cap makes decodedN > cap true, i.e. bomb_rejected
+	// (§7 — the failure direction is refusal).
+	decodedCap := *a.wireCount * maxDecompressionRatio
+	if decodedCap > a.hardCap {
+		decodedCap = a.hardCap
 	}
-	if *a.wireCount > 0 && a.decodedN > cap {
+	// wireCount > 0 is dead-in-practice defense: gzip.NewReader eagerly
+	// consumed the stream header (>= 10 bytes) before the first decoded
+	// Read, so wireCount is positive here — kept as an invariant guard.
+	if *a.wireCount > 0 && a.decodedN > decodedCap {
+		// Occurrence counter: incremented per breaching Read, not once per
+		// request (a caller retrying Read after the MaxBytesError inflates
+		// it — documented semantics, not a request counter).
 		a.metrics.RecordRequestCompression(a.encoding, "bomb_rejected")
-		return n, &http.MaxBytesError{Limit: cap}
+		return n, &http.MaxBytesError{Limit: decodedCap}
 	}
 	return n, err
 }
@@ -105,31 +118,53 @@ func (r *releaseCloser) Close() error {
 
 // decodeRequestEnvelope transparently decompresses a gzip/x-gzip request
 // body in place: r.Body is replaced with the decoded stream (bounded by
-// wireLimit and the bomb guard), the Content-Encoding and Content-Length
-// headers are dropped, and a decoded-bytes budget reservation is taken
-// (released when the returned body is closed). A nil error means the
-// downstream reads decoded bytes through their existing caps.
-func (p *Proxy) decodeRequestEnvelope(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, maxBodyBytes int64) *httpError {
+// the bomb guard and the caller's MaxBytesReader), the Content-Encoding
+// and Content-Length headers are dropped, and a decoded-bytes budget
+// reservation is taken (released when the returned body is closed). A nil
+// error means the downstream reads decoded bytes through their existing
+// caps.
+//
+// Documented boundaries (round 1): a bodyless request (GET, /debug/pprof)
+// with a spuriously set Content-Encoding: gzip is a 400 — an empty body
+// cannot be valid gzip (RFC 9110), fail closed; stacked codings
+// ("gzip, br") and parameterized values ("gzip;q=1") are 415 — request-side
+// stacking is vanishingly rare and no decoder exists for the second member.
+func (p *Proxy) decodeRequestEnvelope(gw *gateway.NenyaGateway, r *http.Request, maxBodyBytes int64) *httpError {
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	if encoding == "" || encoding == "identity" {
 		return nil
 	}
 	if encoding != "gzip" && encoding != "x-gzip" {
-		gw.Metrics.RecordRequestCompression(encoding, "unsupported")
+		// Closed label: `encoding` is client-controlled and would explode
+		// the metric cardinality (NENYA-144's guard pattern).
+		gw.Metrics.RecordRequestCompression("_unsupported_", "unsupported")
 		return &httpError{
 			Code:    http.StatusUnsupportedMediaType,
 			Message: "unsupported Content-Encoding",
 			Kind:    infra.ErrorKindInvalidRequest,
 		}
 	}
+	if r.Body == nil {
+		// Checked BEFORE the reservation: a nil body (direct invocation
+		// with a hand-built request) must not leak budget.
+		return nil
+	}
+	// Clamp like the auth-time body read: a misconfigured cap must not make
+	// the sign-sensitive reservation arithmetic poison the budget.
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = fallbackAuthBodyLimit
+	}
 
 	// Budget reservation before any decompression work: at most
 	// decodedBudgetMultiplier concurrent decompressed requests of this
 	// gateway's body cap; backpressure with 503 beyond it. A zeroed
 	// multiplier makes the budget zero, so every reservation exceeds it —
-	// decompression is refused entirely (fail closed).
-	if maxBodyBytes > 0 {
-		if reserved := decodedInFlight.Load() + maxBodyBytes; reserved > maxBodyBytes*decodedBudgetMultiplier {
+	// decompression is refused entirely (fail closed). CAS loop: the
+	// check-and-add must be atomic or concurrent decodes over-commit the
+	// bound (§14 shared-state standard).
+	for {
+		reserved := decodedInFlight.Load()
+		if reserved+maxBodyBytes > maxBodyBytes*decodedBudgetMultiplier {
 			gw.Metrics.RecordRequestCompression(encoding, "budget_rejected")
 			return &httpError{
 				Code:    http.StatusServiceUnavailable,
@@ -137,11 +172,9 @@ func (p *Proxy) decodeRequestEnvelope(gw *gateway.NenyaGateway, w http.ResponseW
 				Kind:    infra.ErrorKindRateLimited,
 			}
 		}
-		decodedInFlight.Add(maxBodyBytes)
-	}
-
-	if r.Body == nil {
-		return nil
+		if decodedInFlight.CompareAndSwap(reserved, reserved+maxBodyBytes) {
+			break
+		}
 	}
 
 	var wireN int64

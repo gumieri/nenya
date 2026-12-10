@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -111,11 +112,9 @@ func TestGzipRequestRoundTrip(t *testing.T) {
 func TestGzipBombRejected413(t *testing.T) {
 	up := newCapturingChatUpstream(t)
 	p := newSessionProxy(t, up.srv.URL) // MaxBodyBytes = 10 MiB
-	// ~64 KiB of zeros gzip to ~100 bytes and decompress to 64 MiB — past
-	// both the 200x ratio (12.8 MiB) and the payload cap.
+	// 64 MiB of zeros gzip to ~70 KB of wire — past both the 200x ratio
+	// (14 MiB) and the payload cap (10 MiB).
 	bomb := gzippedBody(t, strings.Repeat("\x00", 64<<20))
-	compressed := gzippedBody(t, strings.Repeat("\x00", 64<<20))
-	_ = compressed
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bomb))
 	req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
@@ -167,6 +166,18 @@ func TestUnsupportedEncoding415(t *testing.T) {
 		if rec.Code != http.StatusUnsupportedMediaType {
 			t.Fatalf("encoding %s: status = %d, want 415: %s", encoding, rec.Code, rec.Body.String())
 		}
+	}
+	// The metric label is CLOSED (round 1 [M]): the raw client-controlled
+	// encoding never becomes a label — hostile clients cannot explode the
+	// series cardinality (NENYA-144's guard pattern).
+	var buf strings.Builder
+	p.Gateway().Metrics.WritePrometheus(&buf)
+	rendered := buf.String()
+	if strings.Contains(rendered, `encoding="zstd"`) || strings.Contains(rendered, `encoding="br"`) {
+		t.Fatalf("a raw client-controlled encoding leaked into a metric label:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, `encoding="_unsupported_", outcome="unsupported"`) {
+		t.Fatalf("the closed _unsupported_ label is not recorded:\n%s", rendered)
 	}
 }
 
@@ -275,7 +286,7 @@ func TestDecodeRequestEnvelopeFramingReset(t *testing.T) {
 	req.Header.Set("Content-Length", "123")
 	req.ContentLength = 123
 
-	if herr := p.decodeRequestEnvelope(gw, httptest.NewRecorder(), req, 10<<20); herr != nil {
+	if herr := p.decodeRequestEnvelope(gw, req, 10<<20); herr != nil {
 		t.Fatalf("decode: %v", herr)
 	}
 	if req.Header.Get("Content-Encoding") != "" {
@@ -292,7 +303,173 @@ func TestDecodeRequestEnvelopeFramingReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read decoded: %v", err)
 	}
+	// Mirror net/http's post-handler close so the budget reservation is
+	// released — this pin bypasses extractAgentName's close (non-chat
+	// invocation shape), and the counter is package-global.
+	_ = req.Body.Close()
 	if !strings.Contains(string(raw), "compress me please") {
 		t.Fatalf("the body is not the decoded payload: %q", string(raw)[:min(80, len(raw))])
+	}
+}
+
+// newGzipPrimaryProxy builds a gateway whose ONLY credential is the
+// primary client token (no API keys), so pins can exercise the
+// primary-token path — the path round 1 review found skipped the decode.
+func newGzipPrimaryProxy(t *testing.T, upstreamURL, primaryToken string) *Proxy {
+	t.Helper()
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	cfg.Providers = map[string]config.ProviderConfig{
+		"test-provider-0": {URL: upstreamURL + "/v1/chat/completions", AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {
+			Strategy: "fallback",
+			Models:   []config.AgentModel{{Provider: "test-provider-0", Model: "test-model"}},
+		},
+	}
+	secrets := &config.SecretsConfig{
+		ClientToken:  primaryToken,
+		ProviderKeys: map[string]string{},
+		ApiKeys:      map[string]config.ApiKey{},
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { _ = gw.Shutdown(context.Background()) })
+	p := &Proxy{}
+	p.StoreGateway(gw)
+	return p
+}
+
+// TestPrimaryTokenGzipRoundTrip pins the round-1 [H] fix: the PRIMARY
+// token path decodes too — a gzip'd body under the admin credential
+// round-trips (previously the primary early-return skipped the decode and
+// every body-reading handler 400'd on compressed bytes).
+func TestPrimaryTokenGzipRoundTrip(t *testing.T) {
+	up := newCapturingChatUpstream(t)
+	const primaryToken = "primary-gzip-roundtrip-tok-01"
+	p := newGzipPrimaryProxy(t, up.srv.URL, primaryToken)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewReader(gzippedBody(t, gzipTestBody)))
+	req.Header.Set("Authorization", "Bearer "+primaryToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (primary path must decode): %s", rec.Code, rec.Body.String())
+	}
+	if body, _ := up.snapshot(); !strings.Contains(body, "compress me please") {
+		t.Fatalf("the upstream received compressed/lossy bytes:\\n%s", body)
+	}
+}
+
+// TestDecoderBombGuardAlone pins the DECODER's bomb guard in isolation
+// (round 1 [L]): MaxBodyBytes is raised ABOVE the hard cap so the
+// auth-time MaxBytesReader cannot be the guard that fires — the ratio cap
+// (200x a ~70 KB wire = 14 MiB) must reject the 64 MiB decode at 413.
+func TestDecoderBombGuardAlone(t *testing.T) {
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 64 << 20 // above maxDecodedHardBytes: the reader cap is out of the picture
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	cfg.Providers = map[string]config.ProviderConfig{
+		"test-provider-0": {URL: "http://127.0.0.1:1/v1/chat/completions", AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {
+			Strategy: "fallback",
+			Models:   []config.AgentModel{{Provider: "test-provider-0", Model: "test-model"}},
+		},
+	}
+	secrets := &config.SecretsConfig{
+		ClientToken:  "decoder-guard-alone-tok-1",
+		ProviderKeys: map[string]string{},
+		ApiKeys:      map[string]config.ApiKey{},
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { _ = gw.Shutdown(context.Background()) })
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	bomb := gzippedBody(t, strings.Repeat("\x00", 64<<20)) // ~70 KB wire → decodes 64 MiB
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bomb))
+	req.Header.Set("Authorization", "Bearer decoder-guard-alone-tok-1")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 from the decoder's ratio guard: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestContentEncodingNormalization pins case/whitespace tolerance
+// (round 1 [L]): "GZIP" and " x-gzip " are the same codings — removing
+// ToLower/TrimSpace must fail these pins.
+func TestContentEncodingNormalization(t *testing.T) {
+	up := newCapturingChatUpstream(t)
+	p := newSessionProxy(t, up.srv.URL)
+
+	for _, encoding := range []string{"GZIP", " x-gzip "} {
+		compressed := gzippedBody(t, gzipTestBody)
+		rec, _ := gzipChatRequest(t, p, compressed, http.Header{"Content-Encoding": {encoding}})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("encoding %q: status = %d, want 200: %s", encoding, rec.Code, rec.Body.String())
+		}
+		if body, _ := up.snapshot(); !strings.Contains(body, "compress me please") {
+			t.Fatalf("encoding %q: the round trip broke", encoding)
+		}
+	}
+}
+
+// TestDecodeNegativeCapClamps pins the round-1 [L] clamp: a misconfigured
+// (negative) body cap clamps to the fallback auth limit instead of making
+// the sign-sensitive reservation arithmetic poison the budget — the body
+// decodes normally, and a nil body with a negative cap returns cleanly
+// without touching the reservation.
+func TestDecodeNegativeCapClamps(t *testing.T) {
+	cfg := testutil.MinimalConfig()
+	gw := gateway.New(context.Background(), *cfg, &config.SecretsConfig{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p := &Proxy{}
+	// The counter is package-global and other tests may hold reservations:
+	// assert DELTAS, never absolute zeros.
+	before := decodedInFlight.Load()
+
+	// A real body decodes under the clamped fallback limit.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewReader(gzippedBody(t, gzipTestBody)))
+	req.Header.Set("Content-Encoding", "gzip")
+	if herr := p.decodeRequestEnvelope(gw, req, -1); herr != nil {
+		t.Fatalf("decode with negative cap: %v", herr)
+	}
+	raw, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("read decoded: %v", err)
+	}
+	if !strings.Contains(string(raw), "compress me please") {
+		t.Fatalf("the body is not the decoded payload")
+	}
+	// net/http closes the body post-handler in production; mirror that so
+	// the release fires before the delta assertion.
+	_ = req.Body.Close()
+	if after := decodedInFlight.Load(); after != before {
+		t.Fatalf("the reservation leaked: %d → %d", before, after)
+	}
+
+	// A genuinely nil body (direct invocation with a hand-built request —
+	// the round-1 [M] leak shape): clean no-op, reservation untouched.
+	bare := &http.Request{Header: http.Header{}, URL: &url.URL{Path: "/v1/chat/completions"}}
+	bare.Header.Set("Content-Encoding", "gzip")
+	if herr := p.decodeRequestEnvelope(gw, bare, -1); herr != nil {
+		t.Fatalf("nil body with negative cap: %v", herr)
+	}
+	if after := decodedInFlight.Load(); after != before {
+		t.Fatalf("the nil-body path leaked the reservation: %d → %d", before, after)
 	}
 }
