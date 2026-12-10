@@ -155,46 +155,7 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 		// Empty engine output would destroy the message content for just
 		// the header — treat it as a summarize failure. The payload keeps
 		// any trim that already happened (Truncated reports it).
-		reason := "engine_error"
-		logErr := err
-		var terminal *pipeline.SummaryValidationError
-		var validationReason string
-		if errors.As(err, &terminal) {
-			// 06d4cf8a: every bounded attempt produced structurally invalid
-			// output (blank, unterminated fence, fully wrapped, truncated
-			// tail) — the malformed summary never replaces the message.
-			reason = "invalid_summary"
-			validationReason = terminal.Reason
-			if terminal.Reason == pipeline.SummaryInvalidBlank {
-				reason = "empty_engine_output"
-			}
-			logErr = errors.New(reason)
-		} else if err == nil {
-			reason = "empty_engine_output"
-			logErr = nil
-			err = errors.New(reason)
-		}
-		if !b.failOpen {
-			// Fail-closed: oversized content must not reach upstream
-			// unsummarized/unredacted. Enforcement decision, not an
-			// operational skip.
-			return nil, &pipeline.RejectError{
-				Err:     fmt.Errorf("bouncer engine failed and fail_open is disabled: %w", err),
-				Kind:    infra.ErrorKindBouncerError,
-				Message: "request rejected: bouncer engine unavailable (fail_open disabled)",
-			}
-		}
-		logAttrs := []any{"err", logErr, "reason", reason}
-		if validationReason != "" {
-			logAttrs = append(logAttrs, "validation_reason", validationReason)
-		}
-		b.logger.Warn("engine summarization failed", logAttrs...)
-		return &pipeline.InterceptResult{
-			Payload:   req.Payload,
-			Truncated: true,
-			Reason:    "trim",
-			Skip:      true,
-		}, nil
+		return b.handleSummarizeFailure(req, err, summarized)
 	}
 
 	b.gw.Metrics.RecordInterception("engine")
@@ -243,6 +204,53 @@ func (b *BouncerInterceptor) rejectRichContent() error {
 // req.Messages holds stale pointers to the pre-trim maps). Returns the
 // possibly-updated last message, its text, and skip=true when the trimmed
 // payload's last message has no string content to summarize.
+// handleSummarizeFailure classifies the summarize step's failure and applies
+// the interceptor's failure contract: a *SummaryValidationError (06d4cf8a —
+// every bounded attempt produced structurally invalid output; the malformed
+// summary never replaces the message) reports the validation reason, a nil
+// error with blank output classifies as empty_engine_output, and everything
+// else is engine_error. Fail-closed rejects; fail-open reports the skip (the
+// trim, if any, already happened and Truncated carries it).
+func (b *BouncerInterceptor) handleSummarizeFailure(req *pipeline.InterceptRequest, err error, summarized string) (*pipeline.InterceptResult, error) {
+	reason := "engine_error"
+	logErr := err
+	var terminal *pipeline.SummaryValidationError
+	var validationReason string
+	if errors.As(err, &terminal) {
+		reason = "invalid_summary"
+		validationReason = terminal.Reason
+		if terminal.Reason == pipeline.SummaryInvalidBlank {
+			reason = "empty_engine_output"
+		}
+		logErr = errors.New(reason)
+	} else if err == nil {
+		reason = "empty_engine_output"
+		logErr = nil
+		err = errors.New(reason)
+	}
+	if !b.failOpen {
+		// Fail-closed: oversized content must not reach upstream
+		// unsummarized/unredacted. Enforcement decision, not an
+		// operational skip.
+		return nil, &pipeline.RejectError{
+			Err:     fmt.Errorf("bouncer engine failed and fail_open is disabled: %w", err),
+			Kind:    infra.ErrorKindBouncerError,
+			Message: "request rejected: bouncer engine unavailable (fail_open disabled)",
+		}
+	}
+	logAttrs := []any{"err", logErr, "reason", reason}
+	if validationReason != "" {
+		logAttrs = append(logAttrs, "validation_reason", validationReason)
+	}
+	b.logger.Warn("engine summarization failed", logAttrs...)
+	return &pipeline.InterceptResult{
+		Payload:   req.Payload,
+		Truncated: true,
+		Reason:    "trim",
+		Skip:      true,
+	}, nil
+}
+
 func (b *BouncerInterceptor) trimBeforeEngine(req *pipeline.InterceptRequest, lastMsg map[string]any, text string, actualHardLimit int) (map[string]any, string, bool) {
 	contentTokens := b.gw.CountTokens(text)
 	if contentTokens <= actualHardLimit {
