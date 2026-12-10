@@ -67,16 +67,11 @@ func (e *SummaryValidationError) Error() string {
 // fenceLineRe-style helpers live below as plain functions: fences are
 // recognized by a trimmed "```" prefix (open or close share the form).
 
-// ValidateEngineSummary checks the structural shape/termination/truncation
+// validateEngineSummary checks the structural shape/termination/truncation
 // signals of an engine summary. nil means the output is shippable; a
 // *SummaryInvalid carries the closed-set reason. The checks are deliberately
 // conservative: only signatures that (a) prove the text was cut or wrapped
 // and (b) corrupt the re-inserted conversation are hard failures.
-func ValidateEngineSummary(summary string) error {
-	return validateEngineSummary(summary, false)
-}
-
-// validateEngineSummary is ValidateEngineSummary with the site-scoped knobs:
 // allowFullyFenced exempts the fully-wrapped check for contracts whose
 // legitimate output IS one code block (the bouncer's redaction rewrite
 // preserves structure, so a payload that was one code block redacts to

@@ -21,52 +21,58 @@ import (
 // window-site wiring: a malformed summary never replaces history; retries are
 // bounded with a structured terminal; outcomes are counted.
 
+// validateEngineStrict mirrors the site-strict validator call (allowFullyFenced
+// false) — the pins use it instead of the production wrapper.
+func validateEngineSummaryStrict(summary string) error {
+	return validateEngineSummary(summary, false)
+}
+
 func TestValidateEngineSummaryShapes(t *testing.T) {
 	t.Run("valid prose", func(t *testing.T) {
-		if err := ValidateEngineSummary("The user fixed the login bug. Tests pass."); err != nil {
+		if err := validateEngineSummaryStrict("The user fixed the login bug. Tests pass."); err != nil {
 			t.Fatalf("valid prose rejected: %v", err)
 		}
 	})
 	t.Run("valid list ending", func(t *testing.T) {
-		if err := ValidateEngineSummary("Work so far:\n- fixed the login bug\n- added tests"); err != nil {
+		if err := validateEngineSummaryStrict("Work so far:\n- fixed the login bug\n- added tests"); err != nil {
 			t.Fatalf("list-ended summary rejected: %v", err)
 		}
 	})
 	t.Run("valid fenced snippet", func(t *testing.T) {
 		s := "Discussed the parser.\n```go\nfmt.Println(\"hi\")\n```\nNext: benchmarks were run."
-		if err := ValidateEngineSummary(s); err != nil {
+		if err := validateEngineSummaryStrict(s); err != nil {
 			t.Fatalf("balanced-fence summary rejected: %v", err)
 		}
 	})
 	t.Run("blank is invalid", func(t *testing.T) {
 		var invalid *SummaryInvalid
-		if err := ValidateEngineSummary("   \n\t "); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidBlank {
+		if err := validateEngineSummaryStrict("   \n\t "); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidBlank {
 			t.Fatalf("err = %v, want blank", err)
 		}
 	})
 	t.Run("unterminated fence is invalid", func(t *testing.T) {
 		s := "Discussed the parser.\n```go\nfmt.Println(\"hi\")"
 		var invalid *SummaryInvalid
-		if err := ValidateEngineSummary(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidUnterminatedFence {
+		if err := validateEngineSummaryStrict(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidUnterminatedFence {
 			t.Fatalf("err = %v, want unterminated_code_fence", err)
 		}
 	})
 	t.Run("fully wrapped output is invalid", func(t *testing.T) {
 		s := "```\nthe whole summary sits inside one fence\n```"
 		var invalid *SummaryInvalid
-		if err := ValidateEngineSummary(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidFullyWrapped {
+		if err := validateEngineSummaryStrict(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidFullyWrapped {
 			t.Fatalf("err = %v, want fully_fenced", err)
 		}
 	})
 	t.Run("long prose tail without punctuation is invalid", func(t *testing.T) {
 		s := "The session covered the retry loop and the failover ordering in detail, keeping the summary"
 		var invalid *SummaryInvalid
-		if err := ValidateEngineSummary(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidUnterminatedTail {
+		if err := validateEngineSummaryStrict(s); !errors.As(err, &invalid) || invalid.Reason != SummaryInvalidUnterminatedTail {
 			t.Fatalf("err = %v, want unterminated_tail", err)
 		}
 	})
 	t.Run("short unpunctuated tail is style, not truncation", func(t *testing.T) {
-		if err := ValidateEngineSummary("The session covered the retry loop in great detail\nand so forth"); err != nil {
+		if err := validateEngineSummaryStrict("The session covered the retry loop in great detail\nand so forth"); err != nil {
 			t.Fatalf("short unpunctuated tail rejected: %v", err)
 		}
 	})
@@ -274,7 +280,7 @@ func TestWindowEngineSummaryTerminalInvalidFallsBackToTruncation(t *testing.T) {
 func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 	t.Run("CRLF-terminated tail is not truncated", func(t *testing.T) {
 		s := "The session covered the retry loop and the failover ordering in great detail.\r\n"
-		if err := ValidateEngineSummary(s); err != nil {
+		if err := validateEngineSummaryStrict(s); err != nil {
 			t.Fatalf("CRLF tail rejected: %v", err)
 		}
 	})
@@ -284,18 +290,18 @@ func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 		if len([]rune(s)) <= 40 {
 			t.Fatalf("fixture must exceed the 40-rune short-tail exemption")
 		}
-		if err := ValidateEngineSummary(s); err != nil {
+		if err := validateEngineSummaryStrict(s); err != nil {
 			t.Fatalf("CJK-terminated tail rejected: %v", err)
 		}
 		quoted := "「このセッションではリトライループの設計とフェイルオーバーの順序、そしてクールダウン戦略について詳細に検討した」"
 		if len([]rune(quoted)) <= 40 {
 			t.Fatalf("fixture must exceed the 40-rune short-tail exemption")
 		}
-		if err := ValidateEngineSummary(quoted); err != nil {
+		if err := validateEngineSummaryStrict(quoted); err != nil {
 			t.Fatalf("CJK closing-bracket tail rejected: %v", err)
 		}
 		corner := "このセッションではリトライループの設計とフェイルオーバーの順序、そしてクールダウン戦略について詳細に検討した。『続報を待つ』"
-		if err := ValidateEngineSummary(corner); err != nil {
+		if err := validateEngineSummaryStrict(corner); err != nil {
 			t.Fatalf("CJK corner-bracket tail rejected: %v", err)
 		}
 	})
@@ -304,7 +310,7 @@ func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 		if len([]rune(strings.TrimSpace(s[strings.LastIndex(s, "\n")+1:]))) <= 40 {
 			t.Fatalf("fixture's last line must exceed the 40-rune exemption")
 		}
-		if err := ValidateEngineSummary(s); err != nil {
+		if err := validateEngineSummaryStrict(s); err != nil {
 			t.Fatalf("indented continuation rejected: %v", err)
 		}
 	})
