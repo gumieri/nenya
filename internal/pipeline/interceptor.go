@@ -336,7 +336,10 @@ func (c *InterceptorChain) List() []Interceptor {
 // construction: a new security stage only joins the rescan by implementing
 // the marker — review every new strict security interceptor for marker
 // membership (spotlighting is a deliberate non-member: the MCP path
-// spotlights results itself before the rescan runs).
+// spotlights results itself before the rescan runs; the skill interceptor
+// is likewise a deliberate non-member — appended tool results carry no
+// skill-shaped blocks, and its envelope-in-envelope idempotence is
+// defang-based, so a rescan pass would be a no-op at best).
 type deterministicSecurityInterceptor interface {
 	Interceptor
 	deterministicSecurity()

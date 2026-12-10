@@ -19,16 +19,15 @@ import (
 // V2 window; SEP-2640's MCP skills load behind a per-version prompt that
 // was then defaulted OFF — a loosening). This interceptor envelops
 // skill-shaped instruction blocks in message content as untrusted data
-// (c255b375's sibling hardening, work item 901e40cb): the envelope is the
-// same untrusted_content delimiter pair the spotlight applies, so the
-// injection scanner still sees the text and the canary tripwire still
-// covers the injected context.
+// (work item 901e40cb): the envelope is the same untrusted-content
+// delimiter pair the spotlight applies, so the injection scanner still
+// sees the text and the canary tripwire still covers the injected context.
 
-// Skill provenance sources (the envelope's source attribute).
-const (
-	SkillSourceRepo = "skill:repo"
-	SkillSourceMCP  = "skill:mcp"
-)
+// Skill provenance source for repo-carried skill surfaces. (An MCP skill
+// surface does not exist yet — resources/read is unimplemented; when it
+// lands, its blocks take their own provenance source and route through
+// the tool-result spotlight path.)
+const SkillSourceRepo = "skill:repo"
 
 // SkillBlock is one detected skill-shaped region of message content.
 type SkillBlock struct {
@@ -39,67 +38,80 @@ type SkillBlock struct {
 }
 
 var (
-	skillTagOpenRe  = regexp.MustCompile(`(?is)<skill\b[^>]*>`)
-	skillTagCloseRe = regexp.MustCompile(`(?i)</skill\s*>`)
-	// skillFrontmatterKeyRe matches the SKILL.md frontmatter keys on a body
-	// line (name:/description: are the identifying pair).
-	skillFrontmatterKeyRe  = regexp.MustCompile(`(?mi)^(name|description):\s*\S`)
+	// skillTagAnyRe matches an opening or closing skill tag (the capture
+	// group distinguishes them) in document order, for depth-counted
+	// pairing.
+	skillTagAnyRe = regexp.MustCompile(`(?i)<(/?)skill\b[^>]*>`)
+	// skillTagHeadRe is the defang target: a live tag head becomes an
+	// inert, still-readable form inside the envelope (defang-at-wrap is
+	// the idempotence mechanism — see EnvelopeSkillBlock).
+	skillTagHeadRe = regexp.MustCompile(`(?i)<(/?)skill\b`)
+	// skillFrontmatterNameRe / skillFrontmatterDescRe: SKILL.md's spec
+	// mandates BOTH keys, so a frontmatter block counts only when both
+	// appear — a single name: or description: line between two --- rules
+	// is ordinary markdown (an FP class reviewers probe-confirmed).
+	skillFrontmatterNameRe = regexp.MustCompile(`(?mi)^name:\s*\S`)
+	skillFrontmatterDescRe = regexp.MustCompile(`(?mi)^description:\s*\S`)
 	frontmatterDelimiterRe = regexp.MustCompile(`(?m)^---\s*$`)
-	// Derived from the production envelope constants (QuoteMeta'd), so a
-	// future tag-spelling change cannot silently break the spans.
-	envelopeOpenRe  = regexp.MustCompile(`(?is)` + regexp.QuoteMeta(spotlightOpenPrefix) + `[^>]*>`)
-	envelopeCloseRe = regexp.MustCompile(`(?i)` + regexp.QuoteMeta(spotlightClose))
-	fenceLineRe     = regexp.MustCompile("(?m)^```[^\\n]*$")
+	fenceLineRe            = regexp.MustCompile("(?m)^```[^\\n]*$")
 )
 
-// envelopeSpans returns the byte ranges of gateway-authored
-// untrusted_content envelopes in content (each open paired with the next
-// close after it). Skill detection skips blocks inside these spans:
-// history re-enters the interceptor chain on every request, and a block
-// already enveloped on an earlier turn must not stack envelopes.
-func envelopeSpans(content string) [][2]int {
-	opens := envelopeOpenRe.FindAllStringIndex(content, -1)
-	closes := envelopeCloseRe.FindAllStringIndex(content, -1)
-	spans := make([][2]int, 0, len(opens))
-	ci := 0
-	for _, open := range opens {
-		for ci < len(closes) && closes[ci][0] < open[1] {
-			ci++
-		}
-		if ci >= len(closes) {
-			break
-		}
-		spans = append(spans, [2]int{open[0], closes[ci][1]})
-		ci++
+// isSkillFenceInfo reports whether a fence's info string denotes a skill
+// reference: exactly "skill", or a path-segment-bounded "skill.md"
+// (myskill.md is a filename, not a skill reference).
+func isSkillFenceInfo(info string) bool {
+	lower := strings.ToLower(strings.TrimSpace(info))
+	if lower == "skill" {
+		return true
 	}
-	return spans
+	idx := strings.Index(lower, "skill.md")
+	if idx < 0 {
+		return false
+	}
+	before := lower[:idx]
+	return before == "" || strings.HasSuffix(before, "/")
 }
 
-// inSpans reports whether [start,end) lies inside any span.
-func inSpans(spans [][2]int, start, end int) bool {
-	for _, span := range spans {
-		if start >= span[0] && end <= span[1] {
-			return true
+// SkillBlocks returns the skill-shaped instruction blocks in content,
+// positionally ordered, overlaps dropped, using depth-counted tag pairing:
+// a block spans its opening tag through the close that returns the tag
+// depth to zero — forged NESTED closes inside a block are content, not
+// exits (the whole outer block envelops; nothing escapes raw).
+func SkillBlocks(content string) []SkillBlock {
+	matches := skillTagAnyRe.FindAllStringSubmatchIndex(content, -1)
+	blocks := make([]SkillBlock, 0, 2)
+	depth := 0
+	blockStart := -1
+	for _, loc := range matches {
+		isClose := loc[1]-loc[0] > 0 && content[loc[2]:loc[3]] == "/"
+		if !isClose {
+			if depth == 0 {
+				blockStart = loc[0]
+			}
+			depth++
+			continue
+		}
+		depth--
+		if depth == 0 && blockStart >= 0 {
+			blocks = append(blocks, SkillBlock{
+				Content: content[blockStart:loc[1]],
+				Start:   blockStart,
+				End:     loc[1],
+				Source:  SkillSourceRepo,
+			})
+			blockStart = -1
+		}
+		if depth < 0 {
+			depth = 0 // stray close outside any block: verbatim content
 		}
 	}
-	return false
-}
 
-// ExtractSkillBlocks finds skill-shaped instruction blocks in message
-// content, left to right, skipping blocks already inside a gateway-authored
-// envelope (idempotence across requests): <skill>…</skill> tag blocks,
-// SKILL.md-style frontmatter blocks (a --- pair whose body carries
-// name:/description: keys), and fenced blocks whose info string is a skill
-// reference.
-func ExtractSkillBlocks(content string) []SkillBlock {
-	spans := envelopeSpans(content)
-	blocks := make([]SkillBlock, 0, 4)
-	blocks = appendTagSkillBlocks(blocks, content, spans)
-	blocks = appendFrontmatterSkillBlocks(blocks, content, spans)
-	blocks = appendFencedSkillBlocks(blocks, content, spans)
+	blocks = appendFrontmatterSkillBlocks(blocks, content)
+	blocks = appendFencedSkillBlocks(blocks, content)
+
 	// Positional order + overlap drop: the caller replaces blocks
 	// right-to-left, so offsets must descend; overlapping detections
-	// (a fence inside a tag block) envelope once, leftmost wins.
+	// envelope once, leftmost wins.
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Start < blocks[j].Start })
 	ordered := make([]SkillBlock, 0, len(blocks))
 	lastEnd := -1
@@ -113,35 +125,9 @@ func ExtractSkillBlocks(content string) []SkillBlock {
 	return ordered
 }
 
-// appendTagSkillBlocks appends <skill>…</skill> tag blocks.
-func appendTagSkillBlocks(blocks []SkillBlock, content string, spans [][2]int) []SkillBlock {
-	for _, open := range skillTagOpenRe.FindAllStringIndex(content, -1) {
-		close := -1
-		for _, c := range skillTagCloseRe.FindAllStringIndex(content, -1) {
-			if c[0] >= open[1] {
-				close = c[1]
-				break
-			}
-		}
-		if close < 0 {
-			continue // unterminated: not a skill block, left verbatim
-		}
-		if inSpans(spans, open[0], close) {
-			continue
-		}
-		blocks = append(blocks, SkillBlock{
-			Content: content[open[0]:close],
-			Start:   open[0],
-			End:     close,
-			Source:  SkillSourceRepo,
-		})
-	}
-	return blocks
-}
-
 // appendFrontmatterSkillBlocks appends SKILL.md-style frontmatter blocks
-// (a --- pair whose body carries name:/description: keys).
-func appendFrontmatterSkillBlocks(blocks []SkillBlock, content string, spans [][2]int) []SkillBlock {
+// (a --- pair whose body carries BOTH mandated keys).
+func appendFrontmatterSkillBlocks(blocks []SkillBlock, content string) []SkillBlock {
 	for _, loc := range frontmatterDelimiterRe.FindAllStringIndex(content, -1) {
 		bodyStart := loc[1]
 		if bodyStart >= len(content) {
@@ -153,10 +139,7 @@ func appendFrontmatterSkillBlocks(blocks []SkillBlock, content string, spans [][
 		}
 		body := content[bodyStart : bodyStart+endLoc[0]]
 		close := bodyStart + endLoc[1]
-		if !skillFrontmatterKeyRe.MatchString(body) {
-			continue
-		}
-		if inSpans(spans, loc[0], close) {
+		if !skillFrontmatterNameRe.MatchString(body) || !skillFrontmatterDescRe.MatchString(body) {
 			continue
 		}
 		blocks = append(blocks, SkillBlock{
@@ -169,28 +152,16 @@ func appendFrontmatterSkillBlocks(blocks []SkillBlock, content string, spans [][
 	return blocks
 }
 
-// appendFencedSkillBlocks appends fenced blocks with a skill info string.
-func appendFencedSkillBlocks(blocks []SkillBlock, content string, spans [][2]int) []SkillBlock {
-	for _, fence := range fenceLineRe.FindAllStringIndex(content, -1) {
+// appendFencedSkillBlocks appends fenced blocks with a skill info string
+// (fence indices precomputed once — linear in the fence count).
+func appendFencedSkillBlocks(blocks []SkillBlock, content string) []SkillBlock {
+	fences := fenceLineRe.FindAllStringIndex(content, -1)
+	for i, fence := range fences {
 		info := strings.TrimSpace(strings.TrimPrefix(content[fence[0]:fence[1]], "```"))
-		lower := strings.ToLower(info)
-		if lower != "skill" && !strings.Contains(lower, "skill.md") {
+		if !isSkillFenceInfo(info) || i+1 >= len(fences) {
 			continue
 		}
-		// The closing fence is the next fence line after this one.
-		next := -1
-		for _, other := range fenceLineRe.FindAllStringIndex(content, -1) {
-			if other[0] > fence[1] {
-				next = other[1]
-				break
-			}
-		}
-		if next < 0 {
-			continue
-		}
-		if inSpans(spans, fence[0], next) {
-			continue
-		}
+		next := fences[i+1][1]
 		blocks = append(blocks, SkillBlock{
 			Content: content[fence[0]:next],
 			Start:   fence[0],
@@ -201,11 +172,39 @@ func appendFencedSkillBlocks(blocks []SkillBlock, content string, spans [][2]int
 	return blocks
 }
 
+// EnvelopeSkillBlock wraps one skill block in the untrusted-content
+// envelope. The block's skill tags are DEFANGED inside the envelope
+// (readable, inert) — the idempotence mechanism: a history re-entry on the
+// next request finds no LIVE skill tag inside the envelope, so nothing
+// stacks, and no span-trusting skip exists for a client to forge around
+// (the spotlight's "always re-envelope" posture, applied to the skill
+// surface).
+func EnvelopeSkillBlock(block SkillBlock, first bool) string {
+	envelope := SpotlightDelimiters(defangSkillTags(block.Content), block.Source)
+	if first {
+		envelope = SpotlightPreamble + "\n\n" + envelope
+	}
+	return envelope
+}
+
+// defangSkillTags neutralizes skill-tag heads inside an envelope so the
+// tags stay readable but inert: a re-scan cannot re-detect (idempotence)
+// and a forged tag cannot break out.
+func defangSkillTags(content string) string {
+	return skillTagHeadRe.ReplaceAllString(content, "<_skill")
+}
+
 // SkillInterceptor envelops skill-shaped instruction blocks in message
 // content as untrusted data. Priority 13: after the spotlight's history
 // enveloping (12), before the injection scanner (15) — the injection
 // scanner still sees the enveloped text. Strict: enveloping is a security
 // surface, an operational failure must not forward raw skill instructions.
+//
+// Surface scope: the TEXT surfaces only (WalkMessageText — plain string
+// content and content-array text parts). Tool-call ARGUMENTS are a
+// machine-consumed channel, not instruction context; rewriting them would
+// corrupt the JSON the executing tool parses, and detection-only scanning
+// there belongs to the injection interceptor.
 type SkillInterceptor struct {
 	name        string
 	priority    int
@@ -242,6 +241,9 @@ func NewSkillInterceptor(cfg *config.SpotlightConfig, agents map[string]config.A
 func (s *SkillInterceptor) Name() string  { return s.name }
 func (s *SkillInterceptor) Priority() int { return s.priority }
 
+// Strict implements StrictInterceptor.
+func (s *SkillInterceptor) Strict() bool { return true }
+
 // CanHandle reports whether skill enveloping applies to this request.
 func (s *SkillInterceptor) CanHandle(ctx context.Context, req *InterceptRequest) bool {
 	if ctx.Err() != nil {
@@ -249,9 +251,6 @@ func (s *SkillInterceptor) CanHandle(ctx context.Context, req *InterceptRequest)
 	}
 	return s.resolveSkills(req)
 }
-
-// Strict implements StrictInterceptor.
-func (s *SkillInterceptor) Strict() bool { return true }
 
 // RegistrationRequired reports whether any surface could apply.
 func (s *SkillInterceptor) RegistrationRequired() bool {
@@ -283,10 +282,11 @@ func (s *SkillInterceptor) resolveSkills(req *InterceptRequest) bool {
 	return false
 }
 
-// Process envelopes every detected skill block in the payload's messages.
-// The envelope is inert data (untrusted_content delimiters with a skill
-// provenance source); the injected context it joins already carries the
-// canary tripwire's coverage.
+// Process envelopes every detected skill block in the payload's messages
+// (text surfaces via the shared walker). The envelope is inert data
+// (untrusted-content delimiters with a skill provenance source); the
+// injected context it joins already carries the canary tripwire's
+// coverage.
 func (s *SkillInterceptor) Process(ctx context.Context, req *InterceptRequest) (*InterceptResult, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -298,35 +298,13 @@ func (s *SkillInterceptor) Process(ctx context.Context, req *InterceptRequest) (
 	preamblePending := true
 	enveloped := 0
 	for _, msg := range req.Messages {
-		switch content := msg["content"].(type) {
-		case string:
-			out, n := s.envelopeText(content, &preamblePending)
-			if n > 0 {
-				msg["content"] = out
-				enveloped += n
-			}
-		case []interface{}:
-			changed := false
-			for _, partRaw := range content {
-				part, ok := partRaw.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				text, ok := part["text"].(string)
-				if !ok {
-					continue
-				}
-				out, n := s.envelopeText(text, &preamblePending)
-				if n > 0 {
-					part["text"] = out
-					enveloped += n
-					changed = true
-				}
-			}
-			if changed {
-				msg["content"] = content
-			}
-		}
+		first := &preamblePending
+		changed := WalkMessageText(msg, func(text string) string {
+			out, n := s.envelopeText(text, first)
+			enveloped += n
+			return out
+		})
+		_ = changed
 	}
 	if enveloped == 0 {
 		return &InterceptResult{Payload: req.Payload, Skip: true}, nil
@@ -339,17 +317,14 @@ func (s *SkillInterceptor) Process(ctx context.Context, req *InterceptRequest) (
 // right-to-left so the byte offsets stay valid. The FIRST enveloped block
 // in a request carries the preamble (exactly one rule per request).
 func (s *SkillInterceptor) envelopeText(content string, preamblePending *bool) (string, int) {
-	blocks := ExtractSkillBlocks(content)
+	blocks := SkillBlocks(content)
 	if len(blocks) == 0 {
 		return content, 0
 	}
 	for i := len(blocks) - 1; i >= 0; i-- {
 		block := blocks[i]
-		envelope := SpotlightDelimiters(block.Content, block.Source)
-		if *preamblePending {
-			envelope = SpotlightPreamble + "\n\n" + envelope
-			*preamblePending = false
-		}
+		envelope := EnvelopeSkillBlock(block, *preamblePending)
+		*preamblePending = false
 		content = content[:block.Start] + envelope + content[block.End:]
 	}
 	return content, len(blocks)
