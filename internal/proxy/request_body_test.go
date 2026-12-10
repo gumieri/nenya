@@ -505,6 +505,21 @@ func TestIgnoredBodyReleasesBudget(t *testing.T) {
 	}
 }
 
+// TestReleaseCloserIdempotent pins the once-guard directly: multiple
+// closes of the same releaseCloser (handler close + chain defer + future
+// close sites) must decrement the reservation exactly once — without the
+// guard, chat routes' double-close paths undercount the budget negative.
+func TestReleaseCloserIdempotent(t *testing.T) {
+	before := decodedInFlight.Load()
+	rc := &releaseCloser{rc: io.NopCloser(strings.NewReader("x")), inFlight: &decodedInFlight, reserved: 5}
+	for range 3 {
+		_ = rc.Close()
+	}
+	if after := decodedInFlight.Load(); after != before-5 {
+		t.Fatalf("the reservation decremented %d times, want once: %d → %d", before-after, before, after)
+	}
+}
+
 // TestDecodeFailureRecordsAuthDenial pins the round-2 [L] telemetry fix:
 // a decode failure after successful authentication is invisible no more —
 // the denial lands in the auth-denials counter with the closed reason
