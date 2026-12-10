@@ -3,14 +3,19 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/nenya/config"
+	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/testutil"
 )
 
 // Gateway Hardening II (work item f52630ed): clients compress large request
@@ -251,5 +256,43 @@ func TestCompressionMetricCountsDecoded(t *testing.T) {
 	p.Gateway().Metrics.WritePrometheus(&buf)
 	if !strings.Contains(buf.String(), `nenya_request_compression_total{encoding="gzip", outcome="decoded"}`) {
 		t.Fatalf("the decoded outcome is not counted:\n%s", buf.String())
+	}
+}
+
+// TestDecodeRequestEnvelopeFramingReset pins the framing reset directly on
+// the decoder (the dispatcher never forwards Content-Encoding, so the
+// end-to-end pin cannot observe it): after decode, r carries no
+// Content-Encoding, no Content-Length, and ContentLength -1.
+func TestDecodeRequestEnvelopeFramingReset(t *testing.T) {
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	gw := gateway.New(context.Background(), *cfg, &config.SecretsConfig{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p := &Proxy{}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewReader(gzippedBody(t, gzipTestBody)))
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Content-Length", "123")
+	req.ContentLength = 123
+
+	if herr := p.decodeRequestEnvelope(gw, httptest.NewRecorder(), req, 10<<20); herr != nil {
+		t.Fatalf("decode: %v", herr)
+	}
+	if req.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("Content-Encoding survived the decode")
+	}
+	if req.Header.Get("Content-Length") != "" {
+		t.Fatalf("Content-Length survived the decode")
+	}
+	if req.ContentLength != -1 {
+		t.Fatalf("ContentLength = %d, want -1", req.ContentLength)
+	}
+	// The body yields the DECODED bytes.
+	raw, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("read decoded: %v", err)
+	}
+	if !strings.Contains(string(raw), "compress me please") {
+		t.Fatalf("the body is not the decoded payload: %q", string(raw)[:min(80, len(raw))])
 	}
 }
