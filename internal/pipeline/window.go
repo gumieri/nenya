@@ -394,7 +394,10 @@ func generateWindowSummaryTracked(ctx context.Context, deps WindowDeps, in windo
 	windowCfg, active, historyText := in.windowCfg, in.active, in.historyText
 	summarize, cache, key, historyHash, historyLen := in.summarize, in.cache, in.key, in.historyHash, in.historyLen
 	generated, deterministic, err := generateWindowSummary(ctx, deps, windowCfg, active, historyText)
-	if err != nil || generated == "" {
+	if err != nil || strings.TrimSpace(generated) == "" {
+		// Round 3: whitespace-only output is as useless as an empty one —
+		// with summary_validation disabled the validator is off, so this
+		// site-level check must be blank-shaped, not exact-empty.
 		return "", 0, 0, false, err
 	}
 	engineGenerated := !deterministic
@@ -569,6 +572,10 @@ func applyFidelityGate(ctx context.Context, deps WindowDeps, agentName, summary,
 // the untrusted-content envelope when the head is a model-generated summary (a
 // deterministic head is inserted verbatim and gets the full budget), so the
 // SHIPPED head (envelope included) stays within summary_max_runes (NENYA-148).
+// Degenerate floor: when summary_max_runes is smaller than the envelope
+// overhead (~250 runes — a misconfiguration; the default is 4000) the budget
+// collapses to 1 rune and the envelope alone exceeds summary_max_runes; the
+// guarantee then cannot hold and the head ships envelope-only.
 func headRuneBudget(windowCfg config.WindowConfig, summarize, engineGenerated bool) int {
 	budget := windowCfg.SummaryMaxRunes
 	if !summarize || !engineGenerated || budget <= 0 {

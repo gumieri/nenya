@@ -125,10 +125,11 @@ func tailTermination(last string) string {
 	}
 	switch runesEnding(last) {
 	case '.', '!', '?', ':', ';', '…', ')', ']', '”', '’', '»', '"', '\'', '-', '—',
-		// CJK sentence terminators: qwen2.5-coder and the other multilingual
-		// engines summarize in the conversation's language; a systematic CJK
-		// locale would otherwise fail-closed every oversized request.
-		'。', '！', '？', '；', '：':
+		// CJK sentence terminators and closing brackets: qwen2.5-coder and
+		// the other multilingual engines summarize in the conversation's
+		// language; a systematic CJK locale would otherwise fail-closed
+		// every oversized request.
+		'。', '！', '？', '；', '：', '」', '』':
 		return ""
 	}
 	return SummaryInvalidUnterminatedTail

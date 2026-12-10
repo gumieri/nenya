@@ -27,6 +27,7 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 	var failing atomic.Bool
 	failing.Store(true) // engine is down for the first compaction
 
+	var served atomic.Pointer[string]
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		n := calls.Add(1)
@@ -35,9 +36,11 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"message":"engine down"}}`))
 			return
 		}
+		content := "summary-" + uint64String(n)
+		served.Store(&content)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"summary-` +
-			uint64String(n) + `"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":` +
+			jsonQuote(content) + `}}]}`))
 	}))
 	defer up.Close()
 
@@ -125,8 +128,8 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 	if cachedSummary == "" || strings.Contains(cachedSummary, "alpha") {
 		t.Fatalf("the cached head is the truncation fallback, not the engine summary: %q", cachedSummary)
 	}
-	if !strings.HasPrefix("summary-2", cachedSummary) {
-		t.Fatalf("the cached head is not the engine summary at its shipped size: %q", cachedSummary)
+	if servedContent := served.Load(); servedContent == nil || !strings.HasPrefix(*servedContent, cachedSummary) {
+		t.Fatalf("the cached head is not the engine summary at its shipped size: cached=%q served=%v", cachedSummary, served.Load())
 	}
 	if strings.Contains(serialize(payload2), "alpha") {
 		t.Fatalf("the engine summary must replace truncated history: %s", serialize(payload2))

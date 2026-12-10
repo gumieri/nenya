@@ -71,8 +71,9 @@ func (p *Proxy) summarizeMessages(ctx context.Context, gw *gateway.NenyaGateway,
 		Logger:  gw.Logger,
 		Metrics: gw.Metrics,
 	})
-	if summary == "" && err == nil {
-		// Belt for the validation-disabled mode: blank output must never swap.
+	if strings.TrimSpace(summary) == "" && err == nil {
+		// Belt for the validation-disabled mode: blank (whitespace included)
+		// output must never swap.
 		err = fmt.Errorf("summarization produced empty output")
 	}
 

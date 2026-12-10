@@ -235,3 +235,53 @@ func TestSummarizeMessagesBeltRefusesBlankWhenValidationDisabled(t *testing.T) {
 		t.Fatalf("the belt must refuse a blank swap even with validation disabled")
 	}
 }
+
+// TestBouncerEngineFailureWithoutTrimReportsEngine pins the round-3
+// truthfulness fix: a soft-limit-only engine failure (no trim ran) reports
+// a bare engine skip — Truncated=false, Reason="engine" — not a phantom
+// trim.
+func TestBouncerEngineFailureWithoutTrimReportsEngine(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"engine down"}}`))
+	}))
+	t.Cleanup(up.Close)
+	provider := &config.Provider{Name: "engine-provider", URL: up.URL, ApiFormat: "openai", AuthStyle: config.AuthStyleNone, MaxRetryAttempts: 1}
+	gw := &gateway.NenyaGateway{
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Providers: map[string]*config.Provider{"engine-provider": provider},
+		Client:    up.Client(),
+		Config: config.Config{
+			Bouncer: config.BouncerConfig{
+				FailOpen: config.PtrTo(true),
+				Engine: config.EngineRef{
+					ResolvedTargets: []config.EngineTarget{{
+						Provider: provider,
+						Engine:   config.EngineConfig{Provider: "engine-provider", Model: "engine-model", TimeoutSeconds: 2},
+					}},
+				},
+			},
+		},
+	}
+	b := NewBouncerInterceptor(gw, gw.Logger)
+	msg := map[string]any{"role": "user", "content": strings.Repeat("heavy text ", 50)}
+	payload := map[string]any{"messages": []any{msg}}
+	req := &pipeline.InterceptRequest{
+		Payload:    payload,
+		Messages:   []map[string]any{msg},
+		SoftLimit:  10,
+		HardLimit:  500000,
+		TokenCount: 400,
+	}
+	res, err := b.Process(context.Background(), req)
+	if err != nil {
+		t.Fatalf("fail-open must skip, not reject: %v", err)
+	}
+	if !res.Skip {
+		t.Fatalf("expected a skip: %+v", res)
+	}
+	if res.Truncated || res.Reason != "engine" {
+		t.Fatalf("an untrimmed engine failure must report engine, not a phantom trim: %+v", res)
+	}
+}

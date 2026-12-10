@@ -177,7 +177,7 @@ func (b *BouncerInterceptor) Process(ctx context.Context, req *pipeline.Intercep
 
 	return &pipeline.InterceptResult{
 		Payload:   req.Payload,
-		Truncated: true,
+		Truncated: trimmed,
 		Reason:    "engine",
 	}, nil
 }
@@ -245,10 +245,17 @@ func (b *BouncerInterceptor) handleSummarizeFailure(req *pipeline.InterceptReque
 		logAttrs = append(logAttrs, "validation_reason", validationReason)
 	}
 	b.logger.Warn("engine summarization failed", logAttrs...)
+	// Round 3: the mutation-observable labels are truthful — Reason names a
+	// trim only when one happened; an untrimmed engine failure reports
+	// "engine" with Truncated=false.
+	skipReason := "engine"
+	if trimmed {
+		skipReason = "trim"
+	}
 	return &pipeline.InterceptResult{
 		Payload:   req.Payload,
 		Truncated: trimmed,
-		Reason:    "trim",
+		Reason:    skipReason,
 		Skip:      true,
 	}, nil
 }

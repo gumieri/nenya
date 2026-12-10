@@ -287,6 +287,10 @@ func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 		if err := ValidateEngineSummary(s); err != nil {
 			t.Fatalf("CJK-terminated tail rejected: %v", err)
 		}
+		quoted := "「このセッションではリトライループの設計とフェイルオーバーの順序、そしてクールダウン戦略について詳細に検討した」"
+		if err := ValidateEngineSummary(quoted); err != nil {
+			t.Fatalf("CJK closing-bracket tail rejected: %v", err)
+		}
 	})
 	t.Run("indented continuation line is not truncated", func(t *testing.T) {
 		s := "The session covered the retry loop and the failover ordering\n    in detail across every failover target and cooldown bucket"
@@ -305,13 +309,20 @@ func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 // in the re-trim band must not ship with its fence cut off; the retry
 // recovers a valid summary and that is what ships (and caches).
 func TestWindowEngineSummaryValidatedAtShippedSize(t *testing.T) {
-	deps, cfg, _ := newScriptedWindowHarness(t, nil)
+	cfg := config.WindowConfig{
+		Enabled:         true,
+		Mode:            "summarize",
+		TriggerRatio:    0.1,
+		MaxContext:      100,
+		ActiveMessages:  2,
+		SummaryMaxRunes: 5000,
+		Engine:          config.EngineRef{},
+	}
 	budget := headRuneBudget(cfg, true, true)
 	longFenced := strings.Repeat("x", budget+40) + "\n```\ncode\n```"
 	if len([]rune(longFenced)) > cfg.SummaryMaxRunes {
 		t.Fatalf("fixture must land in the re-trim band (<= summary_max_runes)")
 	}
-	// Re-script the harness server with the band fixture then a valid short one.
 	responses := []string{longFenced, "clean window summary."}
 	n := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -326,8 +337,13 @@ func TestWindowEngineSummaryValidatedAtShippedSize(t *testing.T) {
 	}))
 	t.Cleanup(up.Close)
 	provider := &config.Provider{URL: up.URL}
-	deps.Providers = map[string]*config.Provider{"engine-provider": provider}
-	deps.ClientFor = func(string) *http.Client { return up.Client() }
+	deps := WindowDeps{
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Providers:    map[string]*config.Provider{"engine-provider": provider},
+		ClientFor:    func(string) *http.Client { return up.Client() },
+		InjectAPIKey: func(string, http.Header) error { return nil },
+		CountTokens:  func(string) int { return 1 },
+	}
 	cfg.Engine.ResolvedTargets = []config.EngineTarget{{Provider: provider}}
 
 	summary, _, _, engineGenerated, err := generateWindowSummaryTracked(context.Background(), deps, windowSummaryInput{
