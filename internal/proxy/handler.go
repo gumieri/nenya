@@ -867,8 +867,9 @@ const anthropicModelsEpoch = "1970-01-01T00:00:00Z"
 
 // mcpSection builds the /statsz "mcp" section: per-server readiness, tool
 // count, version, the NENYA-183 unusable reasons, and the NENYA-152 discovery
-// status (ok/discovering/failed + last error + since) so a dead server is
-// visible without grepping logs.
+// status (ok/discovering/failed + last error + since, plus the c255b375
+// stale mark while an outage is served from the last-known catalog) so a
+// dead or degraded server is visible without grepping logs.
 func (p *Proxy) mcpSection(gw *gateway.NenyaGateway) map[string]interface{} {
 	mcpServers := make(map[string]interface{})
 	for name, client := range gw.MCPClients {

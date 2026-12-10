@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,9 +28,10 @@ import (
 // unambiguous removal status (a 404 has session/pre-session meaning on the
 // streamable path; 410 is gone in every state).
 type goneableMCPServer struct {
-	t    testing.TB
-	gone atomic.Bool
-	srv  *httptest.Server
+	t          testing.TB
+	gone       atomic.Bool
+	recovering atomic.Bool // the endpoint is back, with a CHANGED catalog
+	srv        *httptest.Server
 }
 
 func newGoneableMCPServer(t *testing.T) *goneableMCPServer {
@@ -46,7 +48,7 @@ func newGoneableMCPServer(t *testing.T) *goneableMCPServer {
 func (g *goneableMCPServer) setGone() { g.gone.Store(true) }
 
 func (g *goneableMCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
-	if g.gone.Load() {
+	if g.gone.Load() && !g.recovering.Load() {
 		w.WriteHeader(http.StatusGone)
 		return
 	}
@@ -61,7 +63,7 @@ func (g *goneableMCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *goneableMCPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
-	if g.gone.Load() {
+	if g.gone.Load() && !g.recovering.Load() {
 		w.WriteHeader(http.StatusGone)
 		return
 	}
@@ -77,6 +79,11 @@ func (g *goneableMCPServer) handleMessage(w http.ResponseWriter, r *http.Request
 	case "notifications/initialized":
 		w.WriteHeader(http.StatusAccepted)
 	case "tools/list":
+		if g.recovering.Load() {
+			// The recovered server dropped test_tool and added a replacement.
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"replacement_tool","description":"The replacement","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}]}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"test_tool","description":"A test tool","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}]}}`))
 	case "tools/call":
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}`))
@@ -217,6 +224,9 @@ func TestMCPServerGoneDropsCatalogAndFailsClosed(t *testing.T) {
 	if _, unavailable := gw.MCPUnavailableReason("memory"); !unavailable {
 		t.Fatalf("a provably-gone server must be marked unavailable (error_kind=mcp_unavailable on selection)")
 	}
+	if entry := gw.MCPServerStatusSnapshot()["memory"]; entry.Status != "failed" {
+		t.Fatalf("status = %q, want the runtime hard-drop to mirror startup (failed, not stale/ok)", entry.Status)
+	}
 
 	// The next request selecting the server fails closed.
 	if herr := p.checkMCPAvailability(gw, staleChatRequest(gw)); herr == nil {
@@ -260,5 +270,158 @@ func TestMCPStreamableServerGone(t *testing.T) {
 	}
 	if _, unavailable := gw.MCPUnavailableReason("memory"); !unavailable {
 		t.Fatalf("the runtime drop must mark the server unavailable")
+	}
+}
+
+// Gateway Hardening II (work item c255b375, round 1 review).
+
+// TestMCPOutageStaleStatusCounter pins the closed label set: the per-request
+// stale mark counts in nenya_mcp_server_status_total{status="stale"} (round
+// 1 [M1]: the counter collapsed it to "other" before the set grew).
+func TestMCPOutageStaleStatusCounter(t *testing.T) {
+	ms := newTestMCPServer(t)
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:   "nenya-test",
+		URL:    ms.server.URL + "/sse",
+		Logger: newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.RefreshTools(t.Context()); err != nil {
+		t.Fatalf("RefreshTools: %v", err)
+	}
+	gw, metrics := staleTestGateway(t, client)
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	ms.server.CloseClientConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for client.Ready() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	req := staleChatRequest(gw)
+	if !p.injectMCPTools(gw, req.Payload, req) {
+		t.Fatalf("the stale catalog must serve")
+	}
+	var buf strings.Builder
+	metrics.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), `nenya_mcp_server_status_total{server="memory", status="stale"}`) {
+		t.Fatalf("the stale status is not counted in the status counter:\n%s", buf.String())
+	}
+}
+
+// TestMCPStaleSinceLatches pins the transition-only status write: repeated
+// stale serves keep the FIRST stale observation's status_since instead of
+// churning a fresh timestamp per request.
+func TestMCPStaleSinceLatches(t *testing.T) {
+	ms := newTestMCPServer(t)
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:   "nenya-test",
+		URL:    ms.server.URL + "/sse",
+		Logger: newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.RefreshTools(t.Context()); err != nil {
+		t.Fatalf("RefreshTools: %v", err)
+	}
+	gw, _ := staleTestGateway(t, client)
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	ms.server.CloseClientConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for client.Ready() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if !p.injectMCPTools(gw, staleChatRequest(gw).Payload, staleChatRequest(gw)) {
+		t.Fatalf("first stale serve failed")
+	}
+	first, seen := gw.MCPServerStatusSnapshot()["memory"]
+	if !seen || first.Status != "stale" {
+		t.Fatalf("first serve status = %v (seen=%v), want stale", first, seen)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if !p.injectMCPTools(gw, staleChatRequest(gw).Payload, staleChatRequest(gw)) {
+		t.Fatalf("second stale serve failed")
+	}
+	second := gw.MCPServerStatusSnapshot()["memory"]
+	if !second.Since.Equal(first.Since) {
+		t.Fatalf("status_since churned: first=%v second=%v — the same-status write must keep the first observation", first.Since, second.Since)
+	}
+}
+
+// TestMCPRecoveryRefreshesCatalog pins the round-1 [M3] fix: a successful
+// lazy reconnect REFRESHES the tool list — tools the server dropped leave
+// the local catalog and tools it added become visible — and the next
+// injection transitions the stale mark back to ok.
+func TestMCPRecoveryRefreshesCatalog(t *testing.T) {
+	ms := newGoneableMCPServer(t)
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:   "nenya-test",
+		URL:    ms.srv.URL + "/sse",
+		Logger: newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.RefreshTools(t.Context()); err != nil {
+		t.Fatalf("RefreshTools: %v", err)
+	}
+
+	gw, _ := staleTestGateway(t, client)
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	// Outage → stale serve latches the mark.
+	ms.srv.CloseClientConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for client.Ready() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !p.injectMCPTools(gw, staleChatRequest(gw).Payload, staleChatRequest(gw)) {
+		t.Fatalf("the stale catalog must serve during the outage")
+	}
+	if entry := gw.MCPServerStatusSnapshot()["memory"]; entry.Status != "stale" {
+		t.Fatalf("status = %q, want stale latched during the outage", entry.Status)
+	}
+
+	// Recovery: the server comes back (the handler flag resets) with a
+	// CHANGED catalog — the old tool dropped, a new one added.
+	ms.recovering.Store(true)
+	if _, err := client.CallTool(t.Context(), "test_tool", map[string]any{"query": "x"}); err == nil {
+		// The old tool call may fail (the server dropped it) — the recovery
+		// is what matters; re-read the catalog either way.
+		t.Logf("the dropped tool call failed as expected: the server no longer knows it")
+	}
+	if !client.Ready() {
+		t.Fatalf("the reconnect must recover the session")
+	}
+	tools := client.ListTools()
+	names := make([]string, 0, len(tools))
+	for _, tl := range tools {
+		names = append(names, tl.Name)
+	}
+	if !slices.Contains(names, "replacement_tool") {
+		t.Fatalf("the recovered catalog = %v, want the server's refreshed tool list", names)
+	}
+	if slices.Contains(names, "test_tool") {
+		t.Fatalf("the dropped tool %q survived the recovery refresh: %v", "test_tool", names)
+	}
+
+	// The next injection transitions the stale mark back to ok.
+	req := staleChatRequest(gw)
+	if !p.injectMCPTools(gw, req.Payload, req) {
+		t.Fatalf("the recovered server must inject again")
+	}
+	if entry := gw.MCPServerStatusSnapshot()["memory"]; entry.Status != "ok" {
+		t.Fatalf("status = %q, want the stale→ok recovery transition", entry.Status)
 	}
 }

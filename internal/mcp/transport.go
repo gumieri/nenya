@@ -127,7 +127,13 @@ func classifyConnectStatus(status int) error {
 	if status == http.StatusNotFound || status == http.StatusGone {
 		// The legacy SSE handshake has no session semantics: a 404 here
 		// means the URL is neither a streamable nor a legacy endpoint —
-		// the endpoint is removed (c255b375).
+		// the endpoint is removed (c255b375). Evidence strength varies by
+		// negotiation: on TransportAuto the URL already failed the
+		// streamable probe, so a 404/410 here is conclusive; on an
+		// explicitly `transport: "sse"` client the 404 is first-probe
+		// evidence and a transient routing flap latches the gone mark
+		// until reload (the same permanent bias as the 401/403 latch
+		// above).
 		return fmt.Errorf("%w: status %d", ErrServerGone, status)
 	}
 	return fmt.Errorf("SSE connection returned status %d", status)
@@ -605,6 +611,14 @@ func (t *HTTPTransport) sendHTTPPost(ctx context.Context, endpoint string, reqBy
 			// the server unavailable and fail closed on later requests. It is
 			// wrapped as permanent so the retry helper does not re-send the
 			// refused credential (§8: 4xx is never retried).
+			_ = resp.Body.Close()
+			return nil, &util.PermanentError{Err: classifyConnectStatus(resp.StatusCode)}
+		}
+		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+			// c255b375: a removal status on the negotiated POST endpoint is
+			// classified like the handshake (same evidence caveat: strongest
+			// on TransportAuto, where the URL already failed the streamable
+			// probe) so recovery records the gone mark instead of retrying.
 			_ = resp.Body.Close()
 			return nil, &util.PermanentError{Err: classifyConnectStatus(resp.StatusCode)}
 		}

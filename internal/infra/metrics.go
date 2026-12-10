@@ -193,7 +193,8 @@ type Metrics struct {
 	// content (nenya_empty_responses_total, NENYA-160), by kind.
 	emptyResponses sync.Map
 
-	// mcpServerStatus counts MCP discovery outcomes per server
+	// mcpServerStatus counts MCP discovery outcomes per server (plus the
+	// per-request stale mark, c255b375)
 	// (nenya_mcp_server_status_total, NENYA-152).
 	mcpServerStatus sync.Map
 
@@ -1052,14 +1053,17 @@ func (m *Metrics) RecordEmptyResponse(model, provider, kind string) {
 }
 
 // RecordMCPServerStatus records one MCP discovery outcome for a server
-// (NENYA-152): ok, discovering, or failed. The server label comes from the
-// operator's own configuration. Nil-safe.
+// (NENYA-152): ok, discovering, or failed — plus stale, the per-request
+// mark that a mid-session outage is being served from the last-known
+// catalog (c255b375; unbounded request cadence unlike the discovery
+// outcomes). The server label comes from the operator's own
+// configuration. Nil-safe.
 func (m *Metrics) RecordMCPServerStatus(server, status string) {
 	if m == nil || server == "" {
 		return
 	}
 	switch status {
-	case "ok", "discovering", "failed":
+	case "ok", "discovering", "failed", "stale":
 	default:
 		status = "other"
 	}
@@ -2284,7 +2288,7 @@ func (m *Metrics) writePipelineMetrics(w io.Writer) {
 	m.writeCounterMap(w, "nenya_empty_responses_total",
 		"Upstream HTTP-200 responses that carried no content, by kind (NENYA-160).", &m.emptyResponses)
 	m.writeCounterMap(w, "nenya_mcp_server_status_total",
-		"MCP discovery outcomes per server (NENYA-152).", &m.mcpServerStatus)
+		"MCP discovery outcomes per server (NENYA-152: ok/discovering/failed at startup/SIGHUP cadence) plus the per-request stale mark (c255b375: an outage served from the last-known catalog).", &m.mcpServerStatus)
 	m.writeCounterMap(w, "nenya_model_label_violations_total",
 		"Caller-controlled model labels collapsed to sentinels by the cardinality guard (NENYA-144).", &m.labelViolations)
 	m.writeCounterMap(w, "nenya_vision_content_dropped_total",

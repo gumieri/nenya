@@ -1660,6 +1660,17 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 	if g.mcpStatus == nil {
 		g.mcpStatus = make(map[string]MCPServerStatusEntry)
 	}
+	// c255b375: transition-only — a same-status re-record (the per-request
+	// stale mark) keeps the original Since, so /statsz latches the first
+	// observation of the state instead of churning the timestamp on every
+	// request; only the error detail refreshes.
+	if existing, ok := g.mcpStatus[server]; ok && existing.Status == status {
+		if lastErr != nil {
+			existing.LastError = lastErr.Error()
+			g.mcpStatus[server] = existing
+		}
+		return
+	}
 	g.mcpStatus[server] = entry
 }
 

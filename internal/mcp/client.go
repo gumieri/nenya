@@ -378,6 +378,20 @@ func (c *Client) Recover(ctx context.Context) error {
 		return err
 	}
 
+	// c255b375: a successful recovery replays against a possibly-changed
+	// server — refresh the catalog so tools the server dropped stop passing
+	// the local known-check (they would surface as upstream JSON-RPC
+	// errors) and tools it added become visible without a SIGHUP.
+	// Best-effort: a refresh failure leaves the session recovered (the
+	// replay answers from the old catalog) without failing the call.
+	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	_, refreshErr := c.RefreshTools(refreshCtx)
+	cancel()
+	if refreshErr != nil {
+		c.logger.Warn("MCP tool list refresh after recovery failed; serving the pre-outage catalog",
+			"err", refreshErr)
+	}
+
 	c.mu.Lock()
 	c.recoveryGen++
 	c.mu.Unlock()

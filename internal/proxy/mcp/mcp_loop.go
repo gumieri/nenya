@@ -108,9 +108,12 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		// mark the unavailability here too: a RUNTIME drop (the endpoint
 		// answered 404/410 on a mid-session reconnect) has no discovery
 		// pass to record it, so selection fails closed from this request on.
+		// The status mirrors the startup hard-drop (failed, not stale).
 		gw.Logger.Warn("MCP server endpoint removed; skipping tool injection",
 			"server", serverName, "agent", agentName)
 		gw.MarkMCPUnavailable(serverName, "endpoint removed (404/410)")
+		gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusFailed, nil)
+		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusFailed)
 		return nil, nil
 	}
 	tools := client.ListTools()
@@ -118,18 +121,6 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Logger.Warn("MCP server returned no tools",
 			"server", serverName, "agent", agentName)
 		return nil, nil
-	}
-	if !client.Ready() {
-		// c255b375: the transport broke mid-session but the last-known
-		// catalog survives — serve it MARKED STALE instead of blanking the
-		// server's tool surface. The next tool call lazily reconnects
-		// (CallTool's single-flight Recover); a reconnect that classifies
-		// the endpoint as removed hard-drops the server (Gone above).
-		gw.Logger.Warn("MCP server unavailable; serving the last-known catalog as stale",
-			"server", serverName, "agent", agentName, "tools", len(tools))
-		gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusStale, nil)
-		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
-		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
 	granted := grantedToolsForServer(gw, req.APIKey, serverName, agentName, tools)
 	if len(granted) == 0 {
@@ -142,6 +133,28 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Logger.Warn("MCP server exposes no tools after the server's include/exclude policy",
 			"server", serverName, "agent", agentName)
 		return nil, nil
+	}
+	if client.Ready() {
+		// A successful lazy reconnect (Recover refreshes the catalog)
+		// transitions the stale mark back to ok; the transition-only status
+		// write latches the recovery instant.
+		if entry, seen := gw.MCPServerStatusSnapshot()[serverName]; seen && entry.Status == gateway.MCPServerStatusStale {
+			gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusOK, nil)
+			gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusOK)
+		}
+	} else {
+		// c255b375: the transport broke mid-session but the last-known
+		// catalog survives — serve it MARKED STALE instead of blanking the
+		// server's tool surface. The next tool call lazily reconnects
+		// (CallTool's single-flight Recover); a reconnect that classifies
+		// the endpoint as removed hard-drops the server (Gone above). The
+		// marks sit AFTER the grant/policy filters above, so a request
+		// injecting nothing from this server does not count a stale serve.
+		gw.Logger.Warn("MCP server unavailable; serving the last-known catalog as stale",
+			"server", serverName, "agent", agentName, "tools", len(tools))
+		gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusStale, nil)
+		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
+		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
 	granted = selectConversationTools(gw, req, granted)
 	// Build from the registry so the advertised function name and the
