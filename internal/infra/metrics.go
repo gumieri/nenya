@@ -1053,10 +1053,11 @@ func (m *Metrics) RecordEmptyResponse(model, provider, kind string) {
 }
 
 // RecordMCPServerStatus records one MCP discovery outcome for a server
-// (NENYA-152): ok, discovering, or failed — plus stale, the per-request
-// mark that a mid-session outage is being served from the last-known
-// catalog (c255b375; unbounded request cadence unlike the discovery
-// outcomes). The server label comes from the operator's own
+// (NENYA-152): ok, discovering, or failed — plus two c255b375 marks:
+// stale (the per-request mark that an outage is being served from the
+// last-known catalog) and failed at request cadence (a runtime hard-drop
+// of a provably removed endpoint, recorded by the injection site where no
+// discovery pass sees it). The server label comes from the operator's own
 // configuration. Nil-safe.
 func (m *Metrics) RecordMCPServerStatus(server, status string) {
 	if m == nil || server == "" {

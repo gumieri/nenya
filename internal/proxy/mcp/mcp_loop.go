@@ -135,10 +135,14 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		return nil, nil
 	}
 	if client.Ready() {
-		// A successful lazy reconnect (Recover refreshes the catalog)
-		// transitions the stale mark back to ok; the transition-only status
-		// write latches the recovery instant.
-		if entry, seen := gw.MCPServerStatusSnapshot()[serverName]; seen && entry.Status == gateway.MCPServerStatusStale {
+		// A successful lazy reconnect (Recover refreshes the catalog AND
+		// bumps the recovery generation) transitions the stale mark back to
+		// ok. The generation gate keeps keepalive-ping liveness from
+		// re-masking a genuinely stale catalog: the transport's ready flag
+		// flips on a single successful ping without any recovery, so the
+		// transition requires a generation STRICTLY GREATER than the one
+		// observed at stale-mark time (round 2).
+		if entry, seen := gw.MCPServerStatus(serverName); seen && entry.Status == gateway.MCPServerStatusStale && client.RecoveryGeneration() > entry.RecoveryGen {
 			gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusOK, nil)
 			gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusOK)
 		}
@@ -152,7 +156,7 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		// injecting nothing from this server does not count a stale serve.
 		gw.Logger.Warn("MCP server unavailable; serving the last-known catalog as stale",
 			"server", serverName, "agent", agentName, "tools", len(tools))
-		gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusStale, nil)
+		gw.MarkMCPServerStale(serverName, client.RecoveryGeneration())
 		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
 		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}

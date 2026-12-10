@@ -618,7 +618,13 @@ func (t *HTTPTransport) sendHTTPPost(ctx context.Context, endpoint string, reqBy
 			// c255b375: a removal status on the negotiated POST endpoint is
 			// classified like the handshake (same evidence caveat: strongest
 			// on TransportAuto, where the URL already failed the streamable
-			// probe) so recovery records the gone mark instead of retrying.
+			// probe). SCOPE: this classification is consumed at DISCOVERY —
+			// a Connect/handshake 404/410 latches the client's gone mark. A
+			// handshake-alive/POST-removed endpoint does NOT latch it at
+			// runtime: the replay path surfaces the error as a failed tool
+			// call, and the markGoneIfRemoved sites see only reinitialize/
+			// handshake errors (round 2: honest comment for the observed
+			// classification boundary).
 			_ = resp.Body.Close()
 			return nil, &util.PermanentError{Err: classifyConnectStatus(resp.StatusCode)}
 		}

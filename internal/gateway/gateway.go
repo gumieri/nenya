@@ -1637,8 +1637,16 @@ const (
 type MCPServerStatusEntry struct {
 	Status    string `json:"status"`
 	LastError string `json:"last_error,omitempty"`
-	// Since is when the status was set (RFC3339 in /statsz).
+	// Since is when the status was set (RFC3339 in /statsz). For the stale
+	// mark it is the FIRST stale observation: the transition-only write
+	// keeps it while the mark repeats (c255b375).
 	Since time.Time `json:"since"`
+	// RecoveryGen carries the client's session-recovery counter observed at
+	// stale-mark time (c255b375 round 2): the stale→ok recovery transition
+	// fires only when the live generation EXCEEDS it — a keepalive-ping
+	// readiness flip without a real reconnect must not re-mask a genuinely
+	// stale catalog as ok.
+	RecoveryGen uint64 `json:"recovery_gen,omitempty"`
 }
 
 // SetMCPServerStatus records the outcome of one discovery attempt. Nil-safe.
@@ -1661,9 +1669,10 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 		g.mcpStatus = make(map[string]MCPServerStatusEntry)
 	}
 	// c255b375: transition-only — a same-status re-record (the per-request
-	// stale mark) keeps the original Since, so /statsz latches the first
-	// observation of the state instead of churning the timestamp on every
-	// request; only the error detail refreshes.
+	// stale mark, or repeated discovery failures) keeps the original Since
+	// (the FIRST observation of the state — "failing since T"), refreshing
+	// only the error detail (the LATEST error). Operators reading since
+	// should not take it as the latest failure time.
 	if existing, ok := g.mcpStatus[server]; ok && existing.Status == status {
 		if lastErr != nil {
 			existing.LastError = lastErr.Error()
@@ -1672,6 +1681,47 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 		return
 	}
 	g.mcpStatus[server] = entry
+}
+
+// MCPServerStatus returns one server's status entry (nil-safe; the bool
+// reports whether any status was recorded). The targeted accessor exists
+// because the stale-mark transition reads one entry per request — the
+// snapshot's full-map copy would be O(servers) per request.
+func (g *NenyaGateway) MCPServerStatus(server string) (MCPServerStatusEntry, bool) {
+	if g == nil {
+		return MCPServerStatusEntry{}, false
+	}
+	g.mcpStatusMu.RLock()
+	defer g.mcpStatusMu.RUnlock()
+	entry, ok := g.mcpStatus[server]
+	return entry, ok
+}
+
+// MarkMCPServerStale records (or refreshes) the stale mark with the client's
+// session-recovery generation observed at mark time, so the stale→ok
+// recovery transition can require a REAL reconnect (a generation bump) — a
+// keepalive-ping readiness flip without recovery must not re-mask a stale
+// catalog (c255b375 round 2). Repeating the mark keeps Since (the
+// transition-only rule) and refreshes the observed generation. Nil-safe.
+func (g *NenyaGateway) MarkMCPServerStale(server string, recoveryGen uint64) {
+	if g == nil {
+		return
+	}
+	g.mcpStatusMu.Lock()
+	defer g.mcpStatusMu.Unlock()
+	if g.mcpStatus == nil {
+		g.mcpStatus = make(map[string]MCPServerStatusEntry)
+	}
+	if existing, ok := g.mcpStatus[server]; ok && existing.Status == MCPServerStatusStale {
+		existing.RecoveryGen = recoveryGen
+		g.mcpStatus[server] = existing
+		return
+	}
+	g.mcpStatus[server] = MCPServerStatusEntry{
+		Status:      MCPServerStatusStale,
+		Since:       time.Now(),
+		RecoveryGen: recoveryGen,
+	}
 }
 
 // MCPServerStatusSnapshot returns the per-server discovery outcomes (nil-safe;

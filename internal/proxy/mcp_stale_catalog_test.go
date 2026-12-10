@@ -86,6 +86,12 @@ func (g *goneableMCPServer) handleMessage(w http.ResponseWriter, r *http.Request
 		}
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"test_tool","description":"A test tool","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}]}}`))
 	case "tools/call":
+		if g.recovering.Load() {
+			// The recovered server dropped test_tool: an unknown-tool RPC
+			// error is what a call against it must surface.
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"unknown tool: test_tool"}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}`))
 	default:
 		w.WriteHeader(http.StatusBadRequest)
@@ -396,10 +402,12 @@ func TestMCPRecoveryRefreshesCatalog(t *testing.T) {
 	// Recovery: the server comes back (the handler flag resets) with a
 	// CHANGED catalog — the old tool dropped, a new one added.
 	ms.recovering.Store(true)
+	// The transport is broken, so the call first recovers the session (the
+	// recovery refreshes the catalog) and the REPLAY then hits the
+	// server's unknown-tool error — the dropped tool must fail, proving the
+	// refresh raced nothing.
 	if _, err := client.CallTool(t.Context(), "test_tool", map[string]any{"query": "x"}); err == nil {
-		// The old tool call may fail (the server dropped it) — the recovery
-		// is what matters; re-read the catalog either way.
-		t.Logf("the dropped tool call failed as expected: the server no longer knows it")
+		t.Fatalf("a call for the DROPPED tool must fail against the recovered server")
 	}
 	if !client.Ready() {
 		t.Fatalf("the reconnect must recover the session")
@@ -423,5 +431,118 @@ func TestMCPRecoveryRefreshesCatalog(t *testing.T) {
 	}
 	if entry := gw.MCPServerStatusSnapshot()["memory"]; entry.Status != "ok" {
 		t.Fatalf("status = %q, want the stale→ok recovery transition", entry.Status)
+	}
+}
+
+// TestMCPLegacyPostRemovalClassifiedGone pins the round-2 transport-level
+// classification: a 404 on the negotiated POST endpoint (handshake alive,
+// POST removed) surfaces as the mcp.ErrServerGone classification — the
+// discovery path consumes it to hard-drop the server.
+func TestMCPLegacyPostRemovalClassifiedGone(t *testing.T) {
+	var postRemoved atomic.Bool
+	var endpoint atomic.Value // string
+	endpoint.Store("")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		ep, _ := endpoint.Load().(string)
+		if ep == "" {
+			return
+		}
+		endpointJSON, _ := json.Marshal(map[string]string{"endpoint": ep})
+		_, _ = w.Write([]byte("data: " + string(endpointJSON) + "\n\n"))
+		flusher.Flush()
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/msg", func(w http.ResponseWriter, r *http.Request) {
+		if postRemoved.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req mcp.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"mock","version":"0"}}}`))
+		case "ping":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{}}`))
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	endpoint.Store(srv.URL + "/msg")
+
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:   "nenya-test",
+		URL:    srv.URL + "/sse",
+		Logger: newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	postRemoved.Store(true)
+	if err := client.Ping(t.Context()); err == nil {
+		t.Fatalf("a ping POST against the removed endpoint must fail")
+	} else if !strings.Contains(err.Error(), "removed") {
+		t.Fatalf("err = %v, want the mcp.ErrServerGone classification", err)
+	}
+}
+
+// TestMCPStaleServeNotCountedWithoutGrant pins the round-2 [L] reorder: the
+// stale marks sit after the grant filter, so a key that grants none of the
+// stale server's tools neither injects nor counts a stale serve.
+func TestMCPStaleServeNotCountedWithoutGrant(t *testing.T) {
+	ms := newTestMCPServer(t)
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:   "nenya-test",
+		URL:    ms.server.URL + "/sse",
+		Logger: newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.RefreshTools(t.Context()); err != nil {
+		t.Fatalf("RefreshTools: %v", err)
+	}
+	gw, metrics := staleTestGateway(t, client)
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	ms.server.CloseClientConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for client.Ready() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// A key whose allowed_tools grant covers a DIFFERENT server only.
+	req := staleChatRequest(gw)
+	req.APIKey = &config.ApiKey{
+		Name:         "other-server-key",
+		Token:        "other-server-key-1234567890",
+		Roles:        []string{"user"},
+		Enabled:      true,
+		AllowedTools: []string{"other__tool"},
+	}
+	if p.injectMCPTools(gw, req.Payload, req) {
+		t.Fatalf("a key with no grant for the server must inject nothing")
+	}
+	var buf strings.Builder
+	metrics.WritePrometheus(&buf)
+	// The series HELP/TYPE headers always render; the assertion is on the
+	// labeled SAMPLE (no entry may exist for a grant-excluded request).
+	if strings.Contains(buf.String(), `nenya_mcp_stale_catalog_serves_total{server="memory"}`) {
+		t.Fatalf("a grant-excluded request must not count a stale serve:\n%s", buf.String())
 	}
 }

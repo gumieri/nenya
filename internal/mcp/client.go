@@ -385,8 +385,8 @@ func (c *Client) Recover(ctx context.Context) error {
 	// Best-effort: a refresh failure leaves the session recovered (the
 	// replay answers from the old catalog) without failing the call.
 	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	_, refreshErr := c.RefreshTools(refreshCtx)
-	cancel()
 	if refreshErr != nil {
 		c.logger.Warn("MCP tool list refresh after recovery failed; serving the pre-outage catalog",
 			"err", refreshErr)
@@ -396,6 +396,18 @@ func (c *Client) Recover(ctx context.Context) error {
 	c.recoveryGen++
 	c.mu.Unlock()
 	return nil
+}
+
+// RecoveryGeneration reports the client's session-recovery counter: it bumps
+// once per successful Recover (reconnect + catalog refresh). Callers use it
+// to distinguish a REAL reconnect from keepalive-ping liveness — the
+// transport's ready flag flips on a single successful ping without any
+// recovery, so a stale-catalog recovery transition must not trust it alone
+// (c255b375 round 2).
+func (c *Client) RecoveryGeneration() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.recoveryGen
 }
 
 // fallbackToSSE swaps the client to the legacy SSE transport after the
