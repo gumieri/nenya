@@ -546,3 +546,40 @@ func TestMCPStaleServeNotCountedWithoutGrant(t *testing.T) {
 		t.Fatalf("a grant-excluded request must not count a stale serve:\n%s", buf.String())
 	}
 }
+
+// TestMCPRetryFlipDoesNotClearStale pins the generation gate's BLOCKING
+// side: a ready client whose recovery generation EQUALS the one latched at
+// stale-mark time (keepalive-ping readiness without a real reconnect) must
+// not transition the stale mark to ok.
+func TestMCPRetryFlipDoesNotClearStale(t *testing.T) {
+	ms := newTestMCPServer(t)
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:   "nenya-test",
+		URL:    ms.server.URL + "/sse",
+		Logger: newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.RefreshTools(t.Context()); err != nil {
+		t.Fatalf("RefreshTools: %v", err)
+	}
+	gw, _ := staleTestGateway(t, client)
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	// Instrumentation: latch the stale mark at the client's CURRENT
+	// generation (the keepalive-flip state — ready without recovery).
+	if !client.Ready() {
+		t.Fatalf("fixture setup: the client must be ready")
+	}
+	gw.MarkMCPServerStale("memory", client.RecoveryGeneration())
+
+	if !p.injectMCPTools(gw, staleChatRequest(gw).Payload, staleChatRequest(gw)) {
+		t.Fatalf("the stale catalog serves regardless")
+	}
+	if entry, seen := gw.MCPServerStatus("memory"); !seen || entry.Status != "stale" {
+		t.Fatalf("status = %+v (seen=%v), want stale to persist (a readiness flip without a generation bump must not re-mask ok)", entry, seen)
+	}
+}
