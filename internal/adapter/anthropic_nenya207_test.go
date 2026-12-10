@@ -174,9 +174,9 @@ func lastBlockOf(t *testing.T, msg map[string]interface{}) map[string]interface{
 // hand-copied prefix and could not detect drift).
 func TestCanaryMarkerShapeMatches(t *testing.T) {
 	const hexToken = "0123456789abcdef0123456789abcdef"
-	if canaryMarkerContent(pipeline.CanaryPrefix+hexToken) != pipeline.CanaryMarker(hexToken) {
+	if canaryMarkerContent(pipeline.CanaryPrefix+hexToken) != pipeline.CanaryMarker(pipeline.CanaryPrefix+hexToken) {
 		t.Fatalf("the test fixture drifted from the gateway's marker shape:\n%q\nvs\n%q",
-			canaryMarkerContent(pipeline.CanaryPrefix+hexToken), pipeline.CanaryMarker(hexToken))
+			canaryMarkerContent(pipeline.CanaryPrefix+hexToken), pipeline.CanaryMarker(pipeline.CanaryPrefix+hexToken))
 	}
 }
 

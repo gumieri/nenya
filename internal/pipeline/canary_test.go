@@ -171,3 +171,21 @@ func TestScanArgsReadOnly(t *testing.T) {
 		t.Fatalf("clean args tripped: tripped=%v refuse=%v", tripped, refuse)
 	}
 }
+
+// TestCanaryMarkerSinglePrefix pins the marker wire form: CanaryMarker wraps
+// GenerateCanary's already-prefixed token, so the template must not add a
+// second prefix. The doubled form (shipped before 2026-12-10) still
+// substring-matched the tripwire but never matched the NENYA-186
+// harness-exemption regex, leaving the gateway's own trailer unclassified
+// (kind=gateway_marker dead) and every emitted marker carrying a bogus
+// "NENYA-CANARY-NENYA-CANARY-" head. Observed live on a production gateway
+// the day canary was enabled.
+func TestCanaryMarkerSinglePrefix(t *testing.T) {
+	marker := strings.TrimPrefix(CanaryMarker(GenerateCanary()), "\n")
+	if n := strings.Count(marker, CanaryPrefix); n != 1 {
+		t.Fatalf("canary marker carries %d %q prefixes, want 1: %q", n, CanaryPrefix, marker)
+	}
+	if !gatewayCanaryMarkerRe.MatchString(marker) {
+		t.Fatalf("canary marker does not match the harness exemption regex: %q", marker)
+	}
+}
