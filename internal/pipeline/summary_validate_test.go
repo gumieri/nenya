@@ -279,13 +279,20 @@ func TestValidateEngineSummaryRound2Shapes(t *testing.T) {
 		}
 	})
 	t.Run("CJK sentence terminators close a tail", func(t *testing.T) {
-		s := "セッションはリトライループとフェイルオーバーの順序を詳細に検討しました。"
+		// >40 runes so the short-tail exemption cannot mask the check.
+		s := "このセッションではリトライループの設計とフェイルオーバーの順序、そしてプロバイダーのクールダウン戦略について詳細に検討しました。"
+		if len([]rune(s)) <= 40 {
+			t.Fatalf("fixture must exceed the 40-rune short-tail exemption")
+		}
 		if err := ValidateEngineSummary(s); err != nil {
 			t.Fatalf("CJK-terminated tail rejected: %v", err)
 		}
 	})
 	t.Run("indented continuation line is not truncated", func(t *testing.T) {
-		s := "The session covered the retry loop and the failover ordering\n    in detail across all targets"
+		s := "The session covered the retry loop and the failover ordering\n    in detail across every failover target and cooldown bucket"
+		if len([]rune(strings.TrimSpace(s[strings.LastIndex(s, "\n")+1:]))) <= 40 {
+			t.Fatalf("fixture's last line must exceed the 40-rune exemption")
+		}
 		if err := ValidateEngineSummary(s); err != nil {
 			t.Fatalf("indented continuation rejected: %v", err)
 		}
