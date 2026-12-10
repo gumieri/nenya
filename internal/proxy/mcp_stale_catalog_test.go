@@ -223,3 +223,42 @@ func TestMCPServerGoneDropsCatalogAndFailsClosed(t *testing.T) {
 		t.Fatalf("selection after the hard drop must fail with mcp_unavailable")
 	}
 }
+
+// TestMCPStreamableServerGone pins the gone classification on the STREAMABLE
+// transport path: a 410 in any session state classifies as ErrServerGone
+// (the runtime drop fires even for a streamable-negotiated client).
+func TestMCPStreamableServerGone(t *testing.T) {
+	ms := newGoneableMCPServer(t)
+	client := mcp.NewClient(mcp.ClientConfig{
+		Name:      "nenya-test",
+		URL:       ms.srv.URL + "/message",
+		Transport: mcp.TransportStreamable,
+		Logger:    newTestLogger(),
+	})
+	if err := client.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize over the streamable transport: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.RefreshTools(t.Context()); err != nil {
+		t.Fatalf("RefreshTools: %v", err)
+	}
+
+	gw, _ := staleTestGateway(t, client)
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	ms.setGone()
+	if _, err := client.CallTool(t.Context(), "test_tool", map[string]any{"query": "x"}); err == nil {
+		t.Fatalf("a call against a removed endpoint must fail")
+	}
+	if !client.Gone() {
+		t.Fatalf("a 410 on the streamable reconnect handshake must mark the server provably gone")
+	}
+	req := staleChatRequest(gw)
+	if p.injectMCPTools(gw, req.Payload, req) {
+		t.Fatalf("a provably-gone streamable server must not serve its stale catalog")
+	}
+	if _, unavailable := gw.MCPUnavailableReason("memory"); !unavailable {
+		t.Fatalf("the runtime drop must mark the server unavailable")
+	}
+}
