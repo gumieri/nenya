@@ -106,6 +106,12 @@ type Metrics struct {
 	// requestCompression counts request-body decompression outcomes by
 	// encoding (f52630ed).
 	requestCompression sync.Map
+	// mediaBudgetRecoveries counts provider media-limit rejections that
+	// reached the recovery ladder, by agent/provider/model (4b16e663).
+	mediaBudgetRecoveries sync.Map
+	// invalidImagesRejected counts inlined images refused at admission by
+	// magic-byte validation (4b16e663) — single closed series.
+	invalidImagesRejected sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -645,6 +651,10 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Skill-shaped instruction blocks enveloped as untrusted data by the skill interceptor (901e40cb).", &m.skillBlocksEnveloped)
 	m.writeCounterMap(w, "nenya_request_compression_total",
 		"Request-body decompression outcomes by encoding and outcome (decoded | bomb_rejected | budget_rejected | corrupt | unsupported; f52630ed).", &m.requestCompression)
+	m.writeCounterMap(w, "nenya_media_budget_recoveries_total",
+		"Provider media-limit rejections that reached the recovery ladder, by agent/provider/model (4b16e663).", &m.mediaBudgetRecoveries)
+	m.writeCounterMap(w, "nenya_invalid_images_total",
+		"Inlined images refused at admission by magic-byte validation (4b16e663).", &m.invalidImagesRejected)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -1918,6 +1928,33 @@ func (m *Metrics) RecordSkillBlocksEnveloped(n int) {
 	}
 	e := getOrCreateEntry(&m.skillBlocksEnveloped, map[string]string{})
 	e.value.Add(uint64(n))
+}
+
+// RecordMediaBudgetRecovery records one provider media-limit rejection
+// that reached the recovery ladder (4b16e663) — per corrective cut or
+// fall-through decision. Nil-safe.
+func (m *Metrics) RecordMediaBudgetRecovery(agent, provider, model string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.mediaBudgetRecoveries, map[string]string{
+		"agent":    agent,
+		"provider": provider,
+		"model":    model,
+	})
+	e.value.Add(1)
+}
+
+// RecordInvalidImageRejected records one inlined image refused at admission
+// by magic-byte validation (4b16e663): a declared container whose bytes
+// match no known signature. Single closed series — no client-controlled
+// labels. Nil-safe.
+func (m *Metrics) RecordInvalidImageRejected() {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.invalidImagesRejected, map[string]string{})
+	e.value.Add(1)
 }
 
 // RecordRequestCompression records one request-body decompression outcome

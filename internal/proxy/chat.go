@@ -234,6 +234,13 @@ func (p *Proxy) validateChatRequest(w http.ResponseWriter, r *http.Request, gw *
 		return nil, &httpError{Code: http.StatusBadRequest, Message: "Model name too long"}
 	}
 
+	// Magic-byte validation (4b16e663): an inlined image whose bytes match
+	// no known container is rejected deterministically at admission — the
+	// provider would reject it anyway, and a 400 here names the fault.
+	if herr = validateInlineImages(gw, payload); herr != nil {
+		return nil, herr
+	}
+
 	req := &chatRequest{
 		Payload:        payload,
 		ModelName:      modelName,

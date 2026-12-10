@@ -66,6 +66,53 @@ func ImageTokens(mediaType, payload string) int {
 	return AreaTokens(width, height)
 }
 
+// ValidImagePayload reports whether an INLINED image payload's magic bytes
+// identify a known container (4b16e663's deterministic admission check —
+// the container signature decides, not the MIME label). payload is a
+// `data:` URL or bare base64; mediaType is the declared type, which only
+// steers the parser. Semantics:
+//
+//   - a payload that is not a data URL (a remote http(s) URL) passes — the
+//     provider fetches it, and there is nothing inlined to sniff;
+//   - a data URL without a base64 payload fails — nothing inline-able;
+//   - a payload whose bytes match NO known container signature fails when
+//     the declared type names one of the sniffable families (png, jpeg,
+//     gif, webp) or when no type is declared — the mislabel/corruption
+//     class;
+//   - a payload with a KNOWN signature passes even when the dimension
+//     probe cannot read the header (probe truncation is not corruption);
+//   - an unknown declared type (avif, heic, svg) passes — the provider
+//     owns that decision.
+func ValidImagePayload(mediaType, payload string) bool {
+	if payload == "" {
+		return false
+	}
+	lower := strings.ToLower(payload)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return true // remote: the provider fetches it, nothing inlined to sniff
+	}
+	encoded, declared := splitDataURL(payload)
+	if encoded == "" {
+		return false
+	}
+	if mediaType == "" {
+		mediaType = declared
+	}
+	header := decodeHeader(encoded)
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "":
+		return hasKnownImageSignature(header)
+	}
+	return true
+}
+
+// hasKnownImageSignature reports whether the decoded header bytes carry
+// one of the sniffable container signatures (PNG, JPEG, GIF, WebP).
+func hasKnownImageSignature(header []byte) bool {
+	return hasPNGSignature(header) || hasJPEGSignature(header) ||
+		hasGIFSignature(header) || hasWebPSignature(header)
+}
+
 // AreaTokens converts a pixel area to a token cost: the published ratio,
 // clamped to [MinImageTokens, MaxImageTokens] for a real area, and
 // DefaultImageTokens for a non-positive one (an unmeasurable image still costs

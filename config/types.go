@@ -1436,6 +1436,12 @@ type GovernanceConfig struct {
 	// a negative value disables the floor.
 	MinQuotaCooldownSeconds int   `json:"min_quota_cooldown_seconds,omitempty"`
 	AutoRetryOnContextLimit *bool `json:"auto_retry_on_context_limit,omitempty"`
+	// AutoRecoverMediaLimits (4b16e663): on a provider media-count /
+	// payload-too-large rejection, drop the oldest inline media and retry
+	// the same target before failing. Default ON — the ladder engages only
+	// where the request would otherwise fail, so healthy traffic pays
+	// nothing.
+	AutoRecoverMediaLimits *bool `json:"auto_recover_media_limits,omitempty"`
 	// TokenCalibration configures the cl100k drift-correction loop
 	// (NENYA-135): the gateway learns a per-model actual/estimated token
 	// ratio from real upstream usage payloads and applies it to
@@ -1702,6 +1708,14 @@ func (g *GovernanceConfig) EffectiveMinQuotaCooldown() time.Duration {
 
 func (g *GovernanceConfig) AutoRetryOnContextLimitEnabled() bool {
 	return g.AutoRetryOnContextLimit != nil && *g.AutoRetryOnContextLimit
+}
+
+// MediaBudgetRecoveryEnabled reports whether the media-budget recovery
+// ladder (4b16e663) may drop the oldest inline media and retry on a
+// provider media-limit rejection. Default ON: the ladder engages only
+// where the request would otherwise fail, so healthy traffic pays nothing.
+func (g *GovernanceConfig) MediaBudgetRecoveryEnabled() bool {
+	return g.AutoRecoverMediaLimits == nil || *g.AutoRecoverMediaLimits
 }
 
 // ParamCompatRule declares parameter-compatibility sanitization for model

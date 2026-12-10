@@ -149,8 +149,12 @@ type retryLoop struct {
 	stream            bool
 	summarized        bool
 	summarizedPayload map[string]interface{}
-	attempt           int
-	quotaExhausted    bool
+	// Media-budget ladder state (4b16e663): corrective cuts applied and
+	// the current cut lineage for re-dispatch.
+	mediaDrops     int
+	mediaPayload   map[string]interface{}
+	attempt        int
+	quotaExhausted bool
 	// telemetry carries the once-per-request telemetry gates shared with
 	// transformDeps across failover attempts (AUD-39 / AUD-35).
 	telemetry routing.RequestTelemetry
@@ -507,6 +511,52 @@ func (rl *retryLoop) consumeErrorBody(target routing.UpstreamTarget, action *ups
 	}
 }
 
+// clientCanceledDuringErrorHandling reports a connection-scoped cancel
+// (NENYA-42): the client is gone, so the error handling surfaces nothing,
+// mutates no resilience state, and releases the consumed probe slot.
+func (rl *retryLoop) clientCanceledDuringErrorHandling(action upstreamAction, coolKey, model, provider string) bool {
+	if err := rl.r.Context().Err(); err != nil {
+		action.Cancel()
+		// A consumed half-open probe slot would otherwise leak.
+		rl.gw.AgentState.CB.ReleaseHalfOpen(coolKey)
+		rl.ctxLogger.Info("client context canceled during upstream error handling",
+			"model", model, "provider", provider, "error_message", err.Error())
+		return true
+	}
+	return false
+}
+
+// correctivePayload returns the most recent corrective-transform lineage
+// for re-dispatch — the media-budget cut (4b16e663) over the summarized
+// base — or nil when the loop re-dispatches from the pristine original.
+func (rl *retryLoop) correctivePayload() map[string]interface{} {
+	if rl.mediaPayload != nil {
+		return rl.mediaPayload
+	}
+	if rl.summarized && rl.summarizedPayload != nil {
+		return rl.summarizedPayload
+	}
+	return nil
+}
+
+// paramRejectCorrectiveRetry runs the NENYA-32 safety net: a 400 naming a
+// parameter the compat table knows how to drop gets one strip-and-retry
+// chance, re-entering the loop immediately (no backoff) with the stripped
+// payload. Context-length handling keeps precedence upstream of this.
+func (rl *retryLoop) paramRejectCorrectiveRetry(i int, target routing.UpstreamTarget, action upstreamAction) bool {
+	if action.Resp.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if !rl.maybeStripAndRetryParamReject(i, target, action) {
+		return false
+	}
+	rl.waited = true // corrective retry: no backoff, Run must not sleep
+	// The retry re-dispatches and consumes a fresh probe; release this
+	// attempt's probe so the corrective retry does not leak a slot.
+	rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+	return true
+}
+
 // handleActionError processes an upstream error action, applies backoff, and returns a loop signal.
 func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, action upstreamAction) retrySignal {
 	rl.attempt++
@@ -524,12 +574,7 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 
 	// Connection-scoped (client cancel/disconnect, NENYA-42): the client is
 	// gone. Surface nothing, mutate no resilience state, retry nothing.
-	if err := rl.r.Context().Err(); err != nil {
-		action.Cancel()
-		// A consumed half-open probe slot would otherwise leak.
-		rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-		rl.ctxLogger.Info("client context canceled during upstream error handling",
-			"model", target.Model, "provider", target.Provider, "error_message", err.Error())
+	if rl.clientCanceledDuringErrorHandling(action, target.CoolKey, target.Model, target.Provider) {
 		return retrySignalDone
 	}
 
@@ -544,16 +589,21 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 		return rl.handleContextLimitError(i, target, action)
 	}
 
+	// Media-budget recovery ladder (4b16e663): a provider media-count /
+	// payload-too-large rejection drops the oldest inline media and retries
+	// the same target immediately. Context-length handling keeps precedence
+	// (an overflow naming media is still an overflow), the param-reject
+	// safety net runs only for payloads the ladder declines to cut.
+	if util.IsMediaLimitError(action.Resp.StatusCode, string(action.Body)) {
+		return rl.handleMediaLimitError(i, target, action)
+	}
+
 	// Param-reject safety net (NENYA-32): a 400 that names a parameter the
 	// compat table knows how to drop gets one strip-and-retry chance.
 	// Context-length handling above keeps precedence; when the safety net
 	// fires it re-enters the loop immediately (no backoff) with the
 	// stripped payload, bypassing request-scoped rules for that attempt.
-	if action.Resp.StatusCode == http.StatusBadRequest && rl.maybeStripAndRetryParamReject(i, target, action) {
-		rl.waited = true // corrective retry: no backoff, Run must not sleep
-		// The retry re-dispatches and consumes a fresh probe; release this
-		// attempt's probe so the corrective retry does not leak a slot.
-		rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+	if rl.paramRejectCorrectiveRetry(i, target, action) {
 		return retrySignalRetry
 	}
 
@@ -662,12 +712,15 @@ func (rl *retryLoop) maybeStripAndRetryParamReject(i int, target routing.Upstrea
 	// The retry re-dispatches from the pristine original payload, so the
 	// strip must not compound with prior per-target transforms.
 	var payload map[string]interface{}
-	if rl.summarized && rl.summarizedPayload != nil {
-		cp := make(map[string]interface{}, len(rl.summarizedPayload))
-		for k, v := range rl.summarizedPayload {
-			cp[k] = v
+	if cp := rl.correctivePayload(); cp != nil {
+		// The most recent corrective-transform lineage (media cut over
+		// summarized base) wins; re-dispatch must not compound with prior
+		// per-target transforms, so work on a clone.
+		clone := make(map[string]interface{}, len(cp))
+		for k, v := range cp {
+			clone[k] = v
 		}
-		payload = cp
+		payload = clone
 	} else {
 		cp := make(map[string]interface{}, 16)
 		if !rl.copyPayload(cp, i) {
@@ -872,8 +925,10 @@ func (rl *retryLoop) Run() bool {
 		}
 
 		var payloadToUse map[string]interface{}
-		if rl.summarized && rl.summarizedPayload != nil {
-			payloadToUse = rl.summarizedPayload
+		if cp := rl.correctivePayload(); cp != nil {
+			// The most recent corrective-transform lineage (media cut over
+			// summarized base).
+			payloadToUse = cp
 		} else {
 			if !rl.copyPayload(workingPayload, i) {
 				continue
