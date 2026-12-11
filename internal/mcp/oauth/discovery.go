@@ -82,8 +82,8 @@ const metadataFetchTimeout = 10 * time.Second
 // candidate pass once on ANY failure (transport errors, non-200s,
 // undecodable bodies — the classification split is a part-2
 // refinement; AGENTS §8 puts this fetch class under transient retry,
-// and the oauth leaf sits left of util in the DAG, so a minimal local
-// retry stands in for util.DoWithRetry).
+// and the oauth leaf now imports util, so the standing upgrade is
+// swapping this local retry for util.DoWithRetry).
 func FetchServerMetadata(ctx context.Context, client *http.Client, serverURL string) (*ServerMetadata, error) {
 	if client == nil {
 		client = http.DefaultClient

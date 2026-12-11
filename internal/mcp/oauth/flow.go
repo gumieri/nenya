@@ -106,9 +106,6 @@ func tokenErrorOf(body []byte) (string, bool) {
 // applies its default). An empty authorization endpoint, or an empty
 // client/state/verifier/redirect, fails before any redirect is issued.
 // The PKCE VERIFIER never travels — only its S256 challenge.
-// validateAuthorizeInputs checks the flow's mandatory inputs and the
-// RFC 7636 §4.1 verifier shape (43-128 unreserved chars — a
-// mis-generated verifier would round-trip a useless challenge).
 func validateAuthorizeInputs(m *ServerMetadata, clientID, redirectURI, verifier, state string) error {
 	if m == nil || m.AuthorizationEndpoint == "" {
 		return fmt.Errorf("authorization endpoint missing from server metadata")
@@ -147,6 +144,13 @@ func validateVerifier(verifier string) error {
 	return nil
 }
 
+// AuthorizeURL builds the authorization-server redirect target for the
+// authorization-code flow with PKCE (RFC 6749 §4.1 + RFC 7636 §4.3):
+// response_type=code, the S256 code challenge, the anti-CSRF state, and
+// the loopback redirect. scope is omitted when empty (the server then
+// applies its default). An empty authorization endpoint, or an empty
+// client/state/verifier/redirect, fails before any redirect is issued.
+// The PKCE VERIFIER never travels — only its S256 challenge.
 func AuthorizeURL(m *ServerMetadata, clientID, redirectURI, verifier, state string, scopes []string) (string, error) {
 	if err := validateAuthorizeInputs(m, clientID, redirectURI, verifier, state); err != nil {
 		return "", err

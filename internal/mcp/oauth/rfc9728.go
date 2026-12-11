@@ -18,6 +18,10 @@ const resourceWellKnownRoot = "/.well-known/oauth-protected-resource"
 // maxResourceMetadataBytes bounds the metadata body read.
 const maxResourceMetadataBytes = 1 << 20
 
+// resourceMetadataAttempts is the transient-error retry budget for the
+// candidate probe (AGENTS §8's discovery-fetch mandate).
+const resourceMetadataAttempts = 3
+
 // ResourceMetadata is the RFC 9728 §3 protected-resource metadata
 // subset the upstream MCP client consumes: the resource identifier
 // (REQUIRED) and the authorization servers that can issue tokens for
@@ -82,7 +86,7 @@ func FetchResourceMetadata(ctx context.Context, client *http.Client, serverURL s
 		return nil, err
 	}
 	var meta *ResourceMetadata
-	rerr := util.DoWithRetry(ctx, 3, func() error {
+	rerr := util.DoWithRetry(ctx, resourceMetadataAttempts, func() error {
 		m, ferr := probeResourceCandidates(ctx, client, urls)
 		if ferr != nil {
 			return ferr
@@ -120,10 +124,15 @@ func probeResourceCandidates(ctx context.Context, client *http.Client, urls []st
 			lastErr = fmt.Errorf("resource metadata %d at %s", resp.StatusCode, u)
 			continue
 		}
-		return ParseResourceMetadata(body)
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no candidate URLs")
+		m, perr := ParseResourceMetadata(body)
+		if perr != nil {
+			// A 200 with an unparseable body (a foreign app answering at
+			// the well-known path) falls through to the NEXT candidate —
+			// it does not abort the pass (round-2 M regression).
+			lastErr = perr
+			continue
+		}
+		return m, nil
 	}
 	return nil, lastErr
 }

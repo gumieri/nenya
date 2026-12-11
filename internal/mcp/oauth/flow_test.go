@@ -211,6 +211,68 @@ func TestParseTokenResponse_RejectsErrorObject(t *testing.T) {
 	}
 }
 
+// TestParseTokenResponse_FlexibleExpiresIn pins the three expires_in
+// behaviors (round-2 L): a STRING value (non-compliant ASs quote it)
+// decodes; an OMITTED value keeps the zero time (the caller's no-expiry
+// contract); a HOSTILE magnitude clamps instead of overflowing
+// time.Duration into a negative — already-expired — value.
+func TestParseTokenResponse_FlexibleExpiresIn(t *testing.T) {
+	toks, err := ParseTokenResponse([]byte(`{"access_token":"a","expires_in":"3600"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !toks.ExpiresAt.After(time.Now().Add(59 * time.Minute)) {
+		t.Fatalf("string expires_in not folded: %v", toks.ExpiresAt)
+	}
+
+	toks, err = ParseTokenResponse([]byte(`{"access_token":"a"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !toks.ExpiresAt.IsZero() {
+		t.Fatalf("omitted expires_in must stay zero: %v", toks.ExpiresAt)
+	}
+
+	toks, err = ParseTokenResponse([]byte(`{"access_token":"a","expires_in":9223372036854775807}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toks.ExpiresAt.After(time.Now().Add(11 * 365 * 24 * time.Hour)) {
+		t.Fatalf("expires_in must clamp at the 10-year ceiling: %v", toks.ExpiresAt)
+	}
+	if toks.ExpiresAt.Before(time.Now()) {
+		t.Fatalf("the clamp must not invert the expiry: %v", toks.ExpiresAt)
+	}
+}
+
+// TestFetchResourceMetadataFallthrough pins the candidate walk (round-2
+// M): a 200 with an UNPARSEABLE body at the path-inserted candidate (a
+// foreign app answering at the well-known path) falls through to the
+// NEXT candidate — it does not abort the probe; the root candidate's
+// valid document wins.
+func TestFetchResourceMetadataFallthrough(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-protected-resource/mcp":
+			// 200 at the path-inserted candidate with a foreign body.
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>not metadata</html>"))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"resource":"https://rs.example"}`))
+		}
+	}))
+	defer srv.Close()
+
+	meta, err := FetchResourceMetadata(context.Background(), srv.Client(), srv.URL+"/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Resource != "https://rs.example" {
+		t.Fatalf("the root candidate must win after the unparseable 200: %+v", meta)
+	}
+}
+
 func TestResourceWellKnownURLs(t *testing.T) {
 	urls, err := ResourceWellKnownURLs("https://mcp.example.com/mcp/v1")
 	if err != nil {

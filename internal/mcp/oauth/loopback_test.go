@@ -16,7 +16,7 @@ import (
 // loopback listener with a NO-PROXY client (a sandbox HTTP_PROXY would
 // otherwise swallow the loopback hop). The goroutine's outcomes are
 // collected through buffered channels so nothing touches t after the
-// test completes; Cleanup drains a still-running hop.
+// test completes.
 func browserHopAsync(t *testing.T, target string) (statusCh <-chan int, errCh <-chan error) {
 	t.Helper()
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
@@ -147,6 +147,7 @@ func TestLoopbackFixedPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer l.Close()
 	if l.RedirectURI() != uri {
 		t.Fatalf("a fixed port must be kept verbatim: %s vs %s", l.RedirectURI(), uri)
 	}
@@ -157,6 +158,7 @@ func TestLoopbackIPv6(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer l.Close()
 	if !strings.HasPrefix(l.RedirectURI(), "http://[::1]:") {
 		t.Fatalf("the IPv6 loopback must bind: %s", l.RedirectURI())
 	}

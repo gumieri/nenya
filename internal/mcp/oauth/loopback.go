@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,7 +28,9 @@ type LoopbackRedirect struct {
 	closeOnce   sync.Once
 	// drained marks the redirect as consumed: later fetches (a browser
 	// reload, a prefetch) get Gone instead of a second confirmation.
-	drained bool
+	// Atomic: concurrent handler goroutines (a browser prefetch racing
+	// the redirect) read/write it (AGENTS §14).
+	drained atomic.Bool
 }
 
 // loopbackResult carries the redirect's query outcome to AwaitCode.
@@ -113,7 +116,7 @@ func StartLoopbackRedirect(redirectURI string) (*LoopbackRedirect, error) {
 // relays the query outcome so the browser gets its confirmation page
 // immediately.
 func (l *LoopbackRedirect) handle(w http.ResponseWriter, r *http.Request) {
-	if l.drained {
+	if l.drained.Load() {
 		w.WriteHeader(http.StatusGone)
 		_, _ = w.Write([]byte("<html><body><p>This authorization redirect has already been processed.</p></body></html>"))
 		return
@@ -130,7 +133,7 @@ func (l *LoopbackRedirect) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("not the authorization redirect"))
 		return
 	}
-	l.drained = true
+	l.drained.Store(true)
 	msg := ""
 	status := http.StatusOK
 	page := "<html><body><p>Authorization received — you can close this window.</p></body></html>"
