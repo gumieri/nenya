@@ -30,7 +30,12 @@ type PricingEntry struct {
 	// (unset), writes bill at the standard input rate — the documented
 	// fallback (NENYA-163).
 	CacheWriteCostPer1M float64 `json:"cache_write_cost_per_1m,omitempty"`
-	Currency            string  `json:"currency"`
+	// CacheWrite1hCostPer1M is the 1h-TTL cache-write surcharge rate
+	// (47a3eff0; Anthropic publishes 1h at 2.5x base input — exactly 2x
+	// the 5m rate). When 0 (unset), 1h writes bill at 2x the effective
+	// write rate — the published ratio derived from the card.
+	CacheWrite1hCostPer1M float64 `json:"cache_write_1h_cost_per_1m,omitempty"`
+	Currency              string  `json:"currency"`
 }
 
 // IsZero reports whether no rate is set (a peak-only/cached-only entry is not
@@ -63,10 +68,17 @@ type PricingUsage struct {
 	// CacheWriteInput counts tokens written to the provider cache this
 	// request (a subset of Input, disjoint from CachedInput reads). Priced
 	// at CacheWriteCostPer1M when the card declares one, else the input
-	// rate (NENYA-163).
+	// rate (NENYA-163). When the provider reports the per-TTL breakdown,
+	// this is the 5m-TTL subset and CacheWrite1hInput carries the rest;
+	// without a breakdown it is the whole write (legacy: all writes at
+	// the 5m rate).
 	CacheWriteInput int64
-	Output          int64
-	Peak            bool
+	// CacheWrite1hInput is the 1h-TTL subset of the write tokens (the
+	// Anthropic ephemeral_1h bucket, NENYA-310). Priced at
+	// CacheWrite1hCostPer1M (explicit, or 2x the effective write rate).
+	CacheWrite1hInput int64
+	Output            int64
+	Peak              bool
 }
 
 // CalculateCost estimates the USD cost of a request. The window (usage.Peak)
@@ -82,6 +94,7 @@ func (p PricingEntry) CalculateCost(usage PricingUsage) float64 {
 	tokens := normalizePricingTokens(usage)
 	return (float64(tokens.cached)*rates.cached +
 		float64(tokens.written)*rates.write +
+		float64(tokens.written1h)*rates.write1h +
 		float64(tokens.uncached)*rates.input +
 		float64(tokens.output)*rates.output) / 1_000_000
 }
@@ -89,10 +102,11 @@ func (p PricingEntry) CalculateCost(usage PricingUsage) float64 {
 // pricingRates is the rate set for one cost computation: every dimension
 // resolved (peak applied, fallbacks filled, non-positive clamped to 0).
 type pricingRates struct {
-	input  float64
-	output float64
-	cached float64
-	write  float64
+	input   float64
+	output  float64
+	cached  float64
+	write   float64
+	write1h float64
 }
 
 // resolveRates applies the peak-window selection and the documented
@@ -119,6 +133,14 @@ func (p PricingEntry) resolveRates(peak bool) pricingRates {
 		// rate bills writes at the standard input rate.
 		writeRate = inRate
 	}
+	// The 1h surcharge (47a3eff0): explicit when the card declares one,
+	// else the published ratio — 2x the effective write rate (which has
+	// already fallen back to input, so a no-write-rate card bills 1h
+	// writes at 2x input).
+	write1hRate := p.CacheWrite1hCostPer1M
+	if write1hRate == 0 {
+		write1hRate = 2 * writeRate
+	}
 	if !(inRate > 0) {
 		inRate = 0
 	}
@@ -131,16 +153,20 @@ func (p PricingEntry) resolveRates(peak bool) pricingRates {
 	if !(writeRate > 0) {
 		writeRate = 0
 	}
-	return pricingRates{input: inRate, output: outRate, cached: cachedRate, write: writeRate}
+	if !(write1hRate > 0) {
+		write1hRate = 0
+	}
+	return pricingRates{input: inRate, output: outRate, cached: cachedRate, write: writeRate, write1h: write1hRate}
 }
 
 // pricingTokens is the non-negative, disjoint token split one cost
 // computation bills: reads, writes, and the remainder of the input.
 type pricingTokens struct {
-	cached   int64
-	written  int64
-	uncached int64
-	output   int64
+	cached    int64
+	written   int64
+	written1h int64
+	uncached  int64
+	output    int64
 }
 
 // normalizePricingTokens clamps the usage to non-negative disjoint subsets:
@@ -152,11 +178,16 @@ func normalizePricingTokens(usage PricingUsage) pricingTokens {
 	cached = max64(cached, 0)
 	written := min64(usage.CacheWriteInput, input-cached)
 	written = max64(written, 0)
+	// The 1h subset caps at what the 5m writes left: the TTL split and
+	// the write total must stay disjoint subsets of the same input.
+	written1h := min64(usage.CacheWrite1hInput, input-cached-written)
+	written1h = max64(written1h, 0)
 	return pricingTokens{
-		cached:   cached,
-		written:  written,
-		uncached: input - cached - written,
-		output:   max64(usage.Output, 0),
+		cached:    cached,
+		written:   written,
+		written1h: written1h,
+		uncached:  input - cached - written - written1h,
+		output:    max64(usage.Output, 0),
 	}
 }
 
