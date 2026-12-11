@@ -1004,13 +1004,17 @@ func (r *SSETransformingReader) getTransformedLine(line []byte) []byte {
 
 // releaseLineBuffer returns the retained line-copy buffer to the pool. It must
 // only be called once the bytes derived from it have been fully delivered (or
-// the stream has ended).
+// the stream has ended). The served slice r.buffer ALIASES the pooled array —
+// it dies here (508f0d09): a post-release Read must never serve the recycled
+// bytes, which the next pool taker may already be overwriting.
 func (r *SSETransformingReader) releaseLineBuffer() {
 	if r.lineBuf == nil {
 		return
 	}
 	PutLineCopyBuffer(r.lineBuf)
 	r.lineBuf = nil
+	r.buffer = nil
+	r.pos = 0
 }
 
 // finishWithError releases the reader's pooled scratch buffers and returns err.
