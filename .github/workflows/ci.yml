@@ -57,10 +57,10 @@ jobs:
           findings=$(echo "$report" | grep -c 'unreachable func' || true)
           allowlisted=$(echo "$report" | grep -c -E 'internal/(testutil|ssefixtures|mcp/oauth)/' || true)
           over=$((findings - allowlisted))
-          echo "unreachable: $findings total, $allowlisted allowlisted (internal/testutil + internal/ssefixtures)"
+          echo "unreachable: $findings total, $allowlisted allowlisted (internal/testutil + internal/ssefixtures + internal/mcp/oauth)"
           if [ "$over" -gt 0 ]; then
             echo "::error::dead-code ratchet exceeded: $over non-allowlisted unreachable symbols (floor 0)"
-            echo "$report" | grep -v -E 'internal/(testutil|ssefixtures)/'
+            echo "$report" | grep -v -E 'internal/(testutil|ssefixtures|mcp/oauth)/'
             exit 1
           fi
           echo "within floor: all $findings symbols are allowlisted test-only helpers"

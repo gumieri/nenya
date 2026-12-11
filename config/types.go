@@ -2480,6 +2480,9 @@ type MCPOAuthConfig struct {
 	// SealKey is the store's seal key as a secret REFERENCE (env:/file:)
 	// resolving to >= 32 bytes. Never an inline value: an inline key
 	// would sit in the config file beside the tokens it seals.
+	// PART-2 TRACKING: the reference is load-time-validated in part 1;
+	// resolution (bounded, fail-closed, reload-continuous) lands with
+	// the flow wiring.
 	SealKey string `json:"seal_key,omitempty"`
 }
 

@@ -15,6 +15,12 @@
 //     or wrong-key file fails closed;
 //   - no token material is logged; errors name the server, never the
 //     secret.
+//
+// PART-2 TRACKING: the config references (oauth.seal_key,
+// oauth.client_secret) do NOT resolve in part 1 — they are
+// load-time-validated as env:/file: references only. Part 2 adds the
+// exported bounded resolver (NENYA-166 LoadSecretsBounded semantics)
+// and the ServeContinuityIssues reload-continuity guard for them.
 package oauth
 
 // ServerMetadata is the subset of RFC 8414 §2 authorization-server

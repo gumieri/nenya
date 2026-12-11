@@ -279,6 +279,21 @@ func TestFetchServerMetadataCandidates(t *testing.T) {
 		t.Fatalf("candidate order wrong: %v", hits)
 	}
 
+	// Fall-through to SUCCESS: the path-inserted candidate 404s and the
+	// root form carries the metadata — the first candidate's failure
+	// must not poison the fetch.
+	splits := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/oauth-authorization-server/mcp/v1" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(metadata)
+	}))
+	defer splits.Close()
+	if m, err := FetchServerMetadata(context.Background(), splits.Client(), splits.URL+"/mcp/v1"); err != nil || m.TokenEndpoint != "https://auth.example.com/t" {
+		t.Fatalf("fall-through to success: %v %+v", err, m)
+	}
+
 	// Every candidate failing: the last probe error surfaces.
 	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)

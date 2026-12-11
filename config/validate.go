@@ -681,12 +681,28 @@ func validateMCPOAuth(name string, o *MCPOAuthConfig) []string {
 		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires redirect_uri", name))
 		return errs
 	}
-	// RFC 8252: https, or http restricted to loopback redirects — part 2
-	// binds a listener to this string, so junk schemes fail at load.
-	if u, err := url.Parse(o.RedirectURI); err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
-		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: redirect_uri must be an absolute http(s) URL (loopback http per RFC 8252), got %q", name, o.RedirectURI))
+	if msg := validateRedirectURI(name, o.RedirectURI); msg != "" {
+		errs = append(errs, msg)
 	}
 	return errs
+}
+
+// validateRedirectURI enforces the RFC 8252 redirect contract: absolute
+// http(s), with http restricted to loopback hosts (part 2 binds a
+// listener to this string; an authorization code riding plaintext to a
+// LAN host is a code-interception surface). Empty string = no complaint
+// (the caller reports the missing field).
+func validateRedirectURI(name, redirectURI string) string {
+	u, err := url.Parse(redirectURI)
+	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Sprintf("mcp_servers.%s oauth: redirect_uri must be an absolute http(s) URL (loopback http per RFC 8252), got %q", name, redirectURI)
+	}
+	if u.Scheme == "http" {
+		if host := u.Hostname(); host != "127.0.0.1" && host != "::1" && host != "localhost" {
+			return fmt.Sprintf("mcp_servers.%s oauth: http redirect_uri must target loopback (127.0.0.1, ::1, localhost), got %q", name, host)
+		}
+	}
+	return ""
 }
 
 // validToolPattern reports whether an include/exclude pattern is sane: a
