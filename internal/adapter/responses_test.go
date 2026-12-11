@@ -29,7 +29,7 @@ func responsesBodyFixture() map[string]interface{} {
 	    "input_tokens": 100,
 	    "output_tokens": 50,
 	    "total_tokens": 150,
-	    "input_tokens_details": {"cached_tokens": 64},
+	    "input_tokens_details": {"cached_tokens": 64, "cache_write_tokens": 12},
 	    "output_tokens_details": {"reasoning_tokens": 20}
 	  }
 	}`
@@ -191,6 +191,9 @@ func TestResponsesAdapter_ConvertResponsesToOpenAIBody(t *testing.T) {
 	}
 	if d := usage["prompt_tokens_details"].(map[string]interface{}); !responsesNumEq(d["cached_tokens"], 64) {
 		t.Errorf("prompt_tokens_details = %v, want cached_tokens 64", usage["prompt_tokens_details"])
+	} else if !responsesNumEq(d["cache_write_tokens"], 12) {
+		// Gateway Hardening II (9cc28690): the creation side rides the echo.
+		t.Errorf("prompt_tokens_details = %v, want cache_write_tokens 12 riding the echo", usage["prompt_tokens_details"])
 	}
 	if d := usage["completion_tokens_details"].(map[string]interface{}); !responsesNumEq(d["reasoning_tokens"], 20) {
 		t.Errorf("completion_tokens_details = %v, want reasoning_tokens 20", usage["completion_tokens_details"])

@@ -383,3 +383,65 @@ func TestReaderUsagePlainOpenAINotAmbiguous(t *testing.T) {
 		}
 	}
 }
+
+// Gateway Hardening II marker-bound pins (review rounds 2-4).
+
+// partialEscapeSuffix reports the index of a trailing \u escape with fewer
+// than four hex digits, or -1 when the tail is clean.
+func partialEscapeSuffix(s string) int {
+	for i := len(s) - 1; i >= 0 && i >= len(s)-6; i-- {
+		if s[i] != '\\' {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == 'u' {
+			hex := 0
+			for j := i + 2; j < len(s) && isASCIIHex(s[j]); j++ {
+				hex++
+			}
+			if hex < 4 {
+				return i
+			}
+			return -1 // a complete escape at the tail is valid text
+		}
+	}
+	return -1
+}
+
+// Review round 4 (L2): a byte cut landing inside a \uXXXX escape must trim
+// the fragment — the marker never ends in a partial hex run (the round-2
+// detector matched only COMPLETE escapes and corrupted them instead).
+// json.Marshal escapes '&' to the 6-byte \u0026, so 40 of them after a
+// shift put the 200-byte cut at every alignment inside an escape.
+func TestCompactJSONTrimsPartialEscapeFragments(t *testing.T) {
+	for shift := 0; shift < 6; shift++ {
+		payload := map[string]interface{}{
+			"q": strings.Repeat("x", shift) + strings.Repeat("&", 40),
+		}
+		got := CompactJSON(payload)
+		if len(got) > len(`{"q":"`)+markerMaxBytes+len(`..."`) {
+			t.Fatalf("shift %d: %d bytes, over budget: %q", shift, len(got), got)
+		}
+		if loc := partialEscapeSuffix(got); loc >= 0 {
+			t.Errorf("shift %d: marker ends in a partial escape at %d: %q", shift, loc, got)
+		}
+	}
+}
+
+// Review round 4 (L3): a single over-long tool name truncates to the
+// per-name cap; the joined list never exceeds markerMaxBytes including the
+// trailing ellipsis.
+func TestBoundedToolListBounds(t *testing.T) {
+	if got := BoundedToolList([]string{strings.Repeat("n", 5000)}); len(got) > markerMaxBytes {
+		t.Errorf("single-name list = %d bytes, want <= %d: %q", len(got), markerMaxBytes, got)
+	}
+	many := make([]string, 100)
+	for i := range many {
+		many[i] = strings.Repeat("m", 300)
+	}
+	if got := BoundedToolList(many); len(got) > markerMaxBytes {
+		t.Errorf("many-name list = %d bytes, want <= %d", len(got), markerMaxBytes)
+	}
+	if got := BoundedToolList([]string{"Read"}); got != "Read" {
+		t.Errorf("short list = %q, want unchanged", got)
+	}
+}

@@ -218,6 +218,15 @@ func (p *Proxy) chainEndpoint(method, path string, requireAuth bool, handler fun
 		var apiKey *config.ApiKey
 		var ok bool
 		if requireAuth {
+			// f52630ed (round 2): authentication may transparently replace
+			// r.Body with a budget-carrying decoded stream, and net/http
+			// only closes the PRE-handler body it captured — every path
+			// that never reads the replaced body (GET /v1/models, 429
+			// denials, method early-returns, pprof) would leak the decoded
+			// reservation permanently. Close whatever is installed when
+			// this chain returns (releaseCloser's release is idempotent;
+			// double-closing an untouched net/http body is safe).
+			defer func() { _ = r.Body.Close() }()
 			apiKey, ok = p.authenticateAndAuthorize(r, w)
 			if !ok {
 				return
@@ -423,11 +432,17 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 		return nil, false
 	}
 
-	// Primary token has full access — skip RBAC.
-	// Record success metric for auth telemetry.
+	// Primary token has full access — skip RBAC (but NOT the transparent
+	// request decode: every credential path decodes before any body read,
+	// or the admin credential alone would ship compressed bodies to the
+	// handlers and 400 on every gzip request — round 1).
 	if apiKey == nil {
+		primary := &config.ApiKey{Name: "primary", Roles: []string{"admin"}, Enabled: true}
+		if !p.decodeInboundBody(gw, w, r, primary) {
+			return nil, false
+		}
 		gw.Metrics.RecordAuthSuccess("client_token", "primary")
-		return &config.ApiKey{Name: "primary", Roles: []string{"admin"}, Enabled: true}, true
+		return primary, true
 	}
 
 	if !apiKey.Enabled {
@@ -437,21 +452,14 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 		return nil, false
 	}
 
-	if apiKey.ExpiresAt != "" {
-		expiresAt, err := time.Parse(time.RFC3339, apiKey.ExpiresAt)
-		// Fail closed on an unparseable expiry (NENYA-196): load validation
-		// rejects it, so reaching here means the key bypassed validation —
-		// treat it as unusable rather than as never expiring.
-		if err != nil || time.Now().After(expiresAt) {
-			reason := "expired"
-			if err != nil {
-				reason = "invalid_expiry"
-			}
-			gw.Metrics.IncAuthDenials(apiKey.Name, reason)
-			p.logAuthDenial(gw, apiKey, reason+" key", r)
-			writeStructuredError(w, http.StatusForbidden, infra.ErrorKindAuthFailed, "Forbidden")
-			return nil, false
-		}
+	// Fail closed on an unparseable expiry (NENYA-196): load validation
+	// rejects it, so reaching here means the key bypassed validation —
+	// treat it as unusable rather than as never expiring.
+	if reason, expired := expiredKeyReason(apiKey); expired {
+		gw.Metrics.IncAuthDenials(apiKey.Name, reason)
+		p.logAuthDenial(gw, apiKey, reason+" key", r)
+		writeStructuredError(w, http.StatusForbidden, infra.ErrorKindAuthFailed, "Forbidden")
+		return nil, false
 	}
 
 	// Enforce endpoint-level RBAC.
@@ -459,6 +467,17 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 		gw.Metrics.IncAuthDenials(apiKey.Name, "endpoint")
 		p.logAuthDenial(gw, apiKey, fmt.Sprintf("endpoint %s %s", r.Method, r.URL.Path), r)
 		writeStructuredError(w, http.StatusForbidden, infra.ErrorKindAuthFailed, "Forbidden")
+		return nil, false
+	}
+
+	// f52630ed: transparent request decompression AFTER authentication —
+	// Bearer auth is header-based, so an unauthenticated gzip bomb 401s
+	// without decompressing a single byte, and RBAC endpoint denials 403
+	// before any decode work. Decode runs BEFORE the body-scoping read so
+	// agent scoping and every downstream body cap bound the DECOMPRESSED
+	// size; all authed body-reading endpoints (chat routes, /v1/embeddings,
+	// /v1/responses, /proxy/*) decode here.
+	if !p.decodeInboundBody(gw, w, r, apiKey) {
 		return nil, false
 	}
 
@@ -482,6 +501,53 @@ func (p *Proxy) authenticateAndAuthorize(r *http.Request, w http.ResponseWriter)
 
 	gw.Metrics.RecordAuthSuccess("api_key", apiKey.Name)
 	return apiKey, true
+}
+
+// expiredKeyReason reports whether an API key's expiry has passed or is
+// unparseable. Returns the denial reason and expired=true when the key
+// must be refused; expired=false means no expiry or still valid.
+func expiredKeyReason(apiKey *config.ApiKey) (string, bool) {
+	if apiKey.ExpiresAt == "" {
+		return "", false
+	}
+	expiresAt, err := time.Parse(time.RFC3339, apiKey.ExpiresAt)
+	if err != nil {
+		return "invalid_expiry", true
+	}
+	if time.Now().After(expiresAt) {
+		return "expired", true
+	}
+	return "", false
+}
+
+// decodeInboundBody transparently decompresses a gzip/x-gzip request body
+// after authentication (f52630ed); on failure it records the auth denial
+// telemetry, writes the structured error, and returns false. Both
+// credential paths — the primary token and API keys — decode before any
+// body read, so no authed handler ever receives a still-compressed body.
+func (p *Proxy) decodeInboundBody(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) bool {
+	if herr := p.decodeRequestEnvelope(gw, r, gw.Config.Server.MaxBodyBytes); herr != nil {
+		// Auth-denial telemetry: a failing decode after successful
+		// authentication was previously invisible to auth metrics
+		// (round 2) — only request_compression saw it.
+		gw.Metrics.IncAuthDenials(apiKey.Name, decodeDenialReason(herr.Code))
+		writeStructuredError(w, herr.Code, herr.Kind, herr.Message)
+		return false
+	}
+	return true
+}
+
+// decodeDenialReason maps a decode rejection onto the closed auth-denial
+// reason vocabulary (round 2).
+func decodeDenialReason(code int) string {
+	switch code {
+	case http.StatusRequestEntityTooLarge:
+		return "payload_too_large"
+	case http.StatusServiceUnavailable:
+		return "rate_limited"
+	default:
+		return "invalid_body"
+	}
 }
 
 // enforceChatAgentScoping enforces per-key agent scoping on the chat wire
@@ -580,6 +646,10 @@ func extractAgentName(r *http.Request, w http.ResponseWriter, maxBodyBytes int64
 		maxBodyBytes = fallbackAuthBodyLimit
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	// Close the prior body first: a decompressed stream carries the budget
+	// reservation in its Close (f52630ed), and replacing it with a
+	// NopCloser would leak the reservation for the request's lifetime.
+	_ = r.Body.Close()
 	// Restore whatever was read so downstream handlers can re-read the body.
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	if err != nil {
@@ -867,8 +937,9 @@ const anthropicModelsEpoch = "1970-01-01T00:00:00Z"
 
 // mcpSection builds the /statsz "mcp" section: per-server readiness, tool
 // count, version, the NENYA-183 unusable reasons, and the NENYA-152 discovery
-// status (ok/discovering/failed + last error + since) so a dead server is
-// visible without grepping logs.
+// status (ok/discovering/failed + last error + since, plus the c255b375
+// stale mark while an outage is served from the last-known catalog) so a
+// dead or degraded server is visible without grepping logs.
 func (p *Proxy) mcpSection(gw *gateway.NenyaGateway) map[string]interface{} {
 	mcpServers := make(map[string]interface{})
 	for name, client := range gw.MCPClients {

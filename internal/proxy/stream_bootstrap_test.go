@@ -33,13 +33,21 @@ func TestClassifyBootstrapLine(t *testing.T) {
 		{"refusal terminal beside content is output", `{"choices":[{"delta":{"content":"partial"},"finish_reason":"content_filter"}]}`, bootstrapOutput},
 		// Anthropic events.
 		// A bare block opening carries no renderable content, so it is not
-		// output; a start that carries text (or opens a tool block) is. The
-		// shared classifier (NENYA-178) decides this, so the bootstrap and the
-		// TTFT clock cannot drift apart.
+		// output; a start that carries text — or opens a client-visible
+		// tool block — is. The shared classifier (NENYA-178) decides this,
+		// so the bootstrap and the TTFT clock cannot drift apart.
 		{"anthropic bare block start", `{"type":"content_block_start"}`, bootstrapUndetermined},
 		{"anthropic text block start", `{"type":"content_block_start","content_block":{"type":"text","text":"ok"}}`, bootstrapOutput},
 		{"anthropic tool block start", `{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"f"}}`, bootstrapOutput},
-		{"anthropic server tool block start", `{"type":"content_block_start","content_block":{"type":"server_tool_use","id":"s1"}}`, bootstrapOutput},
+		// Gateway Hardening II (review round 2): a server_tool_use opening is
+		// consumed — the visible degradation marker arrives at block stop;
+		// not output until then (matches the shared classifier).
+		{"anthropic server tool block start", `{"type":"content_block_start","content_block":{"type":"server_tool_use","id":"s1"}}`, bootstrapUndetermined},
+		{"anthropic tool search result start", `{"type":"content_block_start","content_block":{"type":"tool_search_tool_result","content":[{"type":"tool_reference","tool_name":"Read"}]}}`, bootstrapOutput},
+		// Gateway Hardening II (review round 4): an input_json_delta never
+		// flushes the buffer on its own — client-visible tool blocks fire at
+		// their start frame; a server_tool_use's input stream is consumed.
+		{"anthropic tool input delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`, bootstrapUndetermined},
 		{"gemini executable code part", `{"candidates":[{"content":{"parts":[{"executableCode":{"language":"PYTHON"}}]}}]}`, bootstrapOutput},
 		{"gemini code execution result part", `{"candidates":[{"content":{"parts":[{"codeExecutionResult":{"outcome":"OK"}}]}}]}`, bootstrapOutput},
 		{"gemini file data part", `{"candidates":[{"content":{"parts":[{"fileData":{"mimeType":"image/png"}}]}}]}`, bootstrapOutput},

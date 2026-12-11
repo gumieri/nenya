@@ -1,5 +1,11 @@
 package stream
 
+import (
+	"encoding/json"
+	"strings"
+	"unicode/utf8"
+)
+
 // This file holds the single normalization point for upstream token usage
 // (NENYA-167). Every usage object Nenya reads — OpenAI-compatible, Anthropic
 // streaming, or Gemini native — is reduced to one canonical shape so that each
@@ -61,6 +67,165 @@ type UsageTotals struct {
 	// inferred (the Anthropic reading was chosen: the cache dimensions are
 	// folded into the input total). Worth a warning on a billing path.
 	AmbiguousCacheSemantics bool
+}
+
+// CacheWriteTTLSeconds resolves the longest cache-write TTL in a usage
+// breakdown (Gateway Hardening II): ephemeral_1h writes keep the prefix
+// live an hour, ephemeral_5m five minutes; 0 when no breakdown was
+// reported (the consumer keeps its default freshness window).
+func CacheWriteTTLSeconds(creation5m, creation1h int) int {
+	if creation1h > 0 {
+		return 3600
+	}
+	if creation5m > 0 {
+		return 300
+	}
+	return 0
+}
+
+// ToolReferenceNames extracts the tool names from a
+// tool_search_tool_result's content array (tool_reference blocks). Shared
+// by the streaming transformer and the adapter's buffered degradation so
+// the tool_reference shape is parsed in exactly one place.
+func ToolReferenceNames(content interface{}) []string {
+	refs, ok := content.([]interface{})
+	if !ok {
+		return nil
+	}
+	var names []string
+	for _, ref := range refs {
+		m, ok := ref.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if n, ok := m["tool_name"].(string); ok && n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// CompactJSON renders a value as compact JSON, rune-safe under the byte
+// cap (Gateway Hardening II): degradation markers embed provider-controlled
+// payloads, and a mid-rune cut would coerce to U+FFFD at marshal. The back-off
+// also removes a trailing partial \uXXXX escape (review round 2, corrected in
+// round 4) so a cut hex fragment never reaches the client marker.
+func CompactJSON(v interface{}) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	s := string(b)
+	if len(s) <= markerMaxBytes {
+		return s
+	}
+	out := s[:markerMaxBytes]
+	for len(out) > 0 {
+		switch trim := trailingMarkerTrim(out); trim {
+		case 0:
+			return out + "..."
+		case len(out):
+			return "..." // everything after the cut is one broken fragment
+		default:
+			out = out[:len(out)-trim]
+		}
+	}
+	return "..."
+}
+
+// trailingMarkerTrim returns how many trailing bytes of s form an incomplete
+// fragment a display cut must remove: an incomplete \uXXXX escape (a '\u'
+// whose hex run is shorter than four digits, including a lone trailing
+// backslash) or a partial UTF-8 sequence. Returns 0 when s ends clean.
+// (Review round 4: the round-2 detector only ever matched a COMPLETE escape
+// — the 6-byte window never aligned with a cut fragment — and then trimmed
+// valid text; this scans back to the candidate backslash instead.)
+func trailingMarkerTrim(s string) int {
+	if !utf8.ValidString(s) {
+		return 1
+	}
+	const maxEscape = 6 // \uXXXX
+	start := len(s) - maxEscape
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) || s[i+1] != 'u' {
+			continue
+		}
+		hex := 0
+		for j := i + 2; j < len(s) && isASCIIHex(s[j]); j++ {
+			hex++
+		}
+		if hex < 4 {
+			return len(s) - i
+		}
+		// A complete \uXXXX here is valid text; later backslashes in the
+		// window still get checked by the loop.
+	}
+	return 0
+}
+
+// isASCIIHex reports whether c is a hexadecimal ASCII digit.
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// markerMaxBytes bounds a degradation marker's embedded payload.
+const markerMaxBytes = 200
+
+// markerMaxTools bounds how many tool names a degradation marker lists
+// before the remainder collapses into an ellipsis.
+const markerMaxTools = 16
+
+// markerMaxNameBytes bounds a single tool name inside a degradation marker;
+// names are client-controlled in replayed history.
+const markerMaxNameBytes = 64
+
+// truncateMarkerName rune-safely caps one tool name at markerMaxNameBytes.
+func truncateMarkerName(name string) string {
+	if len(name) <= markerMaxNameBytes {
+		return name
+	}
+	out := name[:markerMaxNameBytes]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out + "…"
+}
+
+// BoundedToolList renders a tool_reference name list for a degradation
+// marker: at most markerMaxTools names, each capped at markerMaxNameBytes,
+// the whole list rune-safe within markerMaxBytes including the trailing
+// ellipsis (Gateway Hardening II, review round 2). Replayed history is
+// client-controlled — the
+// marker must not inflate arbitrarily.
+func BoundedToolList(names []string) string {
+	capped := make([]string, 0, len(names))
+	truncated := false
+	if len(names) > markerMaxTools {
+		names = names[:markerMaxTools]
+		truncated = true
+	}
+	for _, n := range names {
+		t := truncateMarkerName(n)
+		if t != n {
+			truncated = true
+		}
+		capped = append(capped, t)
+	}
+	ellipsis := ", ..."
+	budget := markerMaxBytes - len(ellipsis)
+	list := strings.Join(capped, ", ")
+	for len(list) > budget && len(capped) > 1 {
+		capped = capped[:len(capped)-1]
+		list = strings.Join(capped, ", ")
+		truncated = true
+	}
+	if truncated {
+		return list + ellipsis
+	}
+	return list
 }
 
 // UsageMapFromChunk returns the usage object carried by an upstream SSE chunk
@@ -208,16 +373,40 @@ func readUsageFields(usage map[string]interface{}) usageFields {
 	// Cache decompositions read the same cached_tokens detail under both
 	// spellings: the OpenAI chat field (prompt_tokens_details) and the
 	// Responses API field (input_tokens_details — NENYA-337; without it the
-	// cached share was billed at the full input rate and the warm-cache
-	// tie-break (NENYA-190) never saw warmth).
-	if f.cacheHit == 0 {
+	// cached share was billed at the full input rate and the /statsz hit
+	// rate read a false ZERO for genuinely cached Responses traffic — the
+	// anthropic branch always derived the miss, so the ratio denominator
+	// was the whole prompt). Gateway Hardening II (9cc28690, agent-router
+	// evidence): the same details objects also carry the CREATION side as
+	// cache_write_tokens — the ASSUMED semantics (documented in
+	// docs/CACHING.md) are that cached_tokens is the READ side excluding
+	// writes, the prompt total already includes both, and the derived miss
+	// below keeps hit + write + miss == prompt. The gains are billing (the
+	// write rate) and the hit-rate denominator. Native flat spellings
+	// (prompt_cache_hit_tokens / cache_creation_tokens) and the per-TTL
+	// map keep precedence: the details keys fill only the dimensions those
+	// left empty. When NATIVE Anthropic cache fields are present the
+	// details keys are skipped ENTIRELY — all-or-nothing by design (round
+	// 1, probe C): letting the details set the decomposition flag flipped
+	// such shapes from the anthropic fold to the OpenAI branch, silently
+	// dropping the native reads; per-dimension filling would need a
+	// separate flag-suppression rule, not worth it for a mixed-dialect
+	// shape, so a details-only write alongside native cache fields is
+	// dropped (the anthropic fields own the cache dims there).
+	ttlCreation := f.cacheCreation5m + f.cacheCreation1h
+	if f.nativeCacheRead == 0 && f.nativeCacheCreation == 0 && ttlCreation == 0 {
 		for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
-			if details, ok := usage[detailsKey].(map[string]interface{}); ok {
-				if cached := ToInt(details["cached_tokens"]); cached > 0 {
-					f.cacheHit = cached
-					f.openAICacheDecomposition = true
-					break
-				}
+			details, ok := usage[detailsKey].(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if cached := ToInt(details["cached_tokens"]); cached > 0 && f.cacheHit == 0 {
+				f.cacheHit = cached
+				f.openAICacheDecomposition = true
+			}
+			if write := ToInt(details["cache_write_tokens"]); write > 0 && f.cacheCreation == 0 {
+				f.cacheCreation = write
+				f.openAICacheDecomposition = true
 			}
 		}
 	}

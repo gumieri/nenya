@@ -127,6 +127,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateTfidfRerankConfig(cfg)...)
 	errors = append(errors, validateSpotlightRiskTiersConfig(cfg)...)
 	errors = append(errors, validateParamCompatConfig(cfg)...)
+	errors = append(errors, validateToolSchemaCompatConfig(cfg)...)
 	errors = append(errors, validateAutoCacheBreakpointsConfig(cfg, logger)...)
 	errors = append(errors, validateBYOKConfig(cfg, logger)...)
 	errors = append(errors, validateMCPToolSurfaces(cfg)...)
@@ -165,10 +166,21 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateProviderOptions(cfg)...)
 	errors = append(errors, validateBillingConfig(cfg)...)
 	errors = append(errors, validateUpstreamTimeoutSeconds(cfg.Governance.UpstreamTimeoutSeconds)...)
+	errors = append(errors, validateReasoningHeaderWaitSeconds(cfg.Governance.ReasoningHeaderWaitSeconds)...)
 	errors = append(errors, validateStreamStallTimeoutSeconds(cfg.Server.StreamStallTimeoutSeconds)...)
 	errors = append(errors, validateStreamIdleTimeoutSeconds(cfg.Governance.StreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateThinkingStreamIdleTimeoutSeconds(cfg.Governance.ThinkingStreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateBootstrapBufferBytes(cfg.Governance.StreamBootstrapBufferBytes)...)
+	if cfg.Server.MaxBodyBytes < 0 {
+		errors = append(errors, fmt.Sprintf("server.max_body_bytes must be >= 0, got %d", cfg.Server.MaxBodyBytes))
+	}
+	// Upper sanity bound (f52630ed round 3): a cap above ~1 PiB would
+	// overflow the decode-budget arithmetic (cap x 4) into negatives,
+	// silently 503'ing every gzip request. No legitimate body cap
+	// approaches a pebibyte.
+	if cfg.Server.MaxBodyBytes > maxSaneMaxBodyBytes {
+		errors = append(errors, fmt.Sprintf("server.max_body_bytes must be <= %d (%d PiB), got %d", maxSaneMaxBodyBytes, maxSaneMaxBodyBytes>>50, cfg.Server.MaxBodyBytes))
+	}
 	if v := cfg.Governance.StreamBootstrapMaxHoldSeconds; v < 0 || v > MaxTimeoutSeconds {
 		errors = append(errors, fmt.Sprintf("governance.stream_bootstrap_max_hold_seconds must be between 0 and %d seconds, got %d", MaxTimeoutSeconds, v))
 	}
@@ -628,6 +640,9 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 		}
 	}
 	for name, server := range cfg.MCPServers {
+		if server.OAuth != nil {
+			errors = append(errors, validateMCPOAuth(name, server.OAuth)...)
+		}
 		for _, list := range [][]string{server.ToolInclude, server.ToolExclude} {
 			for _, pat := range list {
 				if !validToolPattern(pat) {
@@ -637,6 +652,58 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 		}
 	}
 	return errors
+}
+
+// validateMCPOAuth checks one server's OAuth config (b5288a01 part 1):
+// reference and pairing checks run whenever the block EXISTS (flipping
+// enabled on later must not detonate on a config that never validated);
+// the enabled-gated requirements (store path, redirect) apply only to
+// armed servers.
+func validateMCPOAuth(name string, o *MCPOAuthConfig) []string {
+	var errs []string
+	if o.ClientSecret != "" {
+		if !IsSecretReference(o.ClientSecret) {
+			errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: client_secret must be a secret reference (env:/file:)", name))
+		}
+		if o.ClientID == "" {
+			errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: client_secret requires client_id", name))
+		}
+	}
+	if !o.Enabled {
+		return errs
+	}
+	if o.TokenStorePath == "" {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires token_store_path", name))
+	}
+	if !IsSecretReference(o.SealKey) {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: seal_key must be a secret reference (env:/file:) — an inline key would sit beside the tokens it seals", name))
+	}
+	if o.RedirectURI == "" {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires redirect_uri", name))
+		return errs
+	}
+	if msg := validateRedirectURI(name, o.RedirectURI); msg != "" {
+		errs = append(errs, msg)
+	}
+	return errs
+}
+
+// validateRedirectURI enforces the RFC 8252 redirect contract: absolute
+// http(s), with http restricted to loopback hosts (part 2 binds a
+// listener to this string; an authorization code riding plaintext to a
+// LAN host is a code-interception surface). Empty string = no complaint
+// (the caller reports the missing field).
+func validateRedirectURI(name, redirectURI string) string {
+	u, err := url.Parse(redirectURI)
+	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Sprintf("mcp_servers.%s oauth: redirect_uri must be an absolute http(s) URL (loopback http per RFC 8252), got %q", name, redirectURI)
+	}
+	if u.Scheme == "http" {
+		if host := u.Hostname(); host != "127.0.0.1" && host != "::1" && host != "localhost" {
+			return fmt.Sprintf("mcp_servers.%s oauth: http redirect_uri must target loopback (127.0.0.1, ::1, localhost), got %q", name, host)
+		}
+	}
+	return ""
 }
 
 // validToolPattern reports whether an include/exclude pattern is sane: a
@@ -751,6 +818,27 @@ func validateParamCompatConfig(cfg *Config) []string {
 	return errors
 }
 
+// validateToolSchemaCompatConfig checks the tool-schema dialect rules
+// (4a01f289): a rule that can never match a target (no prefix) or can
+// never transform a schema (no dialect axis) is dead config — a typo
+// would silently leave a strict target failing its schema contract.
+func validateToolSchemaCompatConfig(cfg *Config) []string {
+	var errors []string
+	for i, rule := range cfg.Governance.ToolSchemaCompat {
+		if rule.ModelPrefix == "" {
+			errors = append(errors, fmt.Sprintf(
+				"governance.tool_schema_compat[%d] declares no model_prefix, so it can never match a target",
+				i))
+		}
+		if !rule.StrictOpenAI {
+			errors = append(errors, fmt.Sprintf(
+				"governance.tool_schema_compat[%d] declares no dialect axis (strict_openai), so it can never transform a schema",
+				i))
+		}
+	}
+	return errors
+}
+
 // validateInjectionEscalation checks the tier-2 classifier config: band
 // ordering, budget, and the engine reference (presence here; concrete
 // target resolution happens in resolveEngineRefs during ApplyDefaults).
@@ -851,6 +939,12 @@ func validateTokenCalibration(cfg *TokenCalibrationConfig) []string {
 // (24 hours). A longer threshold would make the slow-call breaker unreachable by
 // design, which is what "disabled" is for.
 const maxSlowCallThresholdSeconds = 86400
+
+// maxGovernanceSecondsCap is the 24-hour ceiling for second-valued
+// governance knobs that clamp in their Effective methods (currently the
+// reasoning-class header wait; same value as the slow-call cap by design —
+// migrate the remaining 86400 literals here if more knobs adopt clamping).
+const maxGovernanceSecondsCap = maxSlowCallThresholdSeconds
 
 // MaxStickySessionTTLSeconds caps agents[].sticky_session_ttl_seconds (24
 // hours). Exported so the proxy's runtime clamp uses the same value.
@@ -1706,6 +1800,17 @@ func validateBillingConfig(cfg *Config) []string {
 func validateUpstreamTimeoutSeconds(v *int) []string {
 	if v != nil && *v < 0 {
 		return []string{fmt.Sprintf("governance.upstream_timeout_seconds must be non-negative (set to 0 for unlimited), got %d", *v)}
+	}
+	return nil
+}
+
+// validateReasoningHeaderWaitSeconds rejects negative reasoning header-wait
+// values (Gateway Hardening II): 0 is the documented "fleet timeout applies"
+// off-switch, negatives are configuration mistakes. Capped at 86400 by the
+// Effective method, mirroring upstream_timeout_seconds.
+func validateReasoningHeaderWaitSeconds(v *int) []string {
+	if v != nil && *v < 0 {
+		return []string{fmt.Sprintf("governance.reasoning_header_wait_seconds must be non-negative (0 disables the reasoning headroom), got %d", *v)}
 	}
 	return nil
 }

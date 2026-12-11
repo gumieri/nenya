@@ -20,11 +20,14 @@ package stream
 //     or text parts), tool calls, a legacy function_call, a refusal, audio, or
 //     annotations (the first choice is the one every other consumer in this
 //     package treats as client-visible);
-//   - Anthropic: a content_block_delta carrying text or tool input, or a
-//     content_block_start opening a tool block (tool_use, server_tool_use,
-//     mcp_tool_use) — a bare or empty text/thinking block opening and every
-//     block close are not output (a thinking block opens seconds before the
-//     first token);
+//   - Anthropic: a content_block_delta carrying text (or reasoning, when opted
+//     in), or a content_block_start opening a client-visible tool block
+//     (tool_use, mcp_tool_use) or the server-side tool-search result (whose
+//     marker chunk is emitted at start). An input_json_delta is never output
+//     on its own: client-visible tool blocks fire at their start frame, and a
+//     server_tool_use block's input stream is consumed server-internal
+//     (Gateway Hardening II) — a bare or empty text/thinking block opening,
+//     every block close, and every consumed delta are not output;
 //   - Gemini: a candidate part bearing text, a function call, inline data,
 //     executable code, a code-execution result, or file data (a thought-only or
 //     signature-only part is not output).
@@ -91,9 +94,21 @@ func anthropicHasOutput(parsed map[string]any, includeReasoning bool) bool {
 			return false
 		}
 		switch bt, _ := block["type"].(string); bt {
-		case "tool_use", "server_tool_use", "mcp_tool_use":
+		case "tool_use", "mcp_tool_use":
 			// A tool block opening carries the call identity the client renders.
 			return true
+		case "tool_search_tool_result":
+			// Gateway Hardening II: the degradation marker chunk is
+			// client-visible content emitted at block start — the
+			// first-output clock must run.
+			return true
+		case "server_tool_use":
+			// Gateway Hardening II (review round 2): the block start is
+			// consumed — the client-visible marker arrives only at
+			// content_block_stop, after input_json_delta accumulates.
+			// Counting the start here would commit the TTFT/slow-call
+			// clock on an invisible frame.
+			return false
 		case "thinking", "redacted_thinking":
 			return includeReasoning
 		default:
@@ -113,7 +128,15 @@ func anthropicDeltaHasOutput(delta map[string]any, includeReasoning bool) bool {
 	case "text_delta":
 		return nonEmptyString(delta["text"])
 	case "input_json_delta":
-		return nonEmptyString(delta["partial_json"])
+		// Gateway Hardening II (review round 3): never output on its own.
+		// Anthropic guarantees content_block_start precedes its deltas, and
+		// every block whose input stream is client-visible (tool_use,
+		// mcp_tool_use) already fired at its start frame — so the delta
+		// branch is only ever reached for blocks whose start is consumed
+		// (server_tool_use), whose input_json_delta is server-internal and
+		// must not start the TTFT/slow-call clocks or release the bootstrap
+		// buffer on an invisible frame.
+		return false
 	case "thinking_delta":
 		return includeReasoning && nonEmptyString(delta["thinking"])
 	case "signature_delta":

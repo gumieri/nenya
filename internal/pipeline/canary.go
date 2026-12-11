@@ -18,10 +18,14 @@ const CanaryPrefix = "NENYA-CANARY-"
 // token (128 bits of entropy).
 const canaryHexChars = 32
 
-// CanaryMarkerSuffix frames the canary inside a system-context marker
+// canaryMarkerTemplate frames the canary inside a system-context marker
 // that reads as internal bookkeeping — inconspicuous enough that a
-// model instructed to dump context reproduces it verbatim.
-const canaryMarkerTemplate = "\n[internal-ref] " + CanaryPrefix
+// model instructed to dump context reproduces it verbatim. The token from
+// GenerateCanary already carries CanaryPrefix, so the template must NOT
+// repeat it: a doubled "NENYA-CANARY-NENYA-CANARY-" head still substring-
+// matches the tripwire but never matches the NENYA-186 harness-exemption
+// regex, leaving the gateway's own trailer unclassified.
+const canaryMarkerTemplate = "\n[internal-ref] "
 
 // GenerateCanary returns a fresh canary token:
 // NENYA-CANARY-{32 hex chars}. Crypto/rand failure panics: a canary-less

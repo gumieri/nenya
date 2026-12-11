@@ -171,7 +171,75 @@ func SanitizePayload(deps TransformDeps, payload map[string]interface{}, modelNa
 	sanitizeToolSchemas(payload)
 	DropUnsupportedVisionContent(deps, payload, modelName, format)
 	processMessages(deps, payload, modelName)
+	normalizeEmptyAssistantContent(deps, payload, modelName)
 	applyDeepSeekFixes(deps, payload, modelName)
+}
+
+// normalizeEmptyAssistantContent drops an empty content field on
+// assistant tool-call turns (43d05726, peer-mined from CLIProxyAPI
+// v8.1): strict executors reject content:""/[]/null beside tool_calls,
+// while the OpenAI wire spec makes content optional there — omission is
+// universally legal, so tolerant targets accept it too. A bare empty
+// assistant message (no tool_calls) is NOT touched: content is its only
+// field, and removing it would produce an invalid message on every
+// dialect (ordering repair itself inserts content:"" bridge assistants
+// that must survive verbatim).
+func normalizeEmptyAssistantContent(deps TransformDeps, payload map[string]interface{}, modelName string) {
+	messagesRaw, ok := payload["messages"]
+	if !ok {
+		return
+	}
+	messages, ok := messagesRaw.([]interface{})
+	if !ok {
+		return
+	}
+	dropped := 0
+	for _, msgRaw := range messages {
+		msg, ok := msgRaw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		role, ok := msg["role"].(string)
+		if !ok || role != "assistant" {
+			continue
+		}
+		calls, ok := msg["tool_calls"].([]interface{})
+		if !ok || len(calls) == 0 {
+			continue
+		}
+		if dropEmptyAssistantContent(msg) {
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		deps.log().Debug("dropped empty assistant content on tool-call turns", "count", dropped, "model", modelName)
+	}
+}
+
+// dropEmptyAssistantContent is the per-message decision of
+// normalizeEmptyAssistantContent: drop msg's content field when it is an
+// empty string, an empty array, or null (the strict-target rejections),
+// reporting whether a drop happened. Absent content never drops.
+func dropEmptyAssistantContent(msg map[string]interface{}) bool {
+	if _, exists := msg["content"]; !exists {
+		return false
+	}
+	switch c := msg["content"].(type) {
+	case string:
+		if c == "" {
+			delete(msg, "content")
+			return true
+		}
+	case []interface{}:
+		if len(c) == 0 {
+			delete(msg, "content")
+			return true
+		}
+	case nil:
+		delete(msg, "content")
+		return true
+	}
+	return false
 }
 
 // sanitizeToolSchemas normalizes every tool declaration in the payload
@@ -193,8 +261,11 @@ func sanitizeToolSchemas(payload map[string]interface{}) {
 			fn["parameters"] = jsonschema.Sanitize(fn["parameters"])
 			continue
 		}
-		// An Anthropic-shaped declaration (a client that already speaks the
-		// Messages API) carries the schema at input_schema.
+		// An Anthropic-shaped declaration (input_schema) survives
+		// admission only on the NENYA-171 landmark-miss subset — the
+		// mainline path converts native Anthropic bodies (tools included)
+		// to OpenAI shape first, so this branch is the rare residue, not
+		// the Messages-API mainline.
 		if _, ok := tool["input_schema"]; ok {
 			tool["input_schema"] = jsonschema.Sanitize(tool["input_schema"])
 		}

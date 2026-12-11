@@ -30,7 +30,13 @@ type PricingEntry struct {
 	// (unset), writes bill at the standard input rate — the documented
 	// fallback (NENYA-163).
 	CacheWriteCostPer1M float64 `json:"cache_write_cost_per_1m,omitempty"`
-	Currency            string  `json:"currency"`
+	// CacheWrite1hCostPer1M is the 1h-TTL cache-write rate (47a3eff0;
+	// Anthropic publishes the 1h TTL at 2x base input — 1.6x the 5m
+	// write rate, which sits at 1.25x). When 0 (unset), 1h writes derive:
+	// 1.6x a DECLARED write rate, or 2x the input rate when the card
+	// declared no write rate.
+	CacheWrite1hCostPer1M float64 `json:"cache_write_1h_cost_per_1m,omitempty"`
+	Currency              string  `json:"currency"`
 }
 
 // IsZero reports whether no rate is set (a peak-only/cached-only entry is not
@@ -38,7 +44,8 @@ type PricingEntry struct {
 func (p PricingEntry) IsZero() bool {
 	return p.InputCostPer1M == 0 && p.OutputCostPer1M == 0 &&
 		p.PeakInputCostPer1M == 0 && p.PeakOutputCostPer1M == 0 &&
-		p.CachedInputCostPer1M == 0 && p.CacheWriteCostPer1M == 0
+		p.CachedInputCostPer1M == 0 && p.CacheWriteCostPer1M == 0 &&
+		p.CacheWrite1hCostPer1M == 0
 }
 
 // HasPeak reports whether the entry declares a peak-window rate.
@@ -63,10 +70,18 @@ type PricingUsage struct {
 	// CacheWriteInput counts tokens written to the provider cache this
 	// request (a subset of Input, disjoint from CachedInput reads). Priced
 	// at CacheWriteCostPer1M when the card declares one, else the input
-	// rate (NENYA-163).
+	// rate (NENYA-163). When the provider reports the per-TTL breakdown,
+	// this is the 5m-TTL subset and CacheWrite1hInput carries the rest;
+	// without a breakdown it is the whole write (legacy: all writes at
+	// the 5m rate).
 	CacheWriteInput int64
-	Output          int64
-	Peak            bool
+	// CacheWrite1hInput is the 1h-TTL subset of the write tokens (the
+	// Anthropic ephemeral_1h bucket, NENYA-310). Priced at
+	// CacheWrite1hCostPer1M (explicit, or derived per resolveRates:
+	// 1.6x a declared write rate, else 2x input).
+	CacheWrite1hInput int64
+	Output            int64
+	Peak              bool
 }
 
 // CalculateCost estimates the USD cost of a request. The window (usage.Peak)
@@ -74,14 +89,17 @@ type PricingUsage struct {
 // half-declared peak pair prices the missing side at the standard rate rather
 // than $0. CachedInput is billed at CachedInputCostPer1M when set, else at the
 // window input rate; the remaining Input is billed at the window input rate;
-// Output at the window output rate. Token counts are clamped non-negative and
-// CachedInput is clamped to Input; rates are clamped non-negative (a NaN rate
-// from an unvalidated feed contributes nothing). See docs/COST_MODEL.md.
+// Output at the window output rate. The 1h-TTL write subset bills at the
+// 1h rate (explicit, or derived per resolveRates). Token counts are clamped
+// non-negative and CachedInput is clamped to Input; rates are clamped
+// non-negative (a NaN rate from an unvalidated feed contributes nothing).
+// See docs/COST_MODEL.md.
 func (p PricingEntry) CalculateCost(usage PricingUsage) float64 {
 	rates := p.resolveRates(usage.Peak)
 	tokens := normalizePricingTokens(usage)
 	return (float64(tokens.cached)*rates.cached +
 		float64(tokens.written)*rates.write +
+		float64(tokens.written1h)*rates.write1h +
 		float64(tokens.uncached)*rates.input +
 		float64(tokens.output)*rates.output) / 1_000_000
 }
@@ -89,15 +107,17 @@ func (p PricingEntry) CalculateCost(usage PricingUsage) float64 {
 // pricingRates is the rate set for one cost computation: every dimension
 // resolved (peak applied, fallbacks filled, non-positive clamped to 0).
 type pricingRates struct {
-	input  float64
-	output float64
-	cached float64
-	write  float64
+	input   float64
+	output  float64
+	cached  float64
+	write   float64
+	write1h float64
 }
 
 // resolveRates applies the peak-window selection and the documented
 // fallbacks: reads without a card rate bill at input; writes without a card
-// rate bill at input too (NENYA-163). Non-positive rates clamp to 0 (NaN
+// rate bill at input too (NENYA-163); the 1h write rate derives (1.6x a
+// declared 5m rate, else 2x input). Non-positive rates clamp to 0 (NaN
 // fails the > test, so it clamps too).
 func (p PricingEntry) resolveRates(peak bool) pricingRates {
 	inRate, outRate := p.InputCostPer1M, p.OutputCostPer1M
@@ -114,10 +134,24 @@ func (p PricingEntry) resolveRates(peak bool) pricingRates {
 		cachedRate = inRate
 	}
 	writeRate := p.CacheWriteCostPer1M
+	writeDeclared := writeRate > 0
 	if writeRate == 0 {
 		// Documented fallback (NENYA-163): a card without a cache-write
 		// rate bills writes at the standard input rate.
 		writeRate = inRate
+	}
+	// The 1h rate (47a3eff0): explicit when the card declares one.
+	// Derived (when not) from the published Anthropic pricing: the 1h
+	// TTL bills at 2x base input, and a DECLARED 5m write rate sits at
+	// 1.25x — so 1h = 1.6x the declared 5m rate, or 2x the input rate
+	// when the card declared no write rate.
+	write1hRate := p.CacheWrite1hCostPer1M
+	if write1hRate == 0 {
+		if writeDeclared {
+			write1hRate = 1.6 * writeRate
+		} else {
+			write1hRate = 2 * writeRate
+		}
 	}
 	if !(inRate > 0) {
 		inRate = 0
@@ -131,32 +165,43 @@ func (p PricingEntry) resolveRates(peak bool) pricingRates {
 	if !(writeRate > 0) {
 		writeRate = 0
 	}
-	return pricingRates{input: inRate, output: outRate, cached: cachedRate, write: writeRate}
+	if !(write1hRate > 0) {
+		write1hRate = 0
+	}
+	return pricingRates{input: inRate, output: outRate, cached: cachedRate, write: writeRate, write1h: write1hRate}
 }
 
 // pricingTokens is the non-negative, disjoint token split one cost
-// computation bills: reads, writes, and the remainder of the input.
+// computation bills: reads, 5m writes, 1h writes, and the remainder
+// of the input.
 type pricingTokens struct {
-	cached   int64
-	written  int64
-	uncached int64
-	output   int64
+	cached    int64
+	written   int64
+	written1h int64
+	uncached  int64
+	output    int64
 }
 
 // normalizePricingTokens clamps the usage to non-negative disjoint subsets:
-// reads cap at the input, writes cap at what the reads left (writes and
-// reads are disjoint subsets of the same total input, NENYA-163).
+// reads cap at the input, writes cap at what the reads left, and the 1h
+// subset caps at what both left (writes, reads, and the TTL split are
+// disjoint subsets of the same total input, NENYA-163 + 47a3eff0).
 func normalizePricingTokens(usage PricingUsage) pricingTokens {
 	input := max64(usage.Input, 0)
 	cached := min64(usage.CachedInput, input)
 	cached = max64(cached, 0)
 	written := min64(usage.CacheWriteInput, input-cached)
 	written = max64(written, 0)
+	// The 1h subset caps at what the 5m writes left: the TTL split and
+	// the write total must stay disjoint subsets of the same input.
+	written1h := min64(usage.CacheWrite1hInput, input-cached-written)
+	written1h = max64(written1h, 0)
 	return pricingTokens{
-		cached:   cached,
-		written:  written,
-		uncached: input - cached - written,
-		output:   max64(usage.Output, 0),
+		cached:    cached,
+		written:   written,
+		written1h: written1h,
+		uncached:  input - cached - written - written1h,
+		output:    max64(usage.Output, 0),
 	}
 }
 

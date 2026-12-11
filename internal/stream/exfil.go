@@ -81,6 +81,14 @@ type ExfilGuard struct {
 	maxQueryChars   int
 	allowIPLiterals bool
 
+	// Identity screen (aff26600): cataloged prompt-carried session
+	// identity markers screened on output surfaces. Set per request via
+	// SetIdentityScreen (the guard is constructed fresh per call).
+	identityMarkers []string
+	identityAction  string
+	// identityReported dedupes the one-time per-marker detection report.
+	identityReported map[string]bool
+
 	// DNS-reachability check (NENYA-354, optional, default off): when
 	// enabled, a hostname that fails to resolve within dnsTimeout is
 	// flagged `dns_unresolvable` (fabricated host). resolveHost is the
@@ -265,6 +273,24 @@ func (g *ExfilGuard) restorePseudonyms(text string) string {
 // pseudonym-only mode): no URL targets are extracted or evaluated — no
 // egress detections counted, nothing stripped or blocked — while the
 // hold/flush machinery keeps pseudonym restoration split-safe.
+// SetIdentityScreen arms the guard with the request's cataloged
+// identity markers (aff26600). action is the resolved IdentityScreen
+// action (log | strip). Empty markers leave the screen disarmed.
+func (g *ExfilGuard) SetIdentityScreen(markers []string, action string) {
+	if len(markers) == 0 {
+		return
+	}
+	// Strip is LIVE on streams (4f045b72): scanIdentity appends marker
+	// spans and the hold/splice machinery handles chunk-boundary removal —
+	// the same cross-round discipline the URL spans are pinned under (the
+	// naive pre-scaffolding strip corrupted with a double-splice and a
+	// fragment leak; the span path replaced it and is pinned:
+	// TestIdentityScreenStripStripsOnStreams drives the split-marker
+	// corruption scenario).
+	g.identityMarkers = markers
+	g.identityAction = action
+}
+
 func (g *ExfilGuard) DisableURLPolicy() { g.urlPolicyDisabled = true }
 
 // FilterContent evaluates one SSE delta against the policy. It returns
@@ -339,6 +365,15 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 	}
 
 	cut := holdCut(fresh, spans, g.windowSize)
+	if len(spans) == 0 {
+		// The prefix-hold tightens only when no URL spans are present: a
+		// holdback below a URL span's start would double-splice the region
+		// (aff26600). Accepted edge (probed, 4f045b72 round 1): a split
+		// marker COMPLETING after a URL-span round is skipped whole by the
+		// retention guard — the full marker passes with NO detection
+		// metric (identical in log mode; strip worsens nothing).
+		cut = identityPrefixHoldCut(cut, fresh, g.identityMarkers)
+	}
 	g.pending = []rune(fresh[cut:])
 	emit := fresh[:cut]
 	if len(spans) > 0 {
@@ -488,7 +523,10 @@ func clipSpansWithin(spans []windowSpan, cut int) []windowSpan {
 		if end > cut {
 			end = cut
 		}
-		out = append(out, windowSpan{s.start, end})
+		// The placeholder rides the clip: an identity span clipped at the
+		// cut must keep its own redaction text, not the URL default
+		// (4f045b72).
+		out = append(out, windowSpan{start: s.start, end: end, placeholder: s.placeholder})
 	}
 	return out
 }
@@ -772,10 +810,35 @@ func setExfilContent(parsed map[string]interface{}, newContent string) bool {
 // in block mode the first violation terminates: the guard flips to
 // blocked and the caller observes it via IsBlocked.
 func (g *ExfilGuard) scanWindow(windowStr string, prevWindowBytes, contentLen int) ([]windowSpan, string) {
-	if g.urlPolicyDisabled {
-		// Pseudonym-only hold-back mode: no URL policy runs.
-		return nil, ""
+	// URL constructs first — their verdict claims the returned reason —
+	// and the identity screen (aff26600) appends regardless of the
+	// URL-policy disable (it screens prompt-derived markers, not URL
+	// constructs).
+	var spans []windowSpan
+	reason := ""
+	if !g.urlPolicyDisabled {
+		spans, reason = g.scanURLTargets(windowStr, prevWindowBytes, contentLen)
+		// A URL-block round ends screening here: identity disclosures on
+		// the same round are not counted (observability-only accepted
+		// gap — the request is already being blocked).
+		if g.blocked {
+			return nil, reason
+		}
 	}
+	idSpans, idReason := g.scanIdentity(windowStr, prevWindowBytes, contentLen)
+	spans = append(spans, idSpans...)
+	if reason == "" {
+		reason = idReason
+	}
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	return spans, reason
+}
+
+// scanURLTargets extracts URL constructs from the window, evaluates them,
+// and appends strip-action spans (aff26600 restructure: extracted so
+// scanWindow stays under the complexity gate). The block action flips the
+// guard to blocked; the caller observes it via g.blocked.
+func (g *ExfilGuard) scanURLTargets(windowStr string, prevWindowBytes, contentLen int) ([]windowSpan, string) {
 	var spans []windowSpan
 	reason := ""
 	for _, hit := range g.extractTargets(windowStr, prevWindowBytes) {
@@ -814,13 +877,101 @@ func (g *ExfilGuard) scanWindow(windowStr string, prevWindowBytes, contentLen in
 			continue
 		}
 		if g.action == config.ExfilActionStrip {
-			spans = append(spans, windowSpan{start, end})
+			spans = append(spans, windowSpan{start: start, end: end})
 		}
 		if reason == "" {
 			reason = verdict
 		}
 	}
-	sort.SliceStable(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	return spans, reason
+}
+
+// identityPrefixHoldCut tightens an emission cut for the identity
+// screen's prefix-hold (aff26600): bytes that could begin a cataloged
+// marker must not emit before the marker is ruled complete or absent — a
+// marker split across deltas otherwise leaks its first half. The holdback
+// is the longest marker minus one, capped by the fresh length.
+func identityPrefixHoldCut(cut int, fresh string, markers []string) int {
+	if len(markers) == 0 {
+		return cut
+	}
+	longest := 0
+	for _, m := range markers {
+		if len(m) > longest {
+			longest = len(m)
+		}
+	}
+	if holdback := longest - 1; holdback > 0 && len(fresh) > holdback && cut > len(fresh)-holdback {
+		cut = len(fresh) - holdback
+		// Walk back to the nearest rune start (holdCut's floor rule): a
+		// cut inside a multi-byte rune corrupts the emit and breaks
+		// pending's suffix-of-the-window invariant.
+		for cut > 0 && !utf8.RuneStart(fresh[cut]) {
+			cut--
+		}
+		return cut
+	}
+	return cut
+}
+
+// scanIdentity detects cataloged identity markers in the window
+// (aff26600). Only markers whose END was constructed by the fresh chunk
+// are processed (re-processing window-retained markers would append
+// overlapping spans); a marker SPLIT across deltas never completes
+// within one chunk and is handled by the prefix-hold instead, which
+// withholds its possible head until it rules the marker complete or
+// absent. Strip action appends a span — the hold/splice machinery
+// handles chunk-boundary removal (live on streams since 4f045b72: the
+// span joins the URL spans and the same hold/clip/splice discipline
+// applies); log action reports once per marker.
+func (g *ExfilGuard) scanIdentity(windowStr string, prevWindowBytes, contentLen int) ([]windowSpan, string) {
+	if len(g.identityMarkers) == 0 {
+		return nil, ""
+	}
+	var spans []windowSpan
+	reason := ""
+	for _, m := range g.identityMarkers {
+		idx := 0
+		for {
+			pos := strings.Index(windowStr[idx:], m)
+			if pos < 0 {
+				break
+			}
+			start, end := idx+pos, idx+pos+len(m)
+			idx = end
+			if end <= prevWindowBytes {
+				// Constructed (and already reported) by an earlier chunk —
+				// re-processing would append overlapping spans.
+				continue
+			}
+			fStart := start - prevWindowBytes
+			if fStart < 0 {
+				fStart = 0
+			}
+			fEnd := end - prevWindowBytes
+			if fStart >= fEnd {
+				continue
+			}
+			if !g.identityReported[m] {
+				if g.identityReported == nil {
+					g.identityReported = map[string]bool{}
+				}
+				g.identityReported[m] = true
+				g.metrics.RecordIdentityDisclosure(g.identityAction)
+			}
+			if g.identityAction == config.IdentityActionStrip {
+				// The strip span joins the URL spans (4f045b72 — live on
+				// streams): holdCut pulls the cut back across a straddling
+				// marker (no fragment leak), clipSpansWithin bounds the
+				// splice to the emitted prefix (no double-splice), and the
+				// held tail re-enters next round whole.
+				spans = append(spans, windowSpan{start: fStart, end: fEnd, placeholder: pipeline.IdentityRedactedPlaceholder})
+			}
+			if reason == "" {
+				reason = "identity disclosure"
+			}
+		}
+	}
 	return spans, reason
 }
 
@@ -846,13 +997,13 @@ func (g *ExfilGuard) extractTargets(windowStr string, prevWindowBytes int) []exf
 		if end <= prevWindowBytes || start >= end {
 			return
 		}
-		targets = append(targets, exfilTarget{url: rawURL, span: windowSpan{start, end}})
+		targets = append(targets, exfilTarget{url: rawURL, span: windowSpan{start: start, end: end}})
 	}
 
 	for _, loc := range markdownLinkRe.FindAllStringSubmatchIndex(windowStr, -1) {
 		// Group 1 covers an optional "!" so images and links share one
 		// pass; the URL is group 2.
-		mdURLSpans = append(mdURLSpans, windowSpan{loc[4], loc[5]})
+		mdURLSpans = append(mdURLSpans, windowSpan{start: loc[4], end: loc[5]})
 		consider(windowStr[loc[4]:loc[5]], loc[0], loc[1])
 	}
 	for _, loc := range bareURLRe.FindAllStringIndex(windowStr, -1) {
@@ -1013,7 +1164,11 @@ func spliceSpans(content string, spans []windowSpan, placeholder string) string 
 		if s.start > last {
 			b.WriteString(content[last:s.start])
 		}
-		b.WriteString(placeholder)
+		ph := placeholder
+		if s.placeholder != "" {
+			ph = s.placeholder
+		}
+		b.WriteString(ph)
 		if s.end > last {
 			last = s.end
 		}

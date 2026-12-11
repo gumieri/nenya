@@ -233,7 +233,7 @@ func TestBYOKDispatchDoesNotChargeSharedBillingAccount(t *testing.T) {
 	gw.BillingTracker = tracker
 	before := tracker.GetTotalSpend(target.Provider, target.AccountName)
 
-	recordCostAndBilling(context.Background(), gw, target, "", 1000, 0, 0, 500)
+	recordCostAndBilling(context.Background(), gw, target, "", 1000, 0, 0, 0, 500)
 	if after := tracker.GetTotalSpend(target.Provider, target.AccountName); after != before {
 		t.Fatalf("a BYOK dispatch must not charge the shared account (%v -> %v)", before, after)
 	}
@@ -245,7 +245,7 @@ func TestBYOKDispatchDoesNotChargeSharedBillingAccount(t *testing.T) {
 	// The guard is narrow: the same dispatch on a non-BYOK target does charge.
 	shared := target
 	shared.BYOK = false
-	recordCostAndBilling(context.Background(), gw, shared, "", 1000, 0, 0, 500)
+	recordCostAndBilling(context.Background(), gw, shared, "", 1000, 0, 0, 0, 500)
 	if accounts := tracker.GetAllAccounts(); len(accounts) == 0 {
 		t.Fatal("a shared-account dispatch must still be recorded")
 	}

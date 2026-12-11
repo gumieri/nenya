@@ -83,7 +83,7 @@ F7. Operator surfaces: config + secrets loading, `/statsz`/`/metrics`,
 | I Disclosure: tool args carry secrets upstream | The args surface is redacted JSON-aware (NENYA-348) with checksum-validated gate and the confusable pass (NENYA-349); the tool-args egress guard (NENYA-345) |
 | T Tampering: hostile tool schemas | Schema sanitization + budget (`jsonschema` package, NENYA-172; the sanitization-hardening phase `f3e3f457`) |
 | E Elevation: over-broad MCP tool surface | Per-server include/exclude globs + relevance-based tool selection (NENYA-162); permission capping tracked (backlog) |
-| D DoS: dead MCP servers wedge dispatch | Discovery failures surface (`nenya_mcp_server_status_total`, NENYA-152); tool-search reduces injected surface |
+| D DoS: dead MCP servers wedge dispatch | Discovery failures surface (`nenya_mcp_server_status_total`, NENYA-152); a mid-session outage serves the last-known catalog marked stale (bounded, `nenya_mcp_stale_catalog_serves_total`, c255b375) instead of blanking the surface, and a provably removed endpoint (404/410 handshake) hard-drops with `error_kind=mcp_unavailable`; tool-search reduces injected surface |
 
 ## F6 — Local engine flows
 

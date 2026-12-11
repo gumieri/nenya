@@ -234,6 +234,13 @@ func (p *Proxy) validateChatRequest(w http.ResponseWriter, r *http.Request, gw *
 		return nil, &httpError{Code: http.StatusBadRequest, Message: "Model name too long"}
 	}
 
+	// Magic-byte validation (4b16e663): an inlined image whose bytes match
+	// no known container is rejected deterministically at admission — the
+	// provider would reject it anyway, and a 400 here names the fault.
+	if herr = validateInlineImages(gw, payload); herr != nil {
+		return nil, herr
+	}
+
 	req := &chatRequest{
 		Payload:        payload,
 		ModelName:      modelName,
@@ -657,6 +664,15 @@ const (
 	// behind the namespaced header.
 	legacySessionIDHeader       = "X-Session-Id"
 	legacySessionAffinityHeader = "X-Session-Affinity"
+	// xaiConvIDHeader is xAI's per-conversation affinity spelling
+	// (Gateway Hardening II, opencode #67397): xAI's server-side cache
+	// affinity reads x-grok-conv-id, which the OpenCode canonical pair
+	// never carried — dispatches to xAI dead-ended server-side affinity.
+	// Emitted with the same one identity as the rest of the family and
+	// recognized as a client identity source (rank 5): an xAI-protocol
+	// client's conv-id IS its per-conversation cache identity. Clamped to
+	// the documented 64-char bound (routing.TruncateAffinityKey).
+	xaiConvIDHeader = "X-Grok-Conv-Id"
 	// legacyParentSessionHeader is the legacy spelling of the parent
 	// relationship.
 	legacyParentSessionHeader = "X-Parent-Session-Id"
@@ -706,6 +722,7 @@ var sessionIdentityHeaderNames = [...]string{
 	opencodeSessionHeader,
 	legacySessionIDHeader,
 	legacySessionAffinityHeader,
+	xaiConvIDHeader,
 }
 
 // sessionParentHeaderNames lists the parent-relationship header names.
@@ -798,6 +815,19 @@ func ensureOpencodeSessionHeader(gw *gateway.NenyaGateway, r *http.Request, req 
 	if id != "" {
 		r.Header.Set(opencodeSessionHeader, id)
 		r.Header.Set(opencodeSessionIDHeader, id)
+		// Affinity families (Gateway Hardening II, opencode #67397): every
+		// provider family reads its own spelling of the ONE identity —
+		// generic upstreams see X-Session-Id, Vercel/Fireworks-class read
+		// X-Session-Affinity, xAI reads X-Grok-Conv-Id. All three clamp to
+		// the documented 64-char bound (rune-safe) so a provider reading
+		// two spellings never sees two values for one identity; the
+		// OpenCode canonical pair forwards verbatim. Synthesized identities
+		// previously never reached the legacy/affinity spellings,
+		// dead-ending server-side affinity for those providers.
+		affinity := routing.TruncateAffinityKey(id)
+		r.Header.Set(legacySessionIDHeader, affinity)
+		r.Header.Set(legacySessionAffinityHeader, affinity)
+		r.Header.Set(xaiConvIDHeader, affinity)
 		if !clientSupplied && gw.Logger != nil && gw.Logger.Enabled(r.Context(), slog.LevelDebug) {
 			gw.Logger.Debug("synthesized opencode session header", "session_id", id, "model", req.ModelName)
 		}
@@ -1395,6 +1425,12 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 	// response-path watchers.
 	canaryResult := pipeline.InjectCanary(gw.Config.Governance.Canary, req.Payload)
 	screen := egressScreenFor(gw)
+	// Identity-in-prompt hygiene (aff26600): catalog the session
+	// identity disclosed in prompt content once per request; the
+	// response-path screens strip or log it and engine summaries never
+	// carry it verbatim.
+	identityMarkers := pipeline.CollectIdentityMarkers(gw.Config.Governance.IdentityScreen, req.Payload)
+	identityAction := gw.Config.Governance.IdentityScreen.EffectiveAction()
 	if canaryResult.Token != "" {
 		gw.Logger.Debug("canary injected", "agent", req.AgentName)
 	}
@@ -1416,6 +1452,8 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 			SourceFormat:     req.SourceFormat,
 			APIKey:           apiKey,
 			Canary:           canaryResult,
+			IdentityMarkers:  identityMarkers,
+			IdentityAction:   identityAction,
 			Screen:           screen,
 			EntropyRedacted:  pipelineOutcome.EntropyRedacted,
 			WindowCompacted:  pipelineOutcome.WindowCompacted,
@@ -1440,6 +1478,8 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 		SourceFormat:     req.SourceFormat,
 		APIKey:           apiKey,
 		Canary:           canaryResult,
+		IdentityMarkers:  identityMarkers,
+		IdentityAction:   identityAction,
 		Screen:           screen,
 		EntropyRedacted:  pipelineOutcome.EntropyRedacted,
 		WindowCompacted:  pipelineOutcome.WindowCompacted,
@@ -1575,6 +1615,10 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 		})
 	}
 	canaryHit, terminal := p.bufferedCanaryScan(gw, w, r, target, agentName, responseMap, egress.Canary)
+	// Identity hygiene (aff26600): strip or count the cataloged markers
+	// on every text surface; strip rewrites the surfaces in place (the
+	// established NENYA-346 re-encode mechanics).
+	p.bufferedIdentityScan(gw, responseMap, egress.IdentityMarkers, egress.IdentityAction, agentName, target.Model)
 	if terminal {
 		return true
 	}
@@ -1805,9 +1849,14 @@ func (p *Proxy) buildUpstreamRequest(gw *gateway.NenyaGateway, ctx context.Conte
 		// routing and prompt caching (see docs/CLIENT_OPENCODE.md). The
 		// namespaced names (NENYA-143) and the parent relationship ride
 		// along: ensureOpencodeSessionHeader put one coherent identity on
-		// every name.
+		// every name. The affinity families (Gateway Hardening II) — the
+		// generic alias, Vercel/Fireworks spelling, and xAI's conv-id —
+		// carry the same identity so server-side affinity engages on each
+		// provider family.
 		opencodeSessionHeader, opencodeSessionIDHeader,
 		opencodeParentSessionHeader,
+		legacySessionIDHeader, legacySessionAffinityHeader,
+		xaiConvIDHeader,
 	} {
 		if v := srcHeaders.Get(h); v != "" {
 			req.Header.Set(h, v)
@@ -1865,6 +1914,21 @@ func (p *Proxy) embeddedProviderFailure(gw *gateway.NenyaGateway, target routing
 	details, isErr := embeddedProviderError(responseMap)
 	if !isErr {
 		return streamResult{}, false
+	}
+	// Refusal taxonomy (f58d9c89): a plan/subscription/policy refusal
+	// embedded in an HTTP-200 body is a credential/plan diagnosis — no
+	// health charge; fail over without benching the target.
+	if class := util.ClassifyRefusalText(details.Message); class != "" {
+		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		// Release the probe slot the dispatch consumed — skipping the
+		// RecordFailure must not wedge a half-open circuit's probe budget
+		// (round 2; an embedded refusal fires on EVERY dispatch).
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		gw.Logger.Warn("provider refusal embedded in HTTP-200 body, trying next target without charging health",
+			"model", target.Model, "provider", target.Provider, "class", class)
+		// The reason is carried (round 3) so the loop can fail over under
+		// lenient sticky — the refusal is not a stream fault.
+		return streamResult{Empty: true, FailoverReason: streamFailoverRefusal}, true
 	}
 	gw.AgentState.RecordFailure(target, cooldownDuration)
 	gw.Logger.Warn("provider error embedded in HTTP-200 body, trying next target",

@@ -779,3 +779,14 @@ func TestMergeCatalog_AgentOverrideCarriesStaticPricing(t *testing.T) {
 		t.Fatal("agent-override merge path lost the static pricing")
 	}
 }
+
+func TestPricingEntry_IsZero1hOnly(t *testing.T) {
+	// A 1h-only entry must survive the IsZero gates (47a3eff0 slice 2) —
+	// a 1h-only config override must not vanish through the merge.
+	if (PricingEntry{CacheWrite1hCostPer1M: 6.0}).IsZero() {
+		t.Fatal("a 1h-only entry must not be zero")
+	}
+	if !(PricingEntry{}.IsZero()) {
+		t.Fatal("the empty entry must stay zero")
+	}
+}

@@ -38,7 +38,11 @@ func TestHasEffectiveOutput(t *testing.T) {
 		{name: "anthropic text block start", payload: `{"type":"content_block_start","content_block":{"type":"text","text":"hi"}}`, want: true},
 		{name: "anthropic empty text block start", payload: `{"type":"content_block_start","content_block":{"type":"text"}}`, want: false},
 		{name: "anthropic tool block start", payload: `{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1"}}`, want: true},
-		{name: "anthropic server tool block start", payload: `{"type":"content_block_start","content_block":{"type":"server_tool_use","id":"s1"}}`, want: true},
+		{name: "anthropic server tool block start", payload: `{"type":"content_block_start","content_block":{"type":"server_tool_use","id":"s1"}}`, want: false},
+		// Gateway Hardening II: the server-side search result degrades to a
+		// visible marker chunk at block start — client-visible output.
+		{name: "anthropic tool search result block start", payload: `{"type":"content_block_start","content_block":{"type":"tool_search_tool_result","content":[{"type":"tool_reference","tool_name":"Read"}]}}`, want: true},
+		{name: "anthropic tool search result empty start", payload: `{"type":"content_block_start","content_block":{"type":"tool_search_tool_result"}}`, want: true},
 		{name: "anthropic mcp tool block start", payload: `{"type":"content_block_start","content_block":{"type":"mcp_tool_use","id":"m1"}}`, want: true},
 		{name: "anthropic thinking block start, excluded", payload: `{"type":"content_block_start","content_block":{"type":"thinking"}}`, want: false},
 		{name: "anthropic thinking block start, included", payload: `{"type":"content_block_start","content_block":{"type":"thinking"}}`, includeReasoning: true, want: true},
@@ -47,7 +51,11 @@ func TestHasEffectiveOutput(t *testing.T) {
 		{name: "anthropic thinking delta, excluded", payload: `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"t"}}`, want: false},
 		{name: "anthropic thinking delta, included", payload: `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"t"}}`, includeReasoning: true, want: true},
 		{name: "anthropic signature delta", payload: `{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"s"}}`, want: false},
-		{name: "anthropic tool input delta", payload: `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}`, want: true},
+		{name: "anthropic tool input delta", payload: `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}`, want: false},
+		// Gateway Hardening II (review round 3): a server_tool_use's deltas
+		// are server-internal — the clock fires at its stop-time marker, not
+		// on consumed input frames.
+		{name: "anthropic server tool input delta", payload: `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"nenya\"}"}}`, want: false},
 		{name: "anthropic thinking delta spelled with text stays excluded", payload: `{"type":"content_block_delta","delta":{"type":"thinking_delta","text":"reasoning"}}`, want: false},
 		{name: "anthropic content_block_stop", payload: `{"type":"content_block_stop","index":0}`, want: false},
 		{name: "anthropic message_start", payload: `{"type":"message_start","message":{"role":"assistant"}}`, want: false},

@@ -93,6 +93,31 @@ type Metrics struct {
 	// action (log|strict|error: strict = summary replaced by truncation,
 	// log/error = summary kept fail-open).
 	summaryGateFallbacks sync.Map
+	// summaryValidation counts engine-summary validation outcomes by site
+	// and outcome (valid | valid_retry | invalid_retry | invalid_terminal;
+	// 06d4cf8a).
+	summaryValidation sync.Map
+	// mcpStaleServes counts injections that served a stale MCP server's
+	// last-known catalog (transport dead, catalog retained — c255b375).
+	mcpStaleServes sync.Map
+	// skillBlocksEnveloped counts skill-shaped instruction blocks enveloped
+	// as untrusted by the skill interceptor (901e40cb).
+	skillBlocksEnveloped sync.Map
+	// requestCompression counts request-body decompression outcomes by
+	// encoding (f52630ed).
+	requestCompression sync.Map
+	// mediaBudgetRecoveries counts provider media-limit rejections that
+	// reached the recovery ladder, by agent/provider/model (4b16e663).
+	mediaBudgetRecoveries sync.Map
+	// invalidImagesRejected counts inlined images refused at admission by
+	// magic-byte validation (4b16e663) — single closed series.
+	invalidImagesRejected sync.Map
+	// refusalHealthSkips counts upstream refusals diagnosed by the
+	// health-charging taxonomy (f58d9c89) — cooldown/breaker NOT charged.
+	refusalHealthSkips sync.Map
+	// identityDisclosures counts identity-in-prompt hygiene detections by
+	// configured action (aff26600).
+	identityDisclosures sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -186,7 +211,8 @@ type Metrics struct {
 	// content (nenya_empty_responses_total, NENYA-160), by kind.
 	emptyResponses sync.Map
 
-	// mcpServerStatus counts MCP discovery outcomes per server
+	// mcpServerStatus counts MCP discovery outcomes per server (plus the
+	// per-request stale mark, c255b375)
 	// (nenya_mcp_server_status_total, NENYA-152).
 	mcpServerStatus sync.Map
 
@@ -623,6 +649,22 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Advisory judgment engine-chain call duration in seconds.", &m.judgmentDur)
 	m.writeCounterMap(w, "nenya_summary_gate_fallbacks_total",
 		"Summary-fidelity gate fallbacks by action (strict = summary replaced by truncation; log/error = summary kept fail-open).", &m.summaryGateFallbacks)
+	m.writeCounterMap(w, "nenya_summary_validation_total",
+		"Engine-summary validation outcomes by site and outcome (valid | valid_retry | invalid_retry | invalid_terminal; invalid_terminal = the call site failed closed).", &m.summaryValidation)
+	m.writeCounterMap(w, "nenya_mcp_stale_catalog_serves_total",
+		"Injections that served a stale MCP server's last-known catalog (transport dead, catalog retained; the next tool call lazily reconnects).", &m.mcpStaleServes)
+	m.writeCounterMap(w, "nenya_skill_blocks_enveloped_total",
+		"Skill-shaped instruction blocks enveloped as untrusted data by the skill interceptor (901e40cb).", &m.skillBlocksEnveloped)
+	m.writeCounterMap(w, "nenya_request_compression_total",
+		"Request-body decompression outcomes by encoding and outcome (decoded | bomb_rejected | budget_rejected | corrupt | unsupported; f52630ed).", &m.requestCompression)
+	m.writeCounterMap(w, "nenya_media_budget_recoveries_total",
+		"Provider media-limit rejections that reached the recovery ladder, by agent/provider/model (4b16e663).", &m.mediaBudgetRecoveries)
+	m.writeCounterMap(w, "nenya_invalid_images_total",
+		"Inlined images refused at admission by magic-byte validation (4b16e663).", &m.invalidImagesRejected)
+	m.writeCounterMap(w, "nenya_refusal_health_skips_total",
+		"Upstream refusals diagnosed by the health-charging taxonomy — cooldown/breaker NOT charged (f58d9c89).", &m.refusalHealthSkips)
+	m.writeCounterMap(w, "nenya_identity_disclosures_total",
+		"Session-identity disclosures detected on output surfaces or engine summaries, by action (log | strip | summary) (aff26600).", &m.identityDisclosures)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -634,6 +676,19 @@ func (m *Metrics) RecordSummaryGateFallback(action string) {
 		return
 	}
 	e := getOrCreateEntry(&m.summaryGateFallbacks, map[string]string{"action": action})
+	e.value.Add(1)
+}
+
+// RecordSummaryValidation records one engine-summary validation outcome
+// (06d4cf8a): valid (first attempt accepted), valid_retry (accepted after a
+// failed attempt), invalid_retry (a failed attempt that will be retried), or
+// invalid_terminal (all attempts invalid — the call site fails closed).
+// Site is the closed set bouncer | window | context_limit. Nil-safe.
+func (m *Metrics) RecordSummaryValidation(site, outcome string) {
+	if m == nil || site == "" || outcome == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.summaryValidation, map[string]string{"site": site, "outcome": outcome})
 	e.value.Add(1)
 }
 
@@ -871,6 +926,11 @@ var dropKindsAllowlist = map[string]struct{}{
 	"thinking": {}, "thinking_signature": {}, "redacted_thinking": {},
 	"tool_use": {}, "tool_result": {}, "system": {}, "unknown": {},
 	"other": {},
+	// Server-side tool-search degradation (Gateway Hardening II, GoModel
+	// #1209/#1214): fixed gateway-emitted kinds — the markers surface the
+	// action as text, the report records the shape translation.
+	"server_tool_use": {}, "tool_search_tool_result": {},
+	"tool_search_tool_definition": {},
 	// openai-responses request-side drops (NENYA-337).
 	"stop": {}, "logprobs": {}, "top_logprobs": {}, "logit_bias": {},
 	"presence_penalty": {}, "frequency_penalty": {}, "n": {},
@@ -1023,14 +1083,18 @@ func (m *Metrics) RecordEmptyResponse(model, provider, kind string) {
 }
 
 // RecordMCPServerStatus records one MCP discovery outcome for a server
-// (NENYA-152): ok, discovering, or failed. The server label comes from the
-// operator's own configuration. Nil-safe.
+// (NENYA-152): ok, discovering, or failed — plus two c255b375 marks:
+// stale (the per-request mark that an outage is being served from the
+// last-known catalog) and failed at request cadence (a runtime hard-drop
+// of a provably removed endpoint, recorded by the injection site where no
+// discovery pass sees it). The server label comes from the operator's own
+// configuration. Nil-safe.
 func (m *Metrics) RecordMCPServerStatus(server, status string) {
 	if m == nil || server == "" {
 		return
 	}
 	switch status {
-	case "ok", "discovering", "failed":
+	case "ok", "discovering", "failed", "stale":
 	default:
 		status = "other"
 	}
@@ -1428,12 +1492,19 @@ func (m *Metrics) RecordEmptyStream(model, provider string) {
 // RecordEarlyStreamError increments the counter for error events detected at
 // the head of an upstream SSE stream before any content was delivered.
 // outcome values: "failover", "forwarded_last_target" (first-event probe),
-// "bootstrap_failover", "bootstrap_forwarded" (bootstrap buffer), and
-// "refusal_failover", "refusal_forwarded" (policy refusal, NENYA-191).
+// "bootstrap_failover", "bootstrap_forwarded" (bootstrap buffer),
+// "refusal_failover", "refusal_forwarded" (policy refusal, NENYA-191), and
+// "responses_head_failover", "responses_head_refusal",
+// "passthrough_head_failover", "passthrough_head_refusal" (the /v1/responses
+// and /proxy/* pre-commit head await, Gateway Hardening II e0b02d44).
 func (m *Metrics) RecordEarlyStreamError(model, provider, outcome string) {
 	if m == nil {
 		return
 	}
+	// NENYA-144 (head-await round 2): the label runs the model guard — the
+	// /v1/responses model string is client-controlled, and a mixed raw/
+	// canonical label space for the same model would split the series.
+	model = m.ModelLabel(model)
 	e := getOrCreateEntry(&m.streamEarlyErrors, map[string]string{
 		"model": model, "provider": provider, "outcome": outcome,
 	})
@@ -1858,6 +1929,105 @@ func (m *Metrics) RecordParamRejectRetry(agent, provider, model string) {
 	e.value.Add(1)
 }
 
+// RecordSkillBlocksEnveloped records skill-shaped instruction blocks
+// enveloped as untrusted data by the skill interceptor (901e40cb).
+// Nil-safe; non-positive n is ignored.
+func (m *Metrics) RecordSkillBlocksEnveloped(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	e := getOrCreateEntry(&m.skillBlocksEnveloped, map[string]string{})
+	e.value.Add(uint64(n))
+}
+
+// RecordMediaBudgetRecovery records one provider media-limit rejection
+// that the recovery ladder answered with a corrective CUT (4b16e663) —
+// declines (knob off, ladder exhausted, nothing inlined) are NOT recorded.
+// Nil-safe. Label note: `agent` is request-influenced (the model field,
+// length-bounded) without the NENYA-144 ModelLabelGuard — inherited
+// exposure, consistent with the sibling retry recorders.
+func (m *Metrics) RecordMediaBudgetRecovery(agent, provider, model string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.mediaBudgetRecoveries, map[string]string{
+		"agent":    agent,
+		"provider": provider,
+		"model":    model,
+	})
+	e.value.Add(1)
+}
+
+// RecordInvalidImageRejected records one inlined image refused at admission
+// by magic-byte validation (4b16e663): a declared container whose bytes
+// match no known signature. Single closed series — no client-controlled
+// labels. Nil-safe.
+func (m *Metrics) RecordInvalidImageRejected() {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.invalidImagesRejected, map[string]string{})
+	e.value.Add(1)
+}
+
+// RecordRefusalHealthSkip records one upstream refusal diagnosed by the
+// health-charging taxonomy (f58d9c89): cooldown and circuit breaker were
+// NOT charged for it. `class` is a closed taxonomy label (subscription_
+// denied | policy_refusal | credential_failure | usage_capped); `model`
+// runs the NENYA-144 label guard like every model-labeled recorder — it
+// may be discovery/client-derived for pattern-matched agents, so hostile
+// ids collapse to the guard labels. Nil-safe.
+func (m *Metrics) RecordRefusalHealthSkip(provider, model, class string) {
+	if m == nil {
+		return
+	}
+	model = m.ModelLabel(model)
+	e := getOrCreateEntry(&m.refusalHealthSkips, map[string]string{
+		"provider": provider, "model": model, "class": class,
+	})
+	e.value.Add(1)
+}
+
+// RecordIdentityDisclosure records one identity-in-prompt hygiene
+// detection (aff26600): a session-identity string disclosed in prompt
+// content was seen on an output surface or carried by an engine summary.
+// `action` is the closed set log | strip | summary (the label reflects
+// the EFFECTIVE action — strip is live on streams, 4f045b72). Nil-safe.
+func (m *Metrics) RecordIdentityDisclosure(action string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.identityDisclosures, map[string]string{
+		"action": action,
+	})
+	e.value.Add(1)
+}
+
+// RecordRequestCompression records one request-body decompression outcome
+// (f52630ed): decoded (transparent decompression), bomb_rejected (the
+// ratio/hard-cap guard), budget_rejected (503 backpressure), corrupt
+// (invalid gzip), or unsupported (an encoding without a decoder — unknown
+// encodings collapse to the closed _unsupported_ label, never the raw
+// client-controlled value). Nil-safe.
+func (m *Metrics) RecordRequestCompression(encoding, outcome string) {
+	if m == nil || encoding == "" || outcome == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.requestCompression, map[string]string{"encoding": encoding, "outcome": outcome})
+	e.value.Add(1)
+}
+
+// RecordMCPStaleCatalogServe records one injection that served a stale
+// (transport-dead but catalog-retained) MCP server's last-known tools
+// (c255b375). Nil-safe.
+func (m *Metrics) RecordMCPStaleCatalogServe(server string) {
+	if m == nil || server == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.mcpStaleServes, map[string]string{"server": server})
+	e.value.Add(1)
+}
+
 // RecordSummarizationDuration records the duration of a summarization call.
 func (m *Metrics) RecordSummarizationDuration(agent, provider, model string, duration time.Duration) {
 	if m == nil {
@@ -2237,7 +2407,7 @@ func (m *Metrics) writePipelineMetrics(w io.Writer) {
 	m.writeCounterMap(w, "nenya_empty_responses_total",
 		"Upstream HTTP-200 responses that carried no content, by kind (NENYA-160).", &m.emptyResponses)
 	m.writeCounterMap(w, "nenya_mcp_server_status_total",
-		"MCP discovery outcomes per server (NENYA-152).", &m.mcpServerStatus)
+		"MCP discovery outcomes per server (NENYA-152: ok/discovering/failed at startup/SIGHUP cadence) plus the per-request stale mark (c255b375: an outage served from the last-known catalog).", &m.mcpServerStatus)
 	m.writeCounterMap(w, "nenya_model_label_violations_total",
 		"Caller-controlled model labels collapsed to sentinels by the cardinality guard (NENYA-144).", &m.labelViolations)
 	m.writeCounterMap(w, "nenya_vision_content_dropped_total",

@@ -11,6 +11,12 @@ import (
 
 const MaxTimeoutSeconds = 86400 // 24 hours
 
+// maxSaneMaxBodyBytes bounds server.max_body_bytes (f52630ed round 3): a
+// cap near MaxInt64 would overflow the decode-budget arithmetic (cap x
+// multiplier) into negatives, silently refusing every compressed request.
+// One pebibyte is far above any legitimate body cap.
+const maxSaneMaxBodyBytes = int64(1) << 50
+
 const (
 	CacheModeExplicit  = "explicit"
 	CacheModeAutomatic = "automatic"
@@ -273,6 +279,47 @@ func (p *PseudonymConfig) EffectiveCodeEnabled() bool {
 	return p != nil && p.Code != nil && p.Code.Enabled != nil && *p.Code.Enabled
 }
 
+// IdentityScreenConfig configures the identity-in-prompt hygiene screen
+// (work item aff26600): session-identity strings disclosed in prompt
+// content are cataloged, screened on the output surfaces, and stripped
+// from engine summaries, so identity cannot serve as an exfil correlation
+// key (default off).
+type IdentityScreenConfig struct {
+	// Enabled turns the screen on.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Action selects the response to a disclosure detected in output:
+	// "log" (default — metric + log only, output continues) or "strip"
+	// (replace the identity occurrence with an [identity redacted]
+	// placeholder).
+	Action string `json:"action,omitempty"`
+}
+
+// IdentityScreen actions.
+const (
+	// IdentityActionLog records the detection without altering output.
+	IdentityActionLog = "log"
+	// IdentityActionStrip replaces the identity occurrence with a
+	// placeholder in the output surface.
+	IdentityActionStrip = "strip"
+)
+
+// EffectiveEnabled reports whether the screen is on (nil-safe; default
+// OFF).
+func (c *IdentityScreenConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
+}
+
+// EffectiveAction resolves the configured action, defaulting to log.
+func (c *IdentityScreenConfig) EffectiveAction() string {
+	if c == nil || c.Action == "" {
+		return IdentityActionLog
+	}
+	if c.Action == IdentityActionStrip {
+		return IdentityActionStrip
+	}
+	return IdentityActionLog
+}
+
 // ExfilGuardConfig configures deterministic output-side egress control:
 // URL policy applied to model-produced markdown links/images and bare
 // URLs on the response path (default off).
@@ -401,6 +448,13 @@ type SpotlightConfig struct {
 	// HistoryEnabled envelopes incoming role:"tool" messages in request
 	// history. Defaults to the Enabled value when unset.
 	HistoryEnabled *bool `json:"history_enabled,omitempty"`
+	// Skills envelopes SKILL.md-class instruction blocks (skill tags,
+	// skill frontmatter, fenced skill definitions) found in MESSAGE
+	// content as untrusted data (work item 901e40cb): skill surfaces are a
+	// supply-chain hole upstream clients never closed (#19195/#19123).
+	// Default OFF — the opt-in posture matches the spotlight (envelope
+	// bytes invalidate provider prompt caches).
+	Skills *bool `json:"skills,omitempty"`
 	// MaxToolResultBytes caps Nenya-managed MCP tool results before
 	// enveloping (0 applies DefaultMaxToolResultBytes).
 	MaxToolResultBytes int `json:"max_tool_result_bytes,omitempty"`
@@ -917,6 +971,15 @@ type Provider struct {
 // response_header_timeout_seconds nor timeout_seconds is configured.
 const DefaultResponseHeaderTimeoutSeconds = 30
 
+// DefaultReasoningHeaderWaitSeconds is the transport-level time-to-first-byte
+// bound for dispatches to reasoning-capable models (Gateway Hardening II,
+// opencode #67243 analog): reasoning providers legitimately sit silent for
+// minutes before the first response byte, so the fleet's 30s header wait
+// cannot govern them. Applied to chat/responses/embeddings-class targets
+// whose model carries a reasoning capability signal, unless the provider
+// declares an explicit response_header_timeout_seconds or timeout_seconds.
+const DefaultReasoningHeaderWaitSeconds = 600
+
 // DefaultIdleConnTimeoutSeconds is the default transport-level idle
 // keep-alive pool timeout (NENYA-47). 90s is deliberately conservative:
 // it sits below every known provider horizon (Google Frontend ~240s),
@@ -1307,6 +1370,12 @@ type GovernanceConfig struct {
 	// dispatch, response text restored. See PseudonymConfig.
 	Pseudonym *PseudonymConfig `json:"pseudonym,omitempty"`
 	Canary    *CanaryConfig    `json:"canary,omitempty"`
+	// IdentityScreen configures the identity-in-prompt hygiene screen
+	// (work item aff26600, default disabled): session-identity strings
+	// disclosed in prompt content are cataloged, screened on output
+	// surfaces, and stripped from engine summaries. See
+	// IdentityScreenConfig.
+	IdentityScreen *IdentityScreenConfig `json:"identity_screen,omitempty"`
 	// Judgments configures advisory typed-judgment sites. Contracts
 	// (system prompt, verdict enum) are code-owned; each entry selects
 	// the engine and tunes budgets. Entries without consumers are
@@ -1346,8 +1415,17 @@ type GovernanceConfig struct {
 	DispatchVerify  *DispatchVerifyConfig  `json:"dispatch_verify,omitempty"`
 	RequestFrame    *RequestFrameConfig    `json:"request_frame,omitempty"`
 	PackageAdvisory *PackageAdvisoryConfig `json:"package_advisory,omitempty"`
-	RatelimitMaxRPM *int                   `json:"ratelimit_max_rpm,omitempty"`
-	RatelimitMaxTPM *int                   `json:"ratelimit_max_tpm,omitempty"`
+	// SummaryValidation validates locally generated summary output (bouncer,
+	// window compaction, context-limit retry) for structural
+	// shape/termination/truncation before it may replace conversation
+	// history (Gateway Hardening II 06d4cf8a): a malformed summary is
+	// retried a bounded number of times and then fails closed at the call
+	// site (bouncer rejects/reports, window falls back to deterministic
+	// truncation, context-limit keeps the upstream error). Default ON with
+	// 2 attempts; the knob exists as a kill switch.
+	SummaryValidation *SummaryValidationConfig `json:"summary_validation,omitempty"`
+	RatelimitMaxRPM   *int                     `json:"ratelimit_max_rpm,omitempty"`
+	RatelimitMaxTPM   *int                     `json:"ratelimit_max_tpm,omitempty"`
 	// MaxConcurrentRequests is the global fallback cap on in-flight requests
 	// per provider+model when the provider config does not set its own limit
 	// (0 or omitted = unlimited).
@@ -1405,6 +1483,12 @@ type GovernanceConfig struct {
 	// a negative value disables the floor.
 	MinQuotaCooldownSeconds int   `json:"min_quota_cooldown_seconds,omitempty"`
 	AutoRetryOnContextLimit *bool `json:"auto_retry_on_context_limit,omitempty"`
+	// AutoRecoverMediaLimits (4b16e663): on a provider media-count /
+	// payload-too-large rejection, drop the oldest inline media and retry
+	// the same target before failing. Default ON — the ladder engages only
+	// where the request would otherwise fail, so healthy traffic pays
+	// nothing.
+	AutoRecoverMediaLimits *bool `json:"auto_recover_media_limits,omitempty"`
 	// TokenCalibration configures the cl100k drift-correction loop
 	// (NENYA-135): the gateway learns a per-model actual/estimated token
 	// ratio from real upstream usage payloads and applies it to
@@ -1425,6 +1509,13 @@ type GovernanceConfig struct {
 	// table; first match wins) and may drop parameters, clamp the
 	// reasoning effort floor, or relax forced tool_choice.
 	ParamCompat []ParamCompatRule `json:"param_compat,omitempty"`
+	// ToolSchemaCompat declares tool-schema dialect rules for targets
+	// whose executor rejects schemas that violate its dialect contract
+	// (4a01f289, the NENYA-179 lesson for schemas): the rewrite is a
+	// function of the (client shape, target executor) pair, so rules are
+	// matched by model-ID prefix and NEVER inferred from a client-format
+	// guess. Config-declared only — no built-in table.
+	ToolSchemaCompat []ToolSchemaCompatRule `json:"tool_schema_compat,omitempty"`
 	// AutoRetryOnParamReject enables the safety-net retry: when an
 	// upstream 400 rejects a known parameter by name, the gateway strips
 	// it and retries once (default false).
@@ -1443,6 +1534,17 @@ type GovernanceConfig struct {
 	BillingQualityScale    float64  `json:"billing_quality_scale,omitempty"`
 	MaxTransformedSSEBytes int      `json:"max_transformed_sse_bytes,omitempty"`
 	UpstreamTimeoutSeconds *int     `json:"upstream_timeout_seconds,omitempty"`
+	// ReasoningHeaderWaitSeconds is the transport-level time-to-first-byte
+	// bound (HTTP ResponseHeaderTimeout) for dispatches to reasoning-capable
+	// models (Gateway Hardening II): reasoning providers legitimately sit
+	// silent for minutes before the first response byte, which the fleet's
+	// 30s header wait cannot govern. Default 600; 0 disables the headroom
+	// (the fleet header timeout applies to reasoning targets too). Only
+	// consulted when the provider declares neither
+	// response_header_timeout_seconds nor timeout_seconds — explicit
+	// per-provider values always win. Capped at 86400 (24h) by the
+	// Effective method; negatives rejected by validation.
+	ReasoningHeaderWaitSeconds *int `json:"reasoning_header_wait_seconds,omitempty"`
 	// StreamIdleTimeoutSeconds is the stall detection timeout for SSE streams.
 	StreamIdleTimeoutSeconds *int `json:"stream_idle_timeout_seconds,omitempty"`
 	// StreamBootstrapMaxHoldSeconds is the optional TIME ceiling for stream
@@ -1662,6 +1764,14 @@ func (g *GovernanceConfig) AutoRetryOnContextLimitEnabled() bool {
 	return g.AutoRetryOnContextLimit != nil && *g.AutoRetryOnContextLimit
 }
 
+// MediaBudgetRecoveryEnabled reports whether the media-budget recovery
+// ladder (4b16e663) may drop the oldest inline media and retry on a
+// provider media-limit rejection. Default ON: the ladder engages only
+// where the request would otherwise fail, so healthy traffic pays nothing.
+func (g *GovernanceConfig) MediaBudgetRecoveryEnabled() bool {
+	return g.AutoRecoverMediaLimits == nil || *g.AutoRecoverMediaLimits
+}
+
 // ParamCompatRule declares parameter-compatibility sanitization for model
 // IDs matching ModelPrefix (NENYA-32): parameters new model generations
 // reject are dropped, the reasoning effort is clamped to a floor, and
@@ -1683,6 +1793,21 @@ type ParamCompatRule struct {
 	// JSON-decoded float is coerced to an integer, and the coercion is
 	// recorded (NENYA-179).
 	IntTypedParams []string `json:"int_typed_params,omitempty"`
+}
+
+// ToolSchemaCompatRule declares one tool-schema dialect requirement
+// (4a01f289). StrictOpenAI reshapes the target's tool schemas into OpenAI
+// strict-mode form (every object schema carries additionalProperties=false
+// and required names every declared property — optional properties become
+// required, the strict-mode contract). OpenAI-shaped tool declarations are
+// reshaped only when the tool itself declares strict:true; the flag-less
+// Anthropic shape (input_schema) is reshaped whenever the rule matches,
+// because the operator's target declaration is the only evidence there is.
+type ToolSchemaCompatRule struct {
+	ModelPrefix string `json:"model_prefix"`
+	// StrictOpenAI enforces the OpenAI strict-mode schema contract on the
+	// matching target's tool schemas.
+	StrictOpenAI bool `json:"strict_openai,omitempty"`
 }
 
 // AutoRetryOnParamRejectEnabled reports whether the strip-and-retry
@@ -1727,6 +1852,26 @@ func (g *GovernanceConfig) EffectiveUpstreamTimeout() time.Duration {
 	}
 	if v > 86400 {
 		v = 86400
+	}
+	return time.Duration(v) * time.Second
+}
+
+// EffectiveReasoningHeaderWait returns the transport-level header-wait bound
+// for reasoning-capable targets (Gateway Hardening II): nil resolves to
+// DefaultReasoningHeaderWaitSeconds (600s); 0 and negative values resolve to
+// 0 (disabled — the fleet header timeout applies to reasoning targets too;
+// negatives are rejected by validation at boot, this is the defensive clamp);
+// values are capped at 86400 by the shared governance seconds cap.
+func (g *GovernanceConfig) EffectiveReasoningHeaderWait() time.Duration {
+	v := DefaultReasoningHeaderWaitSeconds
+	if g != nil && g.ReasoningHeaderWaitSeconds != nil {
+		v = *g.ReasoningHeaderWaitSeconds
+		if v <= 0 {
+			return 0
+		}
+	}
+	if v > maxGovernanceSecondsCap {
+		v = maxGovernanceSecondsCap
 	}
 	return time.Duration(v) * time.Second
 }
@@ -1874,9 +2019,10 @@ func (g *GovernanceConfig) StreamContinuationIncludeReasoning() bool {
 
 // StreamContinuationSameModelOnly reports whether continuation is restricted
 // to the same target/model. Defaults to true when the section is absent or the
-// field is unset. Continuation currently only re-dispatches the same target
-// (cross-model fallback resume is unsupported), so an explicit false opts out
-// entirely.
+// field is unset. An explicit false opts INTO cross-target continuation
+// (345cedc3): the resume dispatches the next eligible failover candidate
+// (skipping wire formats that break the transformer carry-over) and falls
+// back to the same target when none exists.
 func (g *GovernanceConfig) StreamContinuationSameModelOnly() bool {
 	return g.StreamContinuation == nil ||
 		g.StreamContinuation.SameModelOnly == nil ||
@@ -2314,6 +2460,11 @@ type MCPServerConfig struct {
 	// result. Empty or whitespace-only = fall through the precedence
 	// chain (agent override > this > server-provided > neutral base).
 	Instructions string `json:"instructions,omitempty"`
+	// OAuth configures the upstream OAuth client for this server
+	// (b5288a01, part 1: the discovery/PKCE/DCR primitives and the
+	// sealed token store; part 2 wires the authorization flow onto the
+	// transports). Nil or disabled = plain header auth only.
+	OAuth *MCPOAuthConfig `json:"oauth,omitempty"`
 	// TrustInstructions opts the server's OWN initialize instructions out
 	// of the untrusted-content posture (NENYA-371): default false wraps
 	// them in the spotlight envelope (or drops them when spotlight is
@@ -2322,6 +2473,40 @@ type MCPServerConfig struct {
 	// control: it is remote-controlled input to every request's system
 	// prompt.
 	TrustInstructions *bool `json:"trust_instructions,omitempty"`
+}
+
+// MCPOAuthConfig configures the upstream OAuth client for one MCP
+// server (b5288a01, part 1: discovery/PKCE/DCR primitives and the
+// sealed token store; part 2 wires the authorization flow onto the
+// transports).
+type MCPOAuthConfig struct {
+	// Enabled arms the OAuth client for this server.
+	Enabled bool `json:"enabled,omitempty"`
+	// ClientID is a PRE-REGISTERED client (skipping dynamic
+	// registration). Empty = the gateway registers dynamically at the
+	// authorization server's registration endpoint.
+	ClientID string `json:"client_id,omitempty"`
+	// ClientSecret is the pre-registered client's secret, as a secret
+	// reference (env:/file:). Requires ClientID; dynamic registration
+	// takes the server's secret directly from the registration
+	// response.
+	ClientSecret string `json:"client_secret,omitempty"`
+	// Scopes requested at authorization. Empty = fall back to the
+	// authorization server's scopes_supported.
+	Scopes []string `json:"scopes,omitempty"`
+	// RedirectURI is the loopback redirect the authorization code lands
+	// on (required; part 2 binds the listener).
+	RedirectURI string `json:"redirect_uri,omitempty"`
+	// TokenStorePath is the sealed store file (created on first save;
+	// atomic writes at mode 0600).
+	TokenStorePath string `json:"token_store_path,omitempty"`
+	// SealKey is the store's seal key as a secret REFERENCE (env:/file:)
+	// resolving to >= 32 bytes. Never an inline value: an inline key
+	// would sit in the config file beside the tokens it seals.
+	// PART-2 TRACKING: the reference is load-time-validated in part 1;
+	// resolution (bounded, fail-closed, reload-continuous) lands with
+	// the flow wiring.
+	SealKey string `json:"seal_key,omitempty"`
 }
 
 // MCPGuardConfig controls the Nenya-managed MCP tool-call argument

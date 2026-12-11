@@ -511,6 +511,13 @@ func buildInterceptorChain(gw *gateway.NenyaGateway, cfg *config.Config, logger 
 		chain.Register(spotlight)
 	}
 
+	// 901e40cb: skill-shaped instruction blocks (repo/MCP skill surfaces)
+	// envelop as untrusted data — the supply-chain hole upstream clients
+	// never closed. Registered only when a surface could apply.
+	if skills := pipeline.NewSkillInterceptor(cfg.Governance.Spotlight, cfg.Agents, gw.Metrics, logger); skills.RegistrationRequired() {
+		chain.Register(skills)
+	}
+
 	gates.tfidfRerank = nil
 	if cfg.Context.TFIDFQuerySource != "" {
 		gates.tfidfRerank = buildTfidfRerankGate(cfg, gw, logger)

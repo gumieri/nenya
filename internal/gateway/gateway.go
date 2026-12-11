@@ -74,6 +74,15 @@ type NenyaGateway struct {
 	// non-default response-header timeout (transport-level TTFB bound).
 	// Populated in New; providers absent here share Client via ClientFor.
 	ProviderClients map[string]*http.Client
+	// ReasoningClient carries the reasoning-class header-wait headroom
+	// (Gateway Hardening II): a base-transport clone whose
+	// ResponseHeaderTimeout is governance.reasoning_header_wait_seconds
+	// (default 600s) instead of the fleet 30s, selected by ClientForTarget
+	// for reasoning-capable models when the provider declares no explicit
+	// transport overrides. Nil when the knob is 0 (headroom disabled).
+	// Ollama-format providers dispatch via OllamaClient and are outside
+	// the knob (use their timeout_seconds).
+	ReasoningClient *http.Client
 	Secrets         *config.SecretsConfig
 	Providers       map[string]*config.Provider
 	RateLimiter     *infra.RateLimiter
@@ -215,6 +224,18 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	}
 	secureClient, ollamaClient, baseTransport := createHTTPClients(cfg, global, logger)
 
+	// Reasoning-class header-wait headroom (Gateway Hardening II): a
+	// base-transport clone whose ResponseHeaderTimeout carries the
+	// reasoning default (600s). Post-header behavior is identical —
+	// streaming contexts stay unbounded (stall reader governs) and
+	// non-streaming contexts keep the provider/governance deadline.
+	var reasoningClient *http.Client
+	if wait := cfg.Governance.EffectiveReasoningHeaderWait(); wait > 0 {
+		rt := baseTransport.Clone()
+		rt.ResponseHeaderTimeout = wait
+		reasoningClient = &http.Client{Transport: rt}
+	}
+
 	timeout := cfg.Governance.EffectiveUpstreamTimeout()
 	if timeout == 0 {
 		idle := cfg.Governance.EffectiveStreamIdleTimeout()
@@ -277,7 +298,7 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	entropyFilter := createEntropyFilter(cfg, logger)
 	pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker := buildPseudonymState(cfg)
 
-	gw := buildGateway(cfg, secrets, secureClient, ollamaClient, providers,
+	gw := buildGateway(cfg, secrets, secureClient, reasoningClient, ollamaClient, providers,
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
 		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
@@ -430,19 +451,26 @@ func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	}
 }
 
-// EvictIdleConnections drops the named provider's pooled idle connections.
-// Called on quota exhaustion (429-class failures): an exhausted account's
-// pooled connections are dead weight and providers frequently RST them at
-// their keep-alive horizons anyway (NENYA-47). Safe to call on the shared
-// base client — idle connections are cheap to re-establish. CloseIdleConnections
+// EvictIdleConnections drops the named provider's pooled idle connections
+// and the fleet-wide reasoning-class pool (ReasoningClient serves every
+// provider without a dedicated client, so an exhausted provider's
+// reasoning-class idle connections must evict with the rest). Called on
+// quota exhaustion (429-class failures): an exhausted account's pooled
+// connections are dead weight and providers frequently RST them at their
+// keep-alive horizons anyway (NENYA-47). Safe to call on the shared base
+// client — idle connections are cheap to re-establish. CloseIdleConnections
 // is invoked without the gateway lock held (the caller must not hold locks
 // that the transport's connection cleanup could interact with).
 func (g *NenyaGateway) EvictIdleConnections(providerName string) {
-	client := g.ClientFor(providerName)
-	if client == nil {
-		return
+	if client := g.ClientFor(providerName); client != nil {
+		client.CloseIdleConnections()
 	}
-	client.CloseIdleConnections()
+	// The reasoning-class client shares the fleet transport's pool
+	// semantics but is a distinct instance — an exhausted provider's
+	// reasoning-class idle connections must evict with the rest.
+	if g.ReasoningClient != nil {
+		g.ReasoningClient.CloseIdleConnections()
+	}
 }
 
 // ClientFor returns the HTTP client for dispatching requests to the named
@@ -463,6 +491,72 @@ func (g *NenyaGateway) ClientFor(providerName string) *http.Client {
 		return g.OllamaClient
 	}
 	return g.Client
+}
+
+// ClientForTarget resolves the HTTP client for dispatching to an upstream
+// target, applying the reasoning-class header-wait headroom (Gateway
+// Hardening II): when the target's model carries a reasoning capability
+// signal (dynamic catalog metadata, then the static registry's thinking
+// config with NENYA-146 case-folding, then InferCapabilities' model-ID
+// rules) and the provider has no dedicated
+// client, the dispatch rides ReasoningClient, whose ResponseHeaderTimeout
+// defaults to 600s (governance.reasoning_header_wait_seconds) instead of the
+// fleet's 30s. Reasoning models legitimately sit silent for minutes before
+// the first byte; the fleet wait cannot govern them. Post-header behavior is
+// unchanged: streaming contexts stay unbounded (the stall reader governs)
+// and non-streaming contexts keep their provider/governance deadline.
+// Dedicated per-provider clients always win — an explicit operator value is
+// never silently overridden by a model-class default. Dedicated clients
+// arise from ANY explicit transport override (response_header_timeout_seconds,
+// timeout_seconds, idle_conn_timeout_seconds, ca_bundle, proxy_url — see
+// buildProviderClients), so such providers keep their operator value even
+// for reasoning models. Ollama-format providers dispatch via the ollama
+// transport and are likewise outside the knob — use
+// providers.<name>.timeout_seconds there.
+func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Client {
+	client := g.ClientFor(target.Provider)
+	if client != g.Client {
+		return client
+	}
+	if g.ReasoningClient != nil && g.reasoningCapable(target.Model) {
+		return g.ReasoningClient
+	}
+	return g.Client
+}
+
+// ClientForModel is the (provider, model) convenience form of ClientForTarget
+// for dispatch sites that carry no UpstreamTarget (responses dispatch and the
+// chat round-trip). The engine chain is NOT wired here yet:
+// pipeline.ClientResolver remains provider-only, so bouncer/judgment/
+// summarization engine calls keep the fleet client (tracked as a follow-up
+// work item).
+func (g *NenyaGateway) ClientForModel(providerName, model string) *http.Client {
+	return g.ClientForTarget(routing.UpstreamTarget{Provider: providerName, Model: model})
+}
+
+// reasoningCapable reports whether the model carries a reasoning capability
+// signal, mirroring the routing resolvers' cascade: the dynamic discovery
+// catalog's metadata first; the static registry's thinking config second
+// (case-folded key unless the ID is opaque — NENYA-146); InferCapabilities'
+// model-ID rules last (a registry hit without thinking does not end the
+// cascade — an ID-rule reasoning model still qualifies).
+func (g *NenyaGateway) reasoningCapable(model string) bool {
+	if g.ModelCatalog != nil {
+		if dm, ok := g.ModelCatalog.Lookup(model); ok && dm.Metadata != nil {
+			return dm.Metadata.SupportsReasoning
+		}
+	}
+	registryKey := model
+	if !util.OpaqueModelID(model) {
+		registryKey = strings.ToLower(model)
+	}
+	if entry, ok := config.ModelRegistry[registryKey]; ok && entry.Thinking.HasThinking() {
+		return true
+	}
+	if meta := discovery.InferCapabilities(model); meta != nil {
+		return meta.SupportsReasoning
+	}
+	return false
 }
 
 // discoveryDeps groups the collaborators performModelDiscovery needs for
@@ -663,7 +757,7 @@ func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[strin
 	return table, salt, restore, cloaker
 }
 
-func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string, pseudonymCloaker *pipeline.StemCloaker) *NenyaGateway {
+func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, reasoningClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string, pseudonymCloaker *pipeline.StemCloaker) *NenyaGateway {
 	var rpm, tpm int
 	if cfg.Governance.RatelimitMaxRPM != nil {
 		rpm = *cfg.Governance.RatelimitMaxRPM
@@ -688,6 +782,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	gw := &NenyaGateway{
 		Config:              cfg,
 		Client:              secureClient,
+		ReasoningClient:     reasoningClient,
 		OllamaClient:        ollamaClient,
 		Secrets:             secrets,
 		Providers:           providers,
@@ -1529,6 +1624,12 @@ const (
 	MCPServerStatusOK          = "ok"
 	MCPServerStatusDiscovering = "discovering"
 	MCPServerStatusFailed      = "failed"
+	// MCPServerStatusStale marks a server whose transport broke mid-session
+	// but whose last-known catalog is still being SERVED (c255b375): the
+	// surface stays alive, the next tool call lazily reconnects, and the
+	// state is visible in /statsz instead of the server silently dropping
+	// out of the injected set.
+	MCPServerStatusStale = "stale"
 )
 
 // MCPServerStatusEntry is the last discovery outcome for one configured MCP
@@ -1536,8 +1637,16 @@ const (
 type MCPServerStatusEntry struct {
 	Status    string `json:"status"`
 	LastError string `json:"last_error,omitempty"`
-	// Since is when the status was set (RFC3339 in /statsz).
+	// Since is when the status was set (RFC3339 in /statsz). For the stale
+	// mark it is the FIRST stale observation: the transition-only write
+	// keeps it while the mark repeats (c255b375).
 	Since time.Time `json:"since"`
+	// RecoveryGen carries the client's session-recovery counter observed at
+	// stale-mark time (c255b375 round 2): the stale→ok recovery transition
+	// fires only when the live generation EXCEEDS it — a keepalive-ping
+	// readiness flip without a real reconnect must not re-mask a genuinely
+	// stale catalog as ok.
+	RecoveryGen uint64 `json:"recovery_gen,omitempty"`
 }
 
 // SetMCPServerStatus records the outcome of one discovery attempt. Nil-safe.
@@ -1546,7 +1655,7 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 		return
 	}
 	switch status {
-	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed:
+	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed, MCPServerStatusStale:
 	default:
 		return
 	}
@@ -1559,7 +1668,60 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 	if g.mcpStatus == nil {
 		g.mcpStatus = make(map[string]MCPServerStatusEntry)
 	}
+	// c255b375: transition-only — a same-status re-record (the per-request
+	// stale mark, or repeated discovery failures) keeps the original Since
+	// (the FIRST observation of the state — "failing since T"), refreshing
+	// only the error detail (the LATEST error). Operators reading since
+	// should not take it as the latest failure time.
+	if existing, ok := g.mcpStatus[server]; ok && existing.Status == status {
+		if lastErr != nil {
+			existing.LastError = lastErr.Error()
+			g.mcpStatus[server] = existing
+		}
+		return
+	}
 	g.mcpStatus[server] = entry
+}
+
+// MCPServerStatus returns one server's status entry (nil-safe; the bool
+// reports whether any status was recorded). The targeted accessor exists
+// because the stale-mark transition reads one entry per request — the
+// snapshot's full-map copy would be O(servers) per request.
+func (g *NenyaGateway) MCPServerStatus(server string) (MCPServerStatusEntry, bool) {
+	if g == nil {
+		return MCPServerStatusEntry{}, false
+	}
+	g.mcpStatusMu.RLock()
+	defer g.mcpStatusMu.RUnlock()
+	entry, ok := g.mcpStatus[server]
+	return entry, ok
+}
+
+// MarkMCPServerStale records (or refreshes) the stale mark with the client's
+// session-recovery generation observed at mark time, so the stale→ok
+// recovery transition can require a REAL reconnect (a generation bump) — a
+// keepalive-ping readiness flip without recovery must not re-mask a stale
+// catalog (c255b375 round 2). Repeating the mark keeps Since (the
+// transition-only rule) and refreshes the observed generation. Nil-safe.
+func (g *NenyaGateway) MarkMCPServerStale(server string, recoveryGen uint64) {
+	if g == nil {
+		return
+	}
+	g.mcpStatusMu.Lock()
+	defer g.mcpStatusMu.Unlock()
+	if g.mcpStatus == nil {
+		g.mcpStatus = make(map[string]MCPServerStatusEntry)
+	}
+	if existing, ok := g.mcpStatus[server]; ok && existing.Status == MCPServerStatusStale {
+		existing.RecoveryGen = recoveryGen
+		g.mcpStatus[server] = existing
+		return
+	}
+	g.mcpStatus[server] = MCPServerStatusEntry{
+		Status:      MCPServerStatusStale,
+		Since:       time.Now(),
+		RecoveryGen: recoveryGen,
+	}
 }
 
 // MCPServerStatusSnapshot returns the per-server discovery outcomes (nil-safe;
@@ -1768,6 +1930,17 @@ func (g *NenyaGateway) buildMCPToolIndex(ctx context.Context, logger *slog.Logge
 			}
 			// NENYA-152: a dead server stays skipped, but the failure is
 			// visible (WARN + /statsz status + counter), never silent.
+			// c255b375: a 404/410 handshake is a PROVABLY removed endpoint —
+			// hard-drop it (fail selection closed) instead of the plain
+			// skip a merely-down server gets.
+			if errors.Is(err, mcp.ErrServerGone) || client.Gone() {
+				logger.Error("MCP endpoint removed (404/410); hard-dropping the server",
+					"server", name, "err", err)
+				g.MarkMCPUnavailable(name, "endpoint removed (404/410)")
+				g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+				g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+				continue
+			}
 			logger.Warn("MCP server unreachable, skipping tool discovery",
 				"server", name, "err", err)
 			g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
@@ -1779,6 +1952,14 @@ func (g *NenyaGateway) buildMCPToolIndex(ctx context.Context, logger *slog.Logge
 		tools, err := client.RefreshTools(toolsCtx)
 		cancel()
 		if err != nil {
+			if errors.Is(err, mcp.ErrServerGone) || client.Gone() {
+				logger.Error("MCP endpoint removed (404/410); hard-dropping the server",
+					"server", name, "err", err)
+				g.MarkMCPUnavailable(name, "endpoint removed (404/410)")
+				g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+				g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+				continue
+			}
 			logger.Warn("MCP tool list refresh failed",
 				"server", name, "err", err)
 			g.SetMCPServerStatus(name, MCPServerStatusFailed, err)

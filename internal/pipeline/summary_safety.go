@@ -347,6 +347,14 @@ func firstWord(text string) string {
 // isSectionBodyLine reports whether a line belongs to a section's body: a list
 // item, an indented continuation, or a blank separator inside the list.
 func isSectionBodyLine(line string) bool {
+	// A fence line is never section body: an INDENTED fence matches
+	// isIndentedLine, and sweeping it out of an imperative section can
+	// unbalance the surviving fences (06d4cf8a round 2) — the sweep stops
+	// at the fence and the rest of the section survives (the envelope is
+	// the defense for what leaks).
+	if isFenceLine(line) {
+		return false
+	}
 	return listItemRe.MatchString(line) || isIndentedLine(line) || strings.TrimSpace(line) == ""
 }
 

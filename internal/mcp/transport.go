@@ -29,6 +29,12 @@ var (
 	// closed on it: a server the operator declared credentialed must not
 	// silently degrade into a tool-less request (NENYA-183).
 	ErrAuthRejected = errors.New("MCP server rejected the configured credential")
+	// ErrServerGone classifies a 404/410 that proves the endpoint is
+	// removed: a 410 in any state, or a 404 on the legacy SSE handshake
+	// (which has no session semantics — the URL is neither a streamable nor
+	// a legacy endpoint). Callers hard-drop the server instead of serving a
+	// stale catalog forever (c255b375).
+	ErrServerGone = errors.New("MCP endpoint removed (404/410)")
 	// ErrTransportClosed is returned when the transport has been closed.
 	ErrTransportClosed = errors.New("mcp transport: closed")
 	// ErrTransportNotReady is returned when no live SSE stream is available.
@@ -117,6 +123,18 @@ type sseEvent struct {
 func classifyConnectStatus(status int) error {
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return fmt.Errorf("%w: status %d", ErrAuthRejected, status)
+	}
+	if status == http.StatusNotFound || status == http.StatusGone {
+		// The legacy SSE handshake has no session semantics: a 404 here
+		// means the URL is neither a streamable nor a legacy endpoint —
+		// the endpoint is removed (c255b375). Evidence strength varies by
+		// negotiation: on TransportAuto the URL already failed the
+		// streamable probe, so a 404/410 here is conclusive; on an
+		// explicitly `transport: "sse"` client the 404 is first-probe
+		// evidence and a transient routing flap latches the gone mark
+		// until reload (the same permanent bias as the 401/403 latch
+		// above).
+		return fmt.Errorf("%w: status %d", ErrServerGone, status)
 	}
 	return fmt.Errorf("SSE connection returned status %d", status)
 }
@@ -593,6 +611,20 @@ func (t *HTTPTransport) sendHTTPPost(ctx context.Context, endpoint string, reqBy
 			// the server unavailable and fail closed on later requests. It is
 			// wrapped as permanent so the retry helper does not re-send the
 			// refused credential (§8: 4xx is never retried).
+			_ = resp.Body.Close()
+			return nil, &util.PermanentError{Err: classifyConnectStatus(resp.StatusCode)}
+		}
+		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+			// c255b375: a removal status on the negotiated POST endpoint is
+			// classified like the handshake (same evidence caveat: strongest
+			// on TransportAuto, where the URL already failed the streamable
+			// probe). SCOPE: this classification is consumed at DISCOVERY —
+			// a Connect/handshake 404/410 latches the client's gone mark. A
+			// handshake-alive/POST-removed endpoint does NOT latch it at
+			// runtime: the replay path surfaces the error as a failed tool
+			// call, and the markGoneIfRemoved sites see only reinitialize/
+			// handshake errors (round 2: honest comment for the observed
+			// classification boundary).
 			_ = resp.Body.Close()
 			return nil, &util.PermanentError{Err: classifyConnectStatus(resp.StatusCode)}
 		}

@@ -104,16 +104,20 @@ func recordNonStreamingUsage(ctx context.Context, gw *gateway.NenyaGateway, targ
 
 	// prompt_tokens is the calibration loop's ground truth (NENYA-135).
 	gw.Calibration.RecordActual(target.Model, inputTokens)
-	// NENYA-190: observe the pair's cache warmth (input is the TOTAL,
-	// NENYA-167). A BYOK dispatch is served from the caller's own upstream
-	// account (NENYA-195 stand-down): its cache hits must not pollute the
-	// shared-account warmth signal the reorder tie-break consumes.
+	// NENYA-190 + Gateway Hardening II: observe the pair's cache warmth
+	// (input is the TOTAL, NENYA-167), threading the per-TTL cache-write
+	// breakdown so a live 1h prefix keeps the pair warm past the fleet
+	// 10-minute window. A BYOK dispatch is served from the caller's own
+	// upstream account (NENYA-195 stand-down): its cache hits must not
+	// pollute the shared-account warmth signal the reorder tie-break
+	// consumes.
 	if gw.CacheState != nil && !target.BYOK {
-		gw.CacheState.Record(target.Model, target.Provider, cacheHitTokens, inputTokens)
+		gw.CacheState.RecordWarmth(target.Model, target.Provider, cacheHitTokens, inputTokens,
+			stream.CacheWriteTTLSeconds(totals.CacheCreation5m, totals.CacheCreation1h))
 	}
 	recordNonStreamingStats(gw, target.Model, outputTokens, cacheHitTokens, cacheMissTokens, cacheCreationTokens, reasoningTokens)
 	recordNonStreamingMetrics(gw, target, agentName, outputTokens, cacheHitTokens, cacheMissTokens, cacheCreationTokens, reasoningTokens)
-	recordCostAndBilling(ctx, gw, target, servedModel, inputTokens, cacheHitTokens, cacheCreationTokens, outputTokens)
+	recordCostAndBilling(ctx, gw, target, servedModel, inputTokens, cacheHitTokens, totals.CacheCreation, totals.CacheCreation1h, outputTokens)
 }
 
 // pricingUsage builds the cost-model usage for a completed request. The
@@ -121,13 +125,17 @@ func recordNonStreamingUsage(ctx context.Context, gw *gateway.NenyaGateway, targ
 // cached reads; the cache-hit counter is the cached subset — the Anthropic
 // streaming transformer normalizes to it, and recordNonStreamingUsage maps
 // native Anthropic cache reads into it), and the peak flag comes from the
-// provider's peak window at the recording instant.
-func pricingUsage(gw *gateway.NenyaGateway, target routing.UpstreamTarget, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens int, at time.Time) discovery.PricingUsage {
+// provider's peak window at the recording instant. cacheWriteTokens and
+// cacheWrite1hTokens are the DISJOINT per-TTL write subsets (the 5m subset
+// and the 1h subset of the same write total — the cost model bills them as
+// disjoint, so the caller subtracts the 1h subset from the total).
+func pricingUsage(gw *gateway.NenyaGateway, target routing.UpstreamTarget, inputTokens, cachedInputTokens, cacheWriteTokens, cacheWrite1hTokens, outputTokens int, at time.Time) discovery.PricingUsage {
 	u := discovery.PricingUsage{
-		Input:           int64(inputTokens),
-		CachedInput:     int64(cachedInputTokens),
-		CacheWriteInput: int64(cacheWriteTokens),
-		Output:          int64(outputTokens),
+		Input:             int64(inputTokens),
+		CachedInput:       int64(cachedInputTokens),
+		CacheWriteInput:   int64(cacheWriteTokens),
+		CacheWrite1hInput: int64(cacheWrite1hTokens),
+		Output:            int64(outputTokens),
 	}
 	u.Peak = gw.Providers[target.Provider].IsPeakAt(at)
 	return u
@@ -220,11 +228,13 @@ func lookupPricing(gw *gateway.NenyaGateway, model string) *discovery.PricingEnt
 // one billable upstream request (NENYA-193). servedModel is the model the
 // upstream response reported ("" when unknown): a different value attributes
 // cost to the served model and reports the substitution (NENYA-173).
-func recordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, servedModel string, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens int) {
+func recordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, servedModel string, inputTokens, cachedInputTokens, cacheWriteTokens, cacheWrite1hTokens, outputTokens int) {
 	// Report the substitution even when the usage object is empty: the
 	// response model is a property of the dispatch, not of its usage.
 	reportModelSubstitution(gw, target, servedModel)
-	if inputTokens <= 0 && outputTokens <= 0 && cachedInputTokens <= 0 && cacheWriteTokens <= 0 {
+	if inputTokens <= 0 && outputTokens <= 0 && cachedInputTokens <= 0 && cacheWriteTokens <= 0 && cacheWrite1hTokens <= 0 {
+		// A 1h-only shape (pathological: no flat write, no input) must
+		// still claim the billing request, not vanish (47a3eff0 round 1).
 		return
 	}
 	cost := 0.0
@@ -234,7 +244,7 @@ func recordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target 
 		costModel, pricing = attributeModel(gw, target, servedModel)
 	}
 	if pricing != nil && gw.CostTracker != nil {
-		u := pricingUsage(gw, target, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, time.Now())
+		u := pricingUsage(gw, target, inputTokens, cachedInputTokens, cacheWriteTokens-cacheWrite1hTokens, cacheWrite1hTokens, outputTokens, time.Now())
 		cost = pricing.CalculateCost(u)
 		gw.Metrics.RecordCostWindow(costModel, windowLabel(u.Peak), cost)
 		if cachedInputTokens > 0 {

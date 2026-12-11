@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/stream"
+	"github.com/nenya/internal/util"
 )
 
 // NENYA-346 (Module A Phase 030): the /v1/responses passthrough gains the
@@ -123,6 +125,65 @@ func mergeInstructionsMarker(fields map[string]json.RawMessage, marker string) (
 // guarded pipeline when the responses pipeline is enabled (default ON;
 // governance.responses_pipeline.enabled=false restores the raw passthrough
 // copy — the kill switch).
+// dispatchResponsesAttempt performs one /v1/responses upstream attempt:
+// build + dispatch, reject 5xx for the retry budget, and — Gateway
+// Hardening II (e0b02d44) — hold a 200 SSE body at the head before it can
+// reach the relay, so an error payload at the stream head fails the attempt
+// (charging the guilty provider) instead of committing a poisoned 200.
+func (p *Proxy) dispatchResponsesAttempt(gw *gateway.NenyaGateway, ctx context.Context, r *http.Request, targetURL string, bodyBytes []byte, provider *config.Provider, responsesModel string) (*http.Response, error) {
+	// Gateway Hardening II (round 4): the admitted slot resolves on EVERY
+	// exit — an unresolved half-open slot would wedge the circuit.
+	probe, gated := admitCB(gw, headAwaitCBKey("responses", provider.Name))
+	if gated {
+		// The head-await charges opened this circuit: true fail-fast (the
+		// PermanentError skips the retry backoff — no budget burn against
+		// an open circuit).
+		return nil, &util.PermanentError{Err: fmt.Errorf("circuit open for responses:%s", provider.Name)}
+	}
+	req, _, reqErr := p.buildUpstreamRequest(gw, ctx, r.Method, targetURL, bodyBytes, provider.Name, responsesModel, "", "", r.Header)
+	if reqErr != nil {
+		probe.neutral() // our own failure, not the provider's
+		return nil, reqErr
+	}
+	if len(bodyBytes) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	httpResp, fetchErr := gw.ClientForModel(provider.Name, responsesModel).Do(req)
+	if fetchErr != nil {
+		probe.failure()
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
+		return nil, fetchErr
+	}
+	if httpResp.StatusCode >= 500 {
+		probe.failure()
+		_ = httpResp.Body.Close()
+		return nil, fmt.Errorf("upstream error: %d", httpResp.StatusCode)
+	}
+	if httpResp.StatusCode != http.StatusOK || !isResponsesEventStream(httpResp) {
+		// A non-SSE body completes this attempt: 2xx is a healthy upstream
+		// answer (the buffered relay handles it); anything else (4xx etc.)
+		// is not a provider fault — release without a charge.
+		if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
+			probe.success()
+		} else {
+			probe.neutral()
+		}
+		return httpResp, nil
+	}
+	// Gateway Hardening II (e0b02d44): a 200 SSE body is held at the head
+	// before it can reach the relay — an error payload at the stream head
+	// fails the attempt here (charging the guilty provider) instead of
+	// committing a poisoned 200 to the client. The slot resolves by the
+	// await's verdict.
+	if headErr := p.awaitResponsesStreamHead(gw, ctx, httpResp, responsesModel, provider.Name, probe); headErr != nil {
+		return nil, headErr
+	}
+	return httpResp, nil
+}
+
 func (p *Proxy) relayResponsesUpstream(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, resp *http.Response, providerName, model, agentName string, canary pipeline.CanarResult, logger *slog.Logger) {
 	if gw.Config.Governance.EffectiveResponsesPipelineEnabled() {
 		p.relayResponsesGuarded(gw, w, r, resp, providerName, model, agentName, canary, logger)

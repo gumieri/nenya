@@ -272,6 +272,13 @@ func (t *StreamableTransport) receive(ctx context.Context, httpResp *http.Respon
 	defer func() { _ = httpResp.Body.Close() }()
 
 	switch {
+	case httpResp.StatusCode == http.StatusGone:
+		// 410 is the unambiguous removal status in every session state
+		// (c255b375): the endpoint is provably gone — recovery must not
+		// retry it forever.
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
+		return nil, fmt.Errorf("%w (HTTP %d)", ErrServerGone, httpResp.StatusCode)
+
 	case httpResp.StatusCode == http.StatusNotFound || httpResp.StatusCode == http.StatusMethodNotAllowed:
 		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
 		if t.sessionID() == "" {

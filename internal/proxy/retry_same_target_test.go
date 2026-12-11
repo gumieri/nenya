@@ -236,8 +236,8 @@ func TestHandleBufferedAction_RetryableSignal(t *testing.T) {
 	if result != nil {
 		t.Fatalf("expected no buffered result on error, got %v", result)
 	}
-	if outcome.Step != bufferedStepRetry {
-		t.Fatalf("expected bufferedStepRetry for a retryable 5xx, got %v", outcome.Step)
+	if outcome.Step != mcpproxy.BufferedStepRetry {
+		t.Fatalf("expected BufferedStepRetry for a retryable 5xx, got %v", outcome.Step)
 	}
 }
 

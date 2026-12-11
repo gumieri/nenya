@@ -305,3 +305,135 @@ func TestBouncerInterceptorFailClosedSkipPaths(t *testing.T) {
 		}
 	})
 }
+
+// Gateway Hardening II (work item 7db825aa, round 1): the trailing-system
+// guard covers the whole SYSTEM-CLASS set — a trim that drops the newest
+// oversized unit whole can leave a developer-role message LAST (it
+// relocates to the head on trim), and overwriting the developer
+// persona/guidance with the engine summary would corrupt it exactly like a
+// system prompt.
+func TestResolvePostTrimMessageRefusesTrailingSystemClass(t *testing.T) {
+	// The corruption shape: a trim that drops the newest oversized unit
+	// whole can leave a system-class message LAST — the guard must refuse
+	// to overwrite it.
+	payload := map[string]any{
+		"messages": []interface{}{
+			map[string]any{"role": "assistant", "content": "x"},
+			map[string]any{"role": "developer", "content": "developer persona"},
+		},
+	}
+	if _, _, ok := resolvePostTrimMessage(payload); ok {
+		t.Fatalf("a trailing developer persona must be refused (overwrite would corrupt it)")
+	}
+	payload2 := map[string]any{
+		"messages": []interface{}{
+			map[string]any{"role": "assistant", "content": "x"},
+			map[string]any{"role": "system", "content": "system persona"},
+		},
+	}
+	if _, _, ok := resolvePostTrimMessage(payload2); ok {
+		t.Fatalf("a trailing system persona must be refused")
+	}
+}
+
+// Gateway Hardening II (work item 7db825aa, round 2): the two bouncer
+// enforcement-gap shapes — a system-class persona tail is not a
+// summarization target, and an unavailable post-trim target must honor
+// fail-closed and REPORT the trim under fail-open.
+func TestBouncerSystemClassTailAndPostTrimRefusal(t *testing.T) {
+	newGW := func(failOpen bool) *gateway.NenyaGateway {
+		return &gateway.NenyaGateway{
+			Logger: slog.New(slog.DiscardHandler),
+			Config: config.Config{
+				Bouncer: config.BouncerConfig{FailOpen: config.PtrTo(failOpen)},
+			},
+		}
+	}
+
+	t.Run("system-class persona tail skips without overwrite", func(t *testing.T) {
+		// The persona EXCEEDS the hard limit so the guard-removed flow
+		// would run the trim → M2 refusal → Truncated/Reason set; the M1
+		// guard's bare skip (no trim markers) is therefore the UNIQUE
+		// observable of the branch this subtest pins.
+		payload := map[string]any{
+			"messages": []any{map[string]any{"role": "developer", "content": strings.Repeat("persona guidance ", 200)}},
+		}
+		req := &pipeline.InterceptRequest{
+			Payload:    payload,
+			Messages:   []map[string]any{{"role": "developer", "content": strings.Repeat("persona guidance ", 200)}},
+			SoftLimit:  10,
+			HardLimit:  10,
+			TokenCount: 4000,
+		}
+		gw := newGW(true)
+		b := NewBouncerInterceptor(gw, gw.Logger)
+		res, err := b.Process(context.Background(), req)
+		if err != nil {
+			t.Fatalf("system-class tail must skip (not reject): %v", err)
+		}
+		if !res.Skip {
+			t.Fatalf("expected a skip for a system-class tail: %+v", res)
+		}
+		// The M1 guard produces a BARE skip: the M2 refusal would carry
+		// Truncated/Reason (round 3: the mutation-observable signature).
+		if res.Truncated || res.Reason != "" {
+			t.Fatalf("the M1 guard must produce a bare skip (no trim markers): %+v", res)
+		}
+		if content := payload["messages"].([]any)[0].(map[string]any)["content"]; strings.Contains(content.(string), "Nenya Sanitized") {
+			t.Fatalf("the developer persona was overwritten by the engine summary")
+		}
+	})
+
+	t.Run("post-trim target unavailable honors fail-open/closed", func(t *testing.T) {
+		build := func() (*pipeline.InterceptRequest, map[string]any) {
+			// The only non-system unit is a TOOL EXCHANGE: dropped whole at
+			// the budget boundary (keptUnits empty) → the post-trim payload
+			// is the developer persona alone → no summarizable target.
+			// req.Messages carries the SAME oversized tail as the payload —
+			// trimBeforeEngine sizes the trim from the LAST message.
+			huge := strings.Repeat("huge tool output ", 400)
+			payload := map[string]any{
+				"messages": []any{
+					map[string]any{"role": "developer", "content": "developer persona"},
+					map[string]any{"role": "assistant", "content": "x", "tool_calls": []any{map[string]any{"id": "c1"}}},
+					map[string]any{"role": "tool", "content": huge},
+				},
+			}
+			req := &pipeline.InterceptRequest{
+				Payload:    payload,
+				Messages:   []map[string]any{{"role": "assistant", "content": "x"}, {"role": "tool", "content": huge}},
+				SoftLimit:  10,
+				HardLimit:  1, // force the pre-engine trim
+				TokenCount: 5000,
+			}
+			return req, payload
+		}
+
+		req, payload := build()
+		b := NewBouncerInterceptor(newGW(true), newGW(true).Logger)
+		res, err := b.Process(context.Background(), req)
+		if err != nil {
+			t.Fatalf("fail-open must not reject: %v", err)
+		}
+		if !res.Skip || !res.Truncated || res.Reason != "trim" {
+			t.Fatalf("fail-open skip must report the trim: %+v", res)
+		}
+		if msgs := payload["messages"].([]any); len(msgs) != 1 {
+			t.Fatalf("the trim should have dropped the assistant unit: %v", msgs)
+		}
+
+		req2, _ := build()
+		gw2 := newGW(false)
+		b2 := NewBouncerInterceptor(gw2, gw2.Logger)
+		_, err = b2.Process(context.Background(), req2)
+		var reject *pipeline.RejectError
+		if !errors.As(err, &reject) {
+			t.Fatalf("err = %v, want a RejectError (fail-closed)", err)
+		}
+		// Round 3: assert WHICH reject fired — the M2 refusal, not the
+		// engine-failure one.
+		if !strings.Contains(reject.Message, "post-trim") {
+			t.Fatalf("reject.Message = %q, want the post-trim refusal", reject.Message)
+		}
+	})
+}

@@ -98,9 +98,22 @@ func InjectMCPTools(h Host, gw *gateway.NenyaGateway, payload map[string]interfa
 func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, req *chatRequest) ([]map[string]any, []mcp.Tool) {
 	agentName := req.AgentName
 	client, ok := gw.MCPClients[serverName]
-	if !ok || !client.Ready() {
-		gw.Logger.Warn("MCP server not available, skipping tool injection",
+	if !ok {
+		gw.Logger.Warn("MCP server not configured, skipping tool injection",
 			"server", serverName, "agent", agentName)
+		return nil, nil
+	}
+	if client.Gone() {
+		// c255b375: a provably removed endpoint never serves its catalog —
+		// mark the unavailability here too: a RUNTIME drop (the endpoint
+		// answered 404/410 on a mid-session reconnect) has no discovery
+		// pass to record it, so selection fails closed from this request on.
+		// The status mirrors the startup hard-drop (failed, not stale).
+		gw.Logger.Warn("MCP server endpoint removed; skipping tool injection",
+			"server", serverName, "agent", agentName)
+		gw.MarkMCPUnavailable(serverName, "endpoint removed (404/410)")
+		gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusFailed, nil)
+		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusFailed)
 		return nil, nil
 	}
 	tools := client.ListTools()
@@ -120,6 +133,32 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Logger.Warn("MCP server exposes no tools after the server's include/exclude policy",
 			"server", serverName, "agent", agentName)
 		return nil, nil
+	}
+	if client.Ready() {
+		// A successful lazy reconnect (Recover refreshes the catalog AND
+		// bumps the recovery generation) transitions the stale mark back to
+		// ok. The generation gate keeps keepalive-ping liveness from
+		// re-masking a genuinely stale catalog: the transport's ready flag
+		// flips on a single successful ping without any recovery, so the
+		// transition requires a generation STRICTLY GREATER than the one
+		// observed at stale-mark time (round 2).
+		if entry, seen := gw.MCPServerStatus(serverName); seen && entry.Status == gateway.MCPServerStatusStale && client.RecoveryGeneration() > entry.RecoveryGen {
+			gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusOK, nil)
+			gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusOK)
+		}
+	} else {
+		// c255b375: the transport broke mid-session but the last-known
+		// catalog survives — serve it MARKED STALE instead of blanking the
+		// server's tool surface. The next tool call lazily reconnects
+		// (CallTool's single-flight Recover); a reconnect that classifies
+		// the endpoint as removed hard-drops the server (Gone above). The
+		// marks sit AFTER the grant/policy filters above, so a request
+		// injecting nothing from this server does not count a stale serve.
+		gw.Logger.Warn("MCP server unavailable; serving the last-known catalog as stale",
+			"server", serverName, "agent", agentName, "tools", len(tools))
+		gw.MarkMCPServerStale(serverName, client.RecoveryGeneration())
+		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
+		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
 	granted = selectConversationTools(gw, req, granted)
 	// Build from the registry so the advertised function name and the
@@ -1245,6 +1284,55 @@ type bufferedOutcome struct {
 // concurrency slot, records cooldown/failure state, and either stops the
 // retry sweep, waits out a cooldown retry, or fails over. Every path frees
 // the per-model slot acquired by prepareAndSend (idempotent release).
+// bufferedRefusalOutcome diagnoses a credential/plan refusal on the MCP
+// buffered path (f58d9c89, round 2): a refusal never charges provider
+// health — record the skip, release the probe slot the dispatch consumed,
+// and advance to the next target (the caller does not pace a StepNext
+// advance; the sibling is healthy). Returns nil when the body is not a
+// diagnosed refusal.
+func bufferedRefusalOutcome(gw *gateway.NenyaGateway, target routing.UpstreamTarget, status int, body []byte, cancel func()) *bufferedOutcome {
+	class := util.ClassifyUpstreamRefusal(status, string(body))
+	if class == "" {
+		return nil
+	}
+	gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+	gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+	gw.Logger.Warn("MCP buffered: upstream refusal diagnosed, continuing without charging health",
+		"class", class, "status", status, "model", target.Model, "provider", target.Provider)
+	cancel()
+	return &bufferedOutcome{Step: BufferedStepNext, Status: status}
+}
+
+// bufferedErrorTail resolves the post-HandleUpstreamError outcome: Done and
+// max-retries stop the sweep; otherwise pace the next dispatch (a parsed
+// provider delay when present, exponential backoff otherwise) and map the
+// signal to retry-same-target vs advance.
+func bufferedErrorTail(h Host, ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, attempt, maxRetries int, agentName string, status int, signal RetrySignal, retryDelay time.Duration) bufferedOutcome {
+	if signal == retrySignalDone {
+		return bufferedOutcome{Step: BufferedStepStop, Status: status}
+	}
+	if maxRetries > 0 && attempt > maxRetries {
+		gw.Logger.Warn("max retries reached in buffered mode after error",
+			"attempt", attempt, "max", maxRetries, "agent", agentName)
+		return bufferedOutcome{Step: BufferedStepStop, Status: status}
+	}
+	if retryDelay > 0 {
+		gw.Logger.Info("retrying with parsed delay (buffered)",
+			"model", target.Model, "delay_ms", retryDelay.Milliseconds())
+		h.WaitWithCancel(ctx, retryDelay)
+	} else {
+		backoff := h.CalculateBackoff(attempt - 1)
+		gw.Logger.Info("retrying with exponential backoff (buffered)",
+			"model", target.Model, "attempt", attempt, "delay_ms", backoff.Milliseconds())
+		h.WaitWithCancel(ctx, backoff)
+	}
+	if signal == retrySignalRetry {
+		return bufferedOutcome{Step: BufferedStepRetry, Status: status, Waited: true}
+	}
+	// Waited is read only on BufferedStepRetry — dead data on a Next advance.
+	return bufferedOutcome{Step: BufferedStepNext, Status: status}
+}
+
 func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, attempt, localRetries, maxRetries int, canary pipeline.CanarResult, stemMap map[string]string) (*BufferedSSE, BufferedOutcome) {
 	// Every path must free the per-model concurrency slot acquired by
 	// prepareAndSend (idempotent release).
@@ -1289,30 +1377,17 @@ func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway,
 		// path has no quota-aware exhaustion report, so it is ignored here —
 		// exactly as before, minus the process-wide store that used to leak
 		// this loop's quota state into the next chat request's classification.
+		// Refusal taxonomy (f58d9c89, round 2): a credential/plan diagnosis
+		// never charges provider health — skip HandleUpstreamError's
+		// charging cascade and let the sweep advance. (The chat-route
+		// branch moved to the chat retry loop; this buffered sibling was
+		// stripped by that move and is restored here.)
+		if out := bufferedRefusalOutcome(gw, target, status, action.Body, action.Cancel); out != nil {
+			return nil, *out
+		}
 		signal, retryDelay, _ := h.HandleUpstreamError(gw, idx, targets, target, cooldownDuration, agentName, action)
 		action.Cancel()
-		if signal == retrySignalDone {
-			return nil, bufferedOutcome{Step: BufferedStepStop, Status: status}
-		}
-		if maxRetries > 0 && attempt > maxRetries {
-			gw.Logger.Warn("max retries reached in buffered mode after error",
-				"attempt", attempt, "max", maxRetries, "agent", agentName)
-			return nil, bufferedOutcome{Step: BufferedStepStop, Status: status}
-		}
-		if retryDelay > 0 {
-			gw.Logger.Info("retrying with parsed delay (buffered)",
-				"model", target.Model, "delay_ms", retryDelay.Milliseconds())
-			h.WaitWithCancel(ctx, retryDelay)
-		} else {
-			backoff := h.CalculateBackoff(attempt - 1)
-			gw.Logger.Info("retrying with exponential backoff (buffered)",
-				"model", target.Model, "attempt", attempt, "delay_ms", backoff.Milliseconds())
-			h.WaitWithCancel(ctx, backoff)
-		}
-		if signal == retrySignalRetry {
-			return nil, bufferedOutcome{Step: bufferedStepRetry, Status: status, Waited: true}
-		}
-		return nil, bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
+		return nil, bufferedErrorTail(h, ctx, gw, target, attempt, maxRetries, agentName, status, signal, retryDelay)
 	case actionStream:
 		buf, err := HandleBufferedStream(h, ctx, action, target, gw, cooldownDuration, agentName, canary, stemMap)
 		if err != nil {
@@ -1367,6 +1442,12 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 		// An in-stream error frame is a failed upstream attempt even though the
 		// HTTP status was 200: charge the failure rather than a success
 		// (NENYA-153).
+		// f58d9c89 follow-up: this branch charges on the frame FLAG. The
+		// frame text IS in hand (buf.RawBytes) but is deliberately not
+		// scanned for refusal wording: an in-stream frame rides a 200
+		// alongside model-written content frames, and incidental plan/quota
+		// wording in that text would skip legitimate charges (scan-noise).
+		// Wiring needs frame-scoped text extraction first.
 		gw.AgentState.RecordFailure(target, cooldownDuration)
 		return buf, nil
 	}

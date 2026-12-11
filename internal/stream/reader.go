@@ -158,6 +158,12 @@ type UsageData struct {
 	// chunk (empty when the provider reports none). Silent-substitution
 	// detection compares it with the routed model (NENYA-173).
 	Model string
+	// CacheCreation5mTokens / CacheCreation1hTokens are the response's
+	// per-TTL cache-write breakdown (state, not delta — copied on every
+	// usage-bearing chunk like Model). Gateway Hardening II: the warmth
+	// tracker resolves the pair's freshness window from the write TTL.
+	CacheCreation5mTokens int
+	CacheCreation1hTokens int
 }
 
 type ContentCallback func(content string)
@@ -375,7 +381,9 @@ type SSETransformingReader struct {
 	// several Read calls, so the buffer is retained here until the next line is
 	// fetched or the stream ends — returning it to the process-wide pool
 	// earlier would let another reader overwrite bytes this stream has not
-	// delivered yet.
+	// delivered yet. releaseLineBuffer kills the served alias (r.buffer)
+	// together with the return (508f0d09): a post-release read must never
+	// serve the recycled bytes.
 	lineBuf *[]byte
 }
 
@@ -575,7 +583,10 @@ func (r *SSETransformingReader) SetOnContent(cb ContentCallback) {
 // output-bearing frame of the stream (NENYA-178). "Effective output" is defined
 // by HasEffectiveOutput, which is the single source of truth for the per-format
 // rules: an OpenAI content/tool-call/refusal/audio delta, an Anthropic
-// content_block_delta carrying text or tool input (or a tool block opening), a
+// content_block_delta carrying text (an input_json_delta never fires on its
+// own — client-visible tool blocks fire at their start frame; a
+// server_tool_use block's input stream is consumed server-internal, Gateway
+// Hardening II) or a client-visible tool block opening, a
 // Gemini part bearing text/functionCall/inlineData/executableCode/
 // codeExecutionResult/fileData — never a keepalive, an empty
 // delta, a block close, a role-only handshake, or a usage/metadata frame. With
@@ -614,9 +625,10 @@ func (r *SSETransformingReader) SetLogger(logger *slog.Logger) {
 // created per-request, so this is reserved for future reader-pooling
 // implementations.
 //
-// Precondition: the reader must be drained (no pending buffered bytes). The
-// retained line-copy buffer is released only in that state, because it may back
-// output that has not been delivered yet.
+// The retained line-copy buffer is released only when the reader is
+// drained (the method checks the drained state before releasing) — a
+// mid-line buffer backs output that has not been delivered yet and must
+// survive the reset (508f0d09).
 func (r *SSETransformingReader) ResetCounters() {
 	r.transformedBytes = 0
 	r.discarding = false
@@ -995,13 +1007,17 @@ func (r *SSETransformingReader) getTransformedLine(line []byte) []byte {
 
 // releaseLineBuffer returns the retained line-copy buffer to the pool. It must
 // only be called once the bytes derived from it have been fully delivered (or
-// the stream has ended).
+// the stream has ended). The served slice r.buffer ALIASES the pooled array —
+// it dies here (508f0d09): a post-release Read must never serve the recycled
+// bytes, which the next pool taker may already be overwriting.
 func (r *SSETransformingReader) releaseLineBuffer() {
 	if r.lineBuf == nil {
 		return
 	}
 	PutLineCopyBuffer(r.lineBuf)
 	r.lineBuf = nil
+	r.buffer = nil
+	r.pos = 0
 }
 
 // finishWithError releases the reader's pooled scratch buffers and returns err.
@@ -1144,6 +1160,10 @@ func (r *SSETransformingReader) finishOnContextDone(p []byte) (int, error) {
 		r.closed = true
 		r.observer.OnStreamClose(err)
 	}
+	// Terminal-state consistency with the other funnels: r.err mirrors
+	// the terminal even though post-terminal reads re-enter via the ctx
+	// branch (checked first); the value is idempotent on re-entry.
+	r.err = err
 	return r.finishWithError(err)
 }
 

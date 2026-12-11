@@ -38,7 +38,7 @@ func TestConfigPublicSurfaceJSONTags(t *testing.T) {
 		// Resolve indirection first: contract roots hold section types via
 		// pointers (Config.Network *NetworkConfig) and maps/slices
 		// (Providers map[string]ProviderConfig, Agents map[string]AgentConfig).
-		for typ.Kind() == reflect.Ptr || typ.Kind() == reflect.Map || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array {
+		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Map || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array {
 			typ = typ.Elem()
 		}
 		if typ.Kind() != reflect.Struct || visited[typ] || configInternalTypes[typ.Name()] {

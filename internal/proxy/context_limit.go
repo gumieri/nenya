@@ -40,13 +40,42 @@ func (p *Proxy) summarizeMessages(ctx context.Context, gw *gateway.NenyaGateway,
 	}
 
 	start := time.Now()
-	summary, err := pipeline.CallEngineChain(
-		ctx, gw.ClientFor,
-		gw.Config.Bouncer.Engine.ResolvedTargets, gw.Logger,
-		func(providerName string, headers http.Header) error {
-			return routing.InjectAPIKeyWithGateway(providerName, gw, headers)
+	// 06d4cf8a: the summary is validated (shape/termination/truncation) with
+	// bounded retries before it may replace the history — a blank or
+	// malformed summary must not swap the conversation for an empty
+	// envelope. Any terminal (validation exhausted, or a transport failure
+	// the chain already retried) fails closed: the caller keeps the
+	// original context-limit error path.
+	//
+	// Budget envelope: up to max_attempts × chain-length × per-target
+	// timeout of engine work inside this ONE context-limit retry
+	// (RecordSummarizationDuration now spans the whole validated loop, not
+	// one chain call — the metric reads as total summarization time). The
+	// retry loop's `summarized` flag (retry.go) is only set on success, so
+	// each failover target's context-limit error can re-run the budget —
+	// pre-existing flag shape, multiplied by the attempts here.
+	sv := gw.Config.Governance.SummaryValidation
+	summary, err := pipeline.SummarizeValidated(ctx, pipeline.SummaryEngineCall{
+		Site:           "context_limit",
+		SkipValidation: !sv.EffectiveEnabled(),
+		Attempts:       sv.EffectiveMaxAttempts(),
+		Call: func(ctx context.Context, _ int) (string, error) {
+			return pipeline.CallEngineChain(
+				ctx, gw.ClientFor,
+				gw.Config.Bouncer.Engine.ResolvedTargets, gw.Logger,
+				func(providerName string, headers http.Header) error {
+					return routing.InjectAPIKeyWithGateway(providerName, gw, headers)
+				},
+				"context_limit_retry", gw.Config.Bouncer.Engine.AgentName, retrySystemPrompt, textForSummary.String())
 		},
-		"context_limit_retry", gw.Config.Bouncer.Engine.AgentName, retrySystemPrompt, textForSummary.String())
+		Logger:  gw.Logger,
+		Metrics: gw.Metrics,
+	})
+	if strings.TrimSpace(summary) == "" && err == nil {
+		// Belt for the validation-disabled mode: blank (whitespace included)
+		// output must never swap.
+		err = fmt.Errorf("summarization produced empty output")
+	}
 
 	if gw.Metrics != nil {
 		gw.Metrics.RecordSummarizationDuration(agentName, providerName, modelName, time.Since(start))
@@ -81,7 +110,7 @@ func splitLeadingSystemMessages(messages []interface{}) (leading, rest []interfa
 		if !ok {
 			break
 		}
-		if role, _ := msgMap["role"].(string); role != "system" {
+		if role, _ := msgMap["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		split++
@@ -199,7 +228,7 @@ func (rl *retryLoop) handleContextLimitError(i int, target routing.UpstreamTarge
 			// The history is now engine-produced: auto cache anchoring must
 			// stand down (NENYA-185 review).
 			rl.opts.WindowCompacted = true
-			rl.summarizedPayload = summarizedPayload
+			rl.setCorrective("summary", summarizedPayload)
 			rl.gw.Metrics.RecordSummarizationRetry(rl.opts.AgentName, target.Provider, target.Model)
 			rl.ctxLogger.Info("context limit summarization succeeded, retrying with summarized payload")
 			rl.lastFailReason = failReasonSummarized

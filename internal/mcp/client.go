@@ -39,7 +39,12 @@ type Client struct {
 	// re-mark the client initialized and leave a live SSE session on a
 	// "closed" client (AUD-09 review — realistic under the reload drain,
 	// where Close lands while in-flight CallTools still recover).
-	closed     atomic.Bool
+	closed atomic.Bool
+	// gone records a PROVABLY removed endpoint (404/410 on the connect or
+	// reconnect handshake — ErrServerGone): a permanent mark, so the
+	// gateway stops serving the stale catalog and fails selection closed
+	// instead of retrying a removed URL forever (c255b375).
+	gone       atomic.Bool
 	serverInfo ImplementationInfo
 	// instructions is the initialize result's usage guidance (NENYA-371),
 	// guarded by mu like serverInfo.
@@ -137,6 +142,7 @@ func (c *Client) currentTransport() Transport {
 func (c *Client) Initialize(ctx context.Context) error {
 	tr := c.currentTransport()
 	if err := tr.Connect(ctx); err != nil {
+		c.markGoneIfRemoved(err)
 		return fmt.Errorf("connect failed: %w", err)
 	}
 
@@ -162,6 +168,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 	}
 	if err != nil {
 		_ = tr.Close()
+		c.markGoneIfRemoved(err)
 		return fmt.Errorf("initialize failed: %w", err)
 	}
 
@@ -324,6 +331,23 @@ func (c *Client) Ready() bool {
 	return c.initialized.Load() && c.currentTransport().Ready()
 }
 
+// Gone reports whether the endpoint was PROVABLY removed (404/410 on a
+// connect or reconnect handshake): the mark is permanent — recovery cannot
+// succeed against a removed URL — so the gateway hard-drops the server
+// (fails selection closed, stops serving the stale catalog) instead of
+// retrying forever (c255b375).
+func (c *Client) Gone() bool {
+	return c.gone.Load()
+}
+
+// markGoneIfRemoved records the permanent gone mark when err classifies as
+// ErrServerGone.
+func (c *Client) markGoneIfRemoved(err error) {
+	if errors.Is(err, ErrServerGone) {
+		c.gone.Store(true)
+	}
+}
+
 // Recover rebuilds the transport and re-runs the initialization handshake
 // after a broken or expired server session (server restart, endpoint
 // rotation). Recovery is single-flight: the first caller performs the
@@ -350,13 +374,40 @@ func (c *Client) Recover(ctx context.Context) error {
 	}
 
 	if err := c.reinitialize(ctx); err != nil {
+		c.markGoneIfRemoved(err)
 		return err
+	}
+
+	// c255b375: a successful recovery replays against a possibly-changed
+	// server — refresh the catalog so tools the server dropped stop passing
+	// the local known-check (they would surface as upstream JSON-RPC
+	// errors) and tools it added become visible without a SIGHUP.
+	// Best-effort: a refresh failure leaves the session recovered (the
+	// replay answers from the old catalog) without failing the call.
+	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, refreshErr := c.RefreshTools(refreshCtx)
+	if refreshErr != nil {
+		c.logger.Warn("MCP tool list refresh after recovery failed; serving the pre-outage catalog",
+			"err", refreshErr)
 	}
 
 	c.mu.Lock()
 	c.recoveryGen++
 	c.mu.Unlock()
 	return nil
+}
+
+// RecoveryGeneration reports the client's session-recovery counter: it bumps
+// once per successful Recover (reconnect + catalog refresh). Callers use it
+// to distinguish a REAL reconnect from keepalive-ping liveness — the
+// transport's ready flag flips on a single successful ping without any
+// recovery, so a stale-catalog recovery transition must not trust it alone
+// (c255b375 round 2).
+func (c *Client) RecoveryGeneration() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.recoveryGen
 }
 
 // fallbackToSSE swaps the client to the legacy SSE transport after the

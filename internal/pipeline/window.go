@@ -68,8 +68,16 @@ type WindowDeps struct {
 	// judgment before falling back, and the compacted head is not
 	// stable across those turns (upstream prompt-cache misses).
 	FidelityGateStrict bool
+	// SummaryValidation is the governance policy for engine-summary
+	// validation (06d4cf8a); nil selects the defaults (enabled, 2 attempts).
+	SummaryValidation *config.SummaryValidationConfig
 	// Metrics records gate fallbacks; nil disables those counters.
 	Metrics *infra.Metrics
+	// IdentityScreen configures the identity-in-prompt hygiene screen
+	// (aff26600); nil disables it. Compaction strips cataloged markers
+	// from engine-generated summaries so a correlation key never enters
+	// the compacted head.
+	IdentityScreen *config.IdentityScreenConfig
 }
 
 func ApplyWindowCompaction(ctx context.Context, deps WindowDeps, payload map[string]interface{}, messages []interface{}, tokenCount int, windowCfg config.WindowConfig, maxContext int, countRequestTokens func(payload map[string]interface{}) int) (bool, error) {
@@ -139,6 +147,13 @@ func ApplyWindowCompaction(ctx context.Context, deps WindowDeps, payload map[str
 	if summary == "" {
 		return false, nil
 	}
+
+	// Identity hygiene (aff26600): the covered history disclosed session
+	// identity — an engine-generated summary must never carry it verbatim,
+	// or the summary hands every downstream observer the correlation key.
+	// Deterministic heads (the client's own verbatim text) are exempt by
+	// contract (NENYA-148).
+	summary = stripEngineSummaryIdentity(deps, summary, history, engineGenerated)
 
 	// The head header embeds a token estimate. Use the COMPACTED REGION's
 	// estimate (cached with the head), not the live request total: the live
@@ -262,7 +277,8 @@ func calculateWindowParams(windowCfg config.WindowConfig, maxContext int, tokenC
 		if !ok {
 			break
 		}
-		if role, _ := msg["role"].(string); role != "system" {
+		// leadingSystem here means SYSTEM-CLASS (system and developer).
+		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		leadingSystem = append(leadingSystem, messages[historyStart])
@@ -324,9 +340,34 @@ func generateEngineSummary(ctx context.Context, deps WindowDeps, windowCfg confi
 		return TruncateHistory(historyText, windowCfg.SummaryMaxRunes), true, nil
 	}
 	agentName := windowAgentName(ref)
-	s, err := CallEngineChain(ctx, deps.ClientFor,
-		ref.ResolvedTargets, deps.Logger, deps.InjectAPIKey,
-		"window", agentName, systemPrompt, historyText)
+	// 06d4cf8a round 2: the engine output is trimmed to its FINAL shipped
+	// size (headRuneBudget reserves the envelope overhead) INSIDE the
+	// validation loop, so the validated artifact is the shipped one —
+	// trimming after validation can cut the closing fence or the tail and
+	// void both guarantees (round-1 H finding). The engine path is
+	// summarize-mode with an engine-generated head by construction; any
+	// terminal — validation exhausted, or a transport failure the chain
+	// already retried — takes the deterministic-truncation fallback below
+	// (fail-closed: the malformed summary never replaces the history; the
+	// fallback is the client's own text and is never cached, NENYA-219).
+	budget := headRuneBudget(windowCfg, true, true)
+	sv := deps.SummaryValidation
+	s, err := SummarizeValidated(ctx, SummaryEngineCall{
+		Site:           "window",
+		SkipValidation: !sv.EffectiveEnabled(),
+		Attempts:       sv.EffectiveMaxAttempts(),
+		Call: func(ctx context.Context, _ int) (string, error) {
+			out, callErr := CallEngineChain(ctx, deps.ClientFor,
+				ref.ResolvedTargets, deps.Logger, deps.InjectAPIKey,
+				"window", agentName, systemPrompt, historyText)
+			if callErr != nil {
+				return "", callErr
+			}
+			return trimSummaryToMaxRunes(out, budget), nil
+		},
+		Logger:  deps.Logger,
+		Metrics: deps.Metrics,
+	})
 	if err != nil {
 		deps.Logger.Warn("window summarization failed, falling back to truncation", "err", err)
 		return TruncateHistory(historyText, windowCfg.SummaryMaxRunes), true, nil
@@ -365,14 +406,20 @@ func generateWindowSummaryTracked(ctx context.Context, deps WindowDeps, in windo
 	windowCfg, active, historyText := in.windowCfg, in.active, in.historyText
 	summarize, cache, key, historyHash, historyLen := in.summarize, in.cache, in.key, in.historyHash, in.historyLen
 	generated, deterministic, err := generateWindowSummary(ctx, deps, windowCfg, active, historyText)
-	if err != nil || generated == "" {
+	if err != nil || strings.TrimSpace(generated) == "" {
+		// Round 3: whitespace-only output is as useless as an empty one —
+		// with summary_validation disabled the validator is off, so this
+		// site-level check must be blank-shaped, not exact-empty.
 		return "", 0, 0, false, err
 	}
 	engineGenerated := !deterministic
 	// The gate judges engine output only: deterministic truncation
 	// fallback output is what the strict fallback would produce anyway.
 	// Trim before judging and caching so the judged artifact is the
-	// shipped one.
+	// shipped one: the engine path trims INSIDE the validation loop to
+	// headRuneBudget (the final shipped size), so this belt trim is a
+	// no-op for engine output; the caller's :141 trim guards stale cache
+	// entries from before the envelope reservation.
 	generated = trimSummaryToMaxRunes(generated, windowCfg.SummaryMaxRunes)
 	if summarize && deps.FidelityGate != nil && !deterministic {
 		generated = applyFidelityGate(ctx, deps, windowAgentName(windowCfg.Engine), generated, historyText)
@@ -537,6 +584,10 @@ func applyFidelityGate(ctx context.Context, deps WindowDeps, agentName, summary,
 // the untrusted-content envelope when the head is a model-generated summary (a
 // deterministic head is inserted verbatim and gets the full budget), so the
 // SHIPPED head (envelope included) stays within summary_max_runes (NENYA-148).
+// Degenerate floor: when summary_max_runes is smaller than the envelope
+// overhead (~250 runes — a misconfiguration; the default is 4000) the budget
+// collapses to 1 rune and the envelope alone exceeds summary_max_runes; the
+// guarantee then cannot hold and the head ships envelope-only.
 func headRuneBudget(windowCfg config.WindowConfig, summarize, engineGenerated bool) int {
 	budget := windowCfg.SummaryMaxRunes
 	if !summarize || !engineGenerated || budget <= 0 {
@@ -560,6 +611,23 @@ func trimSummaryToMaxRunes(summary string, maxRunes int) string {
 		i++
 	}
 	return summary
+}
+
+// stripEngineSummaryIdentity applies the identity-in-prompt hygiene to an
+// engine-generated summary (aff26600): the covered history disclosed
+// session identity and the summary must never carry it verbatim, or the
+// summary hands every downstream observer the correlation key.
+// Deterministic heads (the client's own verbatim text) are exempt by
+// contract (NENYA-148).
+func stripEngineSummaryIdentity(deps WindowDeps, summary string, history []interface{}, engineGenerated bool) string {
+	if !engineGenerated {
+		return summary
+	}
+	stripped, changed := StripSummaryIdentity(deps.IdentityScreen, summary, history)
+	if changed {
+		deps.Metrics.RecordIdentityDisclosure("summary")
+	}
+	return stripped
 }
 
 // compactedHead groups the head that replaces the covered history region.

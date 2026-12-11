@@ -20,6 +20,7 @@ import (
 	providerpkg "github.com/nenya/internal/providers"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/stream"
+	"github.com/nenya/internal/util"
 )
 
 // streamBufferSize is the size of buffers used in the streaming hot path (32KB).
@@ -104,7 +105,12 @@ func (p *Proxy) probeStreamHead(gw *gateway.NenyaGateway, action upstreamAction,
 		kind = classifyStreamHead(chunk)
 	}
 	if kind == headError && opts.idx+1 < len(opts.targets) {
-		return p.failoverEarlyHeadError(gw, action, target, cooldownDuration, stallR, "failover")
+		// The refusal scan (f58d9c89) covers the whole chunk here, not a
+		// scanEnd-bounded prefix like the bootstrap buffer: a single SSE
+		// chunk is the decisive-frame window in practice, and read-ahead
+		// refusal wording in a multi-frame chunk is an accepted trade-off
+		// (it would only skip a charge, never add one).
+		return p.failoverEarlyHeadError(gw, action, target, cooldownDuration, stallR, "failover", string(chunk))
 	}
 
 	// Wrap so the probe's first chunk is served before the stall reader
@@ -317,7 +323,7 @@ func (p *Proxy) resolveBootstrapRejection(pp bootstrapProbeParams, acc []byte, s
 		pp.gw.Metrics.RecordStreamBootstrap(pp.target.Model, pp.target.Provider, "rejected_failover")
 		pp.gw.Logger.Warn("in-stream rejection before commit, failing over",
 			"model", pp.target.Model, "provider", pp.target.Provider, "held_bytes", len(acc))
-		return p.failoverEarlyHeadError(pp.gw, pp.action, pp.target, pp.cooldown, pp.stallR, "bootstrap_failover")
+		return p.failoverEarlyHeadError(pp.gw, pp.action, pp.target, pp.cooldown, pp.stallR, "bootstrap_failover", string(acc[:scanEnd]))
 	}
 	pp.gw.Metrics.RecordStreamBootstrap(pp.target.Model, pp.target.Provider, "rejected_forwarded")
 	pp.gw.Metrics.RecordEarlyStreamError(pp.target.Model, pp.target.Provider, "bootstrap_forwarded")
@@ -383,9 +389,10 @@ func (p *Proxy) flushBootstrapPrefix(pp bootstrapProbeParams, acc []byte) *strea
 
 // failoverEarlyHeadError fails over before any client byte is committed: the
 // upstream body is closed and the retry loop dispatches the next target via
-// streamResult{empty}. outcome is the metric reason ("failover" for the
-// first-event probe, "bootstrap_failover" for the bootstrap buffer).
-func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstreamAction, target routing.UpstreamTarget, cooldownDuration time.Duration, stallR *stallReader, outcome string) *streamResult {
+// streamResult{empty}. errorText is the head-error frame text when available
+// ("" otherwise) — refusal wording (f58d9c89) skips the health charge, the
+// same no-charge pattern as the policy-refusal failover.
+func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstreamAction, target routing.UpstreamTarget, cooldownDuration time.Duration, stallR *stallReader, outcome string, errorText string) *streamResult {
 	if err := action.Resp.Body.Close(); err != nil {
 		gw.Logger.Debug("close errored upstream body", "err", err, "provider", target.Provider)
 	}
@@ -394,6 +401,25 @@ func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstream
 		stallR.DrainBuffered()
 	}
 	action.Cancel()
+	// Refusal taxonomy (f58d9c89, round 2): a diagnosed refusal skips the
+	// health charge — the account or plan is the verdict, not provider
+	// illness. The failover reason is carried (round 3) so the loop can
+	// fail over under lenient sticky, and the early-error counter records
+	// the refusal_failover outcome — the same no-charge pattern as the
+	// policy-refusal failover.
+	if class := util.ClassifyRefusalText(errorText); class != "" {
+		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		gw.Metrics.RecordEarlyStreamError(target.Model, target.Provider, "refusal_failover")
+		// Release the probe slot the dispatch consumed — a refusal records
+		// no circuit outcome by design, and a skipped release would wedge a
+		// half-open circuit's probe budget: each refusal-while-half-open
+		// would permanently consume one of the probe slots and the circuit
+		// could never close (round 4).
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		gw.Logger.Warn("upstream refusal at stream head, falling back without charging health",
+			"model", target.Model, "provider", target.Provider, "class", class)
+		return &streamResult{Empty: true, FailoverReason: streamFailoverRefusal}
+	}
 	gw.AgentState.RecordFailure(target, cooldownDuration)
 	gw.Metrics.RecordEarlyStreamError(target.Model, target.Provider, outcome)
 	gw.Logger.Warn("upstream error event at stream head, falling back to next target",
@@ -468,8 +494,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 
 	// Transparent stream continuation: when the upstream stream is cut
 	// mid-generation (content seen, no finish_reason, no [DONE]), re-dispatch
-	// the same target with the partial assistant message appended so the client
-	// sees the stream keep flowing instead of a gateway_error.
+	// the resolved continuation target (the same target under
+	// same_model_only, or the next eligible failover candidate — 345cedc3)
+	// with the partial assistant message appended so the client sees the
+	// stream keep flowing instead of a gateway_error.
 	cont := p.newStreamContinuation(gw, opts)
 	if cont != nil {
 		contTee := &continuationTee{dst: dst, capture: cont.capture}
@@ -504,18 +532,20 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// key; a nil key fails closed (nil view = no cached signature state).
 		sigCache := scopedThoughtSigCache(gw, opts.apiKey)
 		transformingReader, contentBuilder, stallR := p.setupTransformingReader(gw, transformReaderOpts{
-			target:       target,
-			agentName:    opts.agentName,
-			sourceFormat: opts.sourceFormat,
-			action:       action,
-			ctx:          r.Context(),
-			reuse:        attemptStall,
-			canary:       opts.canary,
-			sigCache:     sigCache,
-			stemMap:      opts.stemMap,
-			dispatchAt:   ttftDispatchAtFor(attempt, opts.dispatchAt),
-			slowCall:     slowCall,
-			upstreamErr:  upstreamErr,
+			target:          target,
+			agentName:       opts.agentName,
+			sourceFormat:    opts.sourceFormat,
+			action:          action,
+			ctx:             r.Context(),
+			reuse:           attemptStall,
+			canary:          opts.canary,
+			identityMarkers: opts.identityMarkers,
+			identityAction:  opts.identityAction,
+			sigCache:        sigCache,
+			stemMap:         opts.stemMap,
+			dispatchAt:      ttftDispatchAtFor(attempt, opts.dispatchAt),
+			slowCall:        slowCall,
+			upstreamErr:     upstreamErr,
 		})
 		if transformingReader == nil {
 			// Defensive: setupTransformingReader does not return nil today. If
@@ -536,7 +566,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		_, copyErr := copyStream(r.Context(), dst, transformingReader, *buf)
 
 		if isStreamCut(cont, transformingReader, copyErr) && attempt+1 < maxAttempts {
-			status, newAction := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
+			status, newAction, newTarget := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
 			if status == streamContinueOK {
 				// The abandoned attempt's dispatch consumed a half-open probe
 				// slot and no outcome is recorded for it: release it, or a
@@ -549,6 +579,11 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 				// (AUD-05).
 				action.ReleaseSlot()
 				action = newAction
+				// Cross-target continuation (345cedc3): the swapped-in
+				// action belongs to the RESOLVED target — the next
+				// attempt's transforming reader, slot releases, and final
+				// attribution must follow it.
+				target = newTarget
 				// The action swap happened for this attempt; the new action's
 				// http response carries the continuation's StatusCode, which is
 				// equal to the original (both should be 200). Ensure the
@@ -569,10 +604,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// response cache with the partial cut stream.
 		if isStreamCut(cont, transformingReader, copyErr) {
 			gw.Metrics.RecordStreamContinuation(target.Model, target.Provider, "gave_up_exhausted")
-			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop()}, opts.apiKey)
+			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
 		}
 
-		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop()}, opts.apiKey)
+		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
 	}
 
 	putStreamBuffer(buf)
@@ -696,7 +731,12 @@ type transformReaderOpts struct {
 	ctx          context.Context
 	reuse        *stallReader
 	canary       pipeline.CanarResult
-	sigCache     infra.ThoughtSignatureKV
+	// identityMarkers carry the request's cataloged prompt-carried
+	// session identity markers (aff26600); identityAction resolves the
+	// screen's response to a detection (log | strip).
+	identityMarkers []string
+	identityAction  string
+	sigCache        infra.ThoughtSignatureKV
 	// stemMap is the request-scoped C050 cloak rendering map (NENYA-360):
 	// the restore surfaces arm with the merged derived + stem map.
 	stemMap map[string]string
@@ -764,7 +804,18 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 			gw.Config.Governance.EffectiveInvisibleTextSet() == config.InvisibleSetExtended,
 			gw.Metrics))
 	}
-	if guard := pseudonymRestoreGuardFor(gw, o.agentName, o.stemMap); guard != nil {
+	guard := pseudonymRestoreGuardFor(gw, o.agentName, o.stemMap)
+	// Identity-in-prompt hygiene (aff26600): arm the guard with the
+	// request's cataloged markers even when the ExfilGuard URL policy is
+	// disabled — the identity screen is independent of it.
+	if gw.Config.Governance.IdentityScreen.EffectiveEnabled() && len(o.identityMarkers) > 0 {
+		if guard == nil {
+			guard = stream.NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, gw.Metrics)
+			guard.DisableURLPolicy()
+		}
+		guard.SetIdentityScreen(o.identityMarkers, o.identityAction)
+	}
+	if guard != nil {
 		transformingReader.SetExfilGuard(guard)
 	}
 	// NENYA-357/C030: the streamed tool-call argument restorer — the wire
@@ -1036,6 +1087,11 @@ type terminalSignals struct {
 	// injectedErr marks a stream the reader terminated with a synthesized
 	// gateway_error.
 	injectedErr bool
+	// sawContent is the reader's content signal at copy end: an injected
+	// terminal on a stream that never produced content is an EMPTY shape,
+	// distinct from a mid-generation cut (352a3a99) — the interrupts
+	// label splits the two.
+	sawContent bool
 	// slowCall carries the logical request's first-token measurement
 	// (NENYA-153); nil when the slow-call threshold is off.
 	slowCall *slowCallSignal
@@ -1109,10 +1165,16 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		// provider failure (cooldown the target) even though the copy loop
 		// saw a clean EOF, and the truncated output must never reach the
 		// response cache or the MCP auto-save below.
-		gw.Logger.Warn("stream truncated, sanitized with injected gateway_error terminal",
-			"model", target.Model, "provider", target.Provider)
+		reason := "truncated"
+		if !terminal.sawContent {
+			// 352a3a99: an EMPTY stream (no content at all) is a distinct
+			// failure shape from a mid-generation cut — label it so.
+			reason = "empty"
+		}
+		gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
+			"model", target.Model, "provider", target.Provider, "shape", reason)
 		gw.AgentState.RecordFailure(target, cooldownDuration)
-		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, "truncated")
+		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
 		return streamResult{}
 	}
 

@@ -35,6 +35,7 @@ registry entry and OpenRouter-discovered price keeps its current meaning.
 | `peak_output_cost_per_1m`                                   | Peak output rate                 | `0` = provider has no peak window                 |
 | `cached_input_cost_per_1m`                                  | Discounted cache-read input rate | `0` = cache reads billed at the window input rate |
 | `cache_write_cost_per_1m`                                  | Premium cache-write rate (Anthropic ≈1.25× base input for the 5m TTL, 2× for 1h; DeepSeek bills writes at the miss price) | `0` = cache writes billed at the window input rate (the documented fallback, NENYA-163) |
+| `cache_write_1h_cost_per_1m`                                | 1h-TTL cache-write rate (Anthropic 2× base input) | `0` = derived from the card: 1.6× a declared 5m write rate, else 2× the input rate (47a3eff0) |
 
 A model is "peak-priced" iff `peak_input_cost_per_1m != 0` or
 `peak_output_cost_per_1m != 0`. `IsZero()` must stay `false` for a
@@ -59,15 +60,17 @@ For a request at instant `t` with `input`, `cachedInput`, and `output` tokens:
 3. **Cached rate.** `cachedRate = cached_input_cost_per_1m` when set, else
    `inRate`.
 4. **Cost.**
-   `cachedInput*cachedRate + (input - cachedInput)*inRate + output*outRate`,
-   all divided by `1,000,000`. `cachedInput` is clamped to `[0, input]`; token
-   counts are clamped non-negative; rates are clamped non-negative (a `NaN`
-   rate from an unvalidated feed contributes nothing). The implementation sums
-   the three products and divides once — equivalent to the legacy per-term
-   form up to one ulp.
+   `cachedInput*cachedRate + write5m*writeRate + write1h*write1hRate +
+   (input - cachedInput - write5m - write1h)*inRate + output*outRate`,
+   all divided by `1,000,000`. Each subset is clamped disjointly into
+   `[0, input]` — reads first, then the 5m writes, then the 1h writes
+   (47a3eff0); the remainder bills at the input rate. Token counts are
+   clamped non-negative; rates are clamped non-negative (a `NaN` rate from
+   an unvalidated feed contributes nothing). The implementation sums the
+   products and divides once.
 
 API shape (as of Phase 003): `CalculateCost` takes an options struct
-(`PricingUsage{Input, CachedInput, Output int64; Peak bool}`) rather than two
+(`PricingUsage{Input, CachedInput, CacheWriteInput, CacheWrite1hInput, Output int64; Peak bool}`) rather than two
 scalars, so every caller must state the window and cached-token count
 explicitly (AGENTS.md §11).
 
@@ -169,10 +172,12 @@ buffered recorder use, so both paths agree on what a dimension means:
   _Approximation:_ the window is sampled at the usage-recording instant
   (completion), so a request spanning a window boundary is priced entirely at
   the completion-side window.
-- **Cache writes are out of scope.** Anthropic cache _creation_ tokens (billed
-  at a premium) are counted and displayed but priced at the standard input
-  rate; only cache _reads_ get the discounted `cached_input_cost_per_1m`.
-  Making writes a distinct dimension is a possible follow-up.
+- **Cache writes are a distinct dimension.** Anthropic cache _creation_
+  tokens bill at the premium `cache_write_cost_per_1m` — falling back to the
+  window input rate when the card declares none (NENYA-163) — split per TTL:
+  the 1h subset bills at `cache_write_1h_cost_per_1m`, derived from the card
+  when unset (47a3eff0). Only cache _reads_ get the discounted
+  `cached_input_cost_per_1m`.
 - **Peak-only entries are not billed today.** Billing gates on
   `HasStandardRate`; a model declaring only peak rates records no cost until a
   standard baseline is added (Phase 008 ships baseline + peak together).

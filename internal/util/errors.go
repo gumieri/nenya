@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 )
 
@@ -156,6 +157,57 @@ func IsContextLengthError(status int, body string) bool {
 		"too large for model with ",
 		"too many input tokens",
 		"too many tokens",
+	}
+	for _, p := range patterns {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsMediaLimitError detects provider rejections driven by INLINE MEDIA —
+// image-count limits ("too many images"), per-image size caps ("image
+// exceeds the maximum allowed size"), and unprocessable media — so the
+// media-budget recovery ladder (4b16e663) can drop the oldest inline media
+// and retry instead of failing the request. Same status family as
+// IsContextLengthError (400/413/422); rate-limit/quota wording vetoes the
+// classification even when a media pattern also matches.
+//
+// A 413 trusts the STATUS alone (round 2): it is THE payload-too-large
+// status, and the ladder declines safely when nothing is inlined — an
+// empty-body 413 no longer stays unrecoverable on single-target chains.
+// Context-length handling keeps precedence upstream of this gate, so an
+// overflow-shaped 413 still resolves to summarization.
+func IsMediaLimitError(status int, body string) bool {
+	if status != 400 && status != 413 && status != 422 {
+		return false
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	lower := strings.ToLower(body)
+	for _, p := range rateLimitIndicators {
+		if strings.Contains(lower, p) {
+			return false
+		}
+	}
+	patterns := []string{
+		"image exceeds",
+		"images exceed",
+		"too many images",
+		"maximum number of images",
+		"image is too large",
+		"could not process image",
+		"could not process this image",
+		// The generic payload-too-large family (round 1): a bare 413 is
+		// THE payload-too-large status — the ladder cuts whatever inline
+		// media exists and declines when there is none, so the phrase
+		// alone is a safe ladder trigger.
+		"payload too large",
+		"request entity too large",
+		"body too large",
+		"request too large",
 	}
 	for _, p := range patterns {
 		if strings.Contains(lower, p) {

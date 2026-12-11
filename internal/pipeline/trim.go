@@ -104,7 +104,7 @@ func TrimPayload(logger *slog.Logger, payload map[string]interface{}, maxTokens 
 	return true, savedTokens
 }
 
-// groupTrimUnits partitions non-system messages into atomic trim units: an
+// groupTrimUnits partitions non-system-class messages into atomic trim units: an
 // assistant message carrying tool_calls is grouped with every immediately
 // following tool result, so dropping the unit never splits a tool exchange.
 // Every other message is its own unit.
@@ -200,7 +200,7 @@ func partitionByRole(messages []interface{}) (system, nonSystem []interface{}) {
 			continue
 		}
 		role, ok := msg["role"].(string)
-		if !ok || role != "system" {
+		if !ok || !util.IsSystemChatRole(role) {
 			nonSystem = append(nonSystem, msgRaw)
 			continue
 		}

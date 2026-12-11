@@ -40,6 +40,13 @@ type cacheStateEntry struct {
 	hitTokens   atomic.Uint64
 	inputTokens atomic.Uint64
 	lastHitNano atomic.Int64 // unix nanos; 0 = never
+	// ttlSeconds is the longest cache-write TTL observed for the pair
+	// (300 = ephemeral_5m, 3600 = ephemeral_1h; 0 = no breakdown seen).
+	// Max-aggregated: a later shorter write never shrinks a window a
+	// longer write opened — staying on a possibly-live prefix costs one
+	// cheap request, switching off a live one costs a full-price re-ingest
+	// (Gateway Hardening II).
+	ttlSeconds atomic.Int64
 }
 
 // NewCacheStateTracker returns an empty tracker ready for use.
@@ -48,11 +55,22 @@ func NewCacheStateTracker() *CacheStateTracker {
 }
 
 // Record accumulates one response's cache outcome for the (model, provider)
-// pair. A non-positive denominator is ignored (nothing observable); cache-hit
-// tokens always refresh the last-hit age. Note: a streaming usage delta may
-// carry only the cache dimensions (the total lands in a later chunk), so the
-// ratio self-corrects as the request's chunks accumulate.
+// pair with no cache-write TTL observed (see RecordWarmth for the
+// TTL-aware form).
 func (t *CacheStateTracker) Record(model, provider string, cacheHitTokens, totalInputTokens int) {
+	t.RecordWarmth(model, provider, cacheHitTokens, totalInputTokens, 0)
+}
+
+// RecordWarmth accumulates one response's cache outcome for the
+// (model, provider) pair, along with the longest cache-write TTL the
+// response's breakdown reported (Gateway Hardening II): the TTL extends the
+// pair's freshness window beyond the fleet 10-minute default, so the
+// reorder tie-break never abandons a live long-TTL prefix. A non-positive
+// denominator is ignored (nothing observable); cache-hit tokens always
+// refresh the last-hit age. Note: a streaming usage delta may carry only
+// the cache dimensions (the total lands in a later chunk), so the ratio
+// self-corrects as the request's chunks accumulate.
+func (t *CacheStateTracker) RecordWarmth(model, provider string, cacheHitTokens, totalInputTokens int, writeTTLSeconds int) {
 	if t == nil {
 		return
 	}
@@ -74,6 +92,17 @@ func (t *CacheStateTracker) Record(model, provider string, cacheHitTokens, total
 	if totalInputTokens > 0 {
 		entry.inputTokens.Add(uint64(totalInputTokens))
 	}
+	if writeTTLSeconds > 0 {
+		for {
+			cur := entry.ttlSeconds.Load()
+			if int64(writeTTLSeconds) <= cur {
+				break
+			}
+			if entry.ttlSeconds.CompareAndSwap(cur, int64(writeTTLSeconds)) {
+				break
+			}
+		}
+	}
 }
 
 // CacheStateSnapshotEntry is one pair's observed warmth. Model and Provider
@@ -89,9 +118,15 @@ type CacheStateSnapshotEntry struct {
 	InputTokens uint64 `json:"input_tokens"`
 	// LastHitAgeSeconds is the age of the last cache hit; -1 when never.
 	LastHitAgeSeconds float64 `json:"last_hit_age_seconds"`
+	// CacheWriteTTLSeconds is the longest cache-write TTL observed for the
+	// pair (300 = ephemeral_5m, 3600 = ephemeral_1h; 0 when no breakdown
+	// was seen). The freshness window extends to this TTL when longer than
+	// the fleet default.
+	CacheWriteTTLSeconds int `json:"cache_write_ttl_seconds,omitempty"`
 	// Warm reports whether the pair counts as warm for the reorder
-	// tie-break (hit ratio >= CacheWarmRatio and last hit within
-	// CacheWarmMaxAge).
+	// tie-break (hit ratio >= CacheWarmRatio and last hit within the
+	// freshness window — CacheWarmMaxAge, extended by the observed
+	// cache-write TTL).
 	Warm bool `json:"warm"`
 }
 
@@ -108,10 +143,12 @@ func (t *CacheStateTracker) Snapshot() map[string]CacheStateSnapshotEntry {
 	for key, e := range t.entries {
 		hits := e.hitTokens.Load()
 		input := e.inputTokens.Load()
+		window := e.freshnessWindow()
 		entry := CacheStateSnapshotEntry{
-			Model:             key.Model,
-			Provider:          key.Provider,
-			LastHitAgeSeconds: -1,
+			Model:                key.Model,
+			Provider:             key.Provider,
+			LastHitAgeSeconds:    -1,
+			CacheWriteTTLSeconds: int(e.ttlSeconds.Load()),
 		}
 		if input > 0 {
 			entry.HitRatio = float64(hits) / float64(input)
@@ -122,15 +159,28 @@ func (t *CacheStateTracker) Snapshot() map[string]CacheStateSnapshotEntry {
 			entry.LastHitAgeSeconds = age.Seconds()
 		}
 		entry.Warm = entry.HitRatio >= CacheWarmRatio &&
-			entry.LastHitAgeSeconds >= 0 && ageWithin(entry.LastHitAgeSeconds, CacheWarmMaxAge)
+			entry.LastHitAgeSeconds >= 0 && ageWithin(entry.LastHitAgeSeconds, window)
 		out[fmt.Sprintf("%s:%s", key.Model, key.Provider)] = entry
 	}
 	return out
 }
 
+// freshnessWindow returns the pair's freshness window: the fleet
+// CacheWarmMaxAge, extended to the observed cache-write TTL when that is
+// longer (Gateway Hardening II — a 1h ephemeral write keeps the prefix live
+// an hour).
+func (e *cacheStateEntry) freshnessWindow() time.Duration {
+	window := CacheWarmMaxAge
+	if ttl := time.Duration(e.ttlSeconds.Load()) * time.Second; ttl > window {
+		window = ttl
+	}
+	return window
+}
+
 // Warm reports whether the (model, provider) pair counts as warm for the
 // reorder tie-break: observed hit ratio at or above CacheWarmRatio with the
-// last hit inside CacheWarmMaxAge. Nil-safe (cold).
+// last hit inside the pair's freshness window (CacheWarmMaxAge, extended by
+// the observed cache-write TTL). Nil-safe (cold).
 func (t *CacheStateTracker) Warm(model, provider string) bool {
 	if t == nil {
 		return false
@@ -150,7 +200,7 @@ func (t *CacheStateTracker) Warm(model, provider string) bool {
 	if last == 0 {
 		return false
 	}
-	return ageWithin(time.Since(time.Unix(0, last)).Seconds(), CacheWarmMaxAge)
+	return ageWithin(time.Since(time.Unix(0, last)).Seconds(), e.freshnessWindow())
 }
 
 func ageWithin(ageSeconds float64, max time.Duration) bool {

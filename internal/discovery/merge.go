@@ -426,13 +426,14 @@ func pricingEntryFromOverride(p config.PricingOverride) *PricingEntry {
 		return nil
 	}
 	return &PricingEntry{
-		InputCostPer1M:       p.InputCostPer1M,
-		OutputCostPer1M:      p.OutputCostPer1M,
-		PeakInputCostPer1M:   p.PeakInputCostPer1M,
-		PeakOutputCostPer1M:  p.PeakOutputCostPer1M,
-		CachedInputCostPer1M: p.CachedInputCostPer1M,
-		CacheWriteCostPer1M:  p.CacheWriteCostPer1M,
-		Currency:             "USD",
+		InputCostPer1M:        p.InputCostPer1M,
+		OutputCostPer1M:       p.OutputCostPer1M,
+		PeakInputCostPer1M:    p.PeakInputCostPer1M,
+		PeakOutputCostPer1M:   p.PeakOutputCostPer1M,
+		CachedInputCostPer1M:  p.CachedInputCostPer1M,
+		CacheWriteCostPer1M:   p.CacheWriteCostPer1M,
+		CacheWrite1hCostPer1M: p.CacheWrite1hCostPer1M,
+		Currency:              "USD",
 	}
 }
 

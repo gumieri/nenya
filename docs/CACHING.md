@@ -234,12 +234,24 @@ its meaning varies by provider:
   `cache_creation_tokens` for new writes; the three sum to the prompt, so the
   ratio is the true hit rate.
 - **OpenAI streaming** supplies only `prompt_tokens_details.cached_tokens` as a
-  hit, with no miss or creation count, so the ratio reads `1.0` for any cached
-  traffic rather than a full hit rate.
+  hit; the normalization derives the miss as the uncached remainder
+  (AUD-28/NENYA-240), so the ratio reads the true hit rate whenever any cache
+  dimension is present, and `0` only when no cache dimension is reported (or
+  traffic is uncached). Gateway Hardening II (9cc28690): an
+  Anthropic-relaying aggregator's details object may also carry
+  `cache_write_tokens` (the creation side; `input_tokens_details` accepted
+  equally for the Responses spelling) — the write folds into
+  `cache_creation_tokens`, the miss derives as the uncached remainder, and
+  hit + write + miss sum to the prompt, so the ratio reads true for that
+  shape. Native spellings keep precedence over the details keys.
+  ASSUMED SEMANTICS: `cached_tokens` is the read side EXCLUDING writes — an
+  aggregator that folds writes into `cached_tokens` would skew hit/miss while
+  the prompt stays right. The details spelling carries no per-TTL breakdown,
+  so the TTL-aware freshness window keeps its default for such pairs.
 - **OpenAI non-streaming** reads the same `prompt_tokens_details.cached_tokens`
-  field (fallback in `internal/proxy/usage.go`), so it behaves like the
-  streaming path: `1.0` for any cached traffic, `0` only when the upstream
-  reports neither hit nor miss. Native `cache_read_input_tokens` is also folded
+  field (fallback in `internal/proxy/usage.go`) and behaves like the streaming
+  path under the AUD-28 derivation: the true hit rate, `0` only when the
+  upstream reports neither hit nor miss. Native `cache_read_input_tokens` is also folded
   in when present.
 - **Gemini** native cached-content tokens (`cachedContentTokenCount`) are mapped
   onto `prompt_cache_hit_tokens`, with the uncached remainder
@@ -252,9 +264,10 @@ the Anthropic-native `cache_read_input_tokens`/`cache_creation_input_tokens`
 into these counters and derives the miss as the uncached remainder, so every
 shape whose input field *excludes* the cache dimensions (Anthropic-native, and
 Gemini-native via `cachedContentTokenCount`) satisfies `hit + miss + creation =
-prompt`. A shape whose input field *includes* them and reports no miss (the
-OpenAI decomposition, and the Anthropic-semantics-under-OpenAI-keys case) has no
-derived miss, so its ratio keeps the caveat above.
+prompt`. A shape whose input field *includes* them and reports no miss has the
+miss DERIVED as the uncached remainder (AUD-28/NENYA-240 in `openAITotals`:
+hit + miss + creation == prompt there too), so the ratio reads true; only a
+shape reporting neither hit nor miss keeps the caveat above.
 The field reports `0` both for "no prompt-cache traffic" and for a genuine 0% hit
 rate — the two are not distinguished. Above roughly 2^53 accumulated tokens the
 value becomes approximate (numerator and denominator round independently), so do

@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.22.0] - 2026-12-11
+
+### Added
+
+- **Upstream OAuth client**: primitives (discovery, PKCE, DCR, sealed token store, loopback enforcement, CI ratchet) + the full flow library (authorize/exchange/refresh, RFC 9728 metadata) with two review-hardening rounds and http-loopback rejection pins
+- **MCP stale-catalog resilience**: last-known tools served through server outages — generation-gated recovery, status latch + dead-server surfacing, keepalive-flip recovery gate, streamable-transport-gone classification pin
+- **Identity defenses**: live identity strip on streaming surfaces (cross-round span bookkeeping); identity-in-prompt hygiene screen (session-identity disclosure, rune-safe holdback); identity_screen spotlight rows
+- **Skill-derived instruction content spotlight-enveloped** (always-envelope posture, depth pairing, frontmatter discriminator, unterminated-fence EOF flush)
+- **Cross-target stream continuation** with partial-answer prefill (opt-in) + multi-hop anchoring; injected empty-stream terminals label `reason=empty`; pooled-buffer ownership audit (close-vs-read alias kill)
+- **Tool JSON-schema dialect sanitizer** (target-aware, provenance-gated, shared-tools snapshot)
+- **1h cache-write pricing dimension** threaded through billing — TTL-derived rate at the published ratio; every gate survives TTL-only usage shapes
+- **Media-budget recovery ladder** (corrective generations, decline relay, 413 exemption) + magic-byte inline-image validation
+- **Gzip request bodies** accepted with decompressed-size accounting (atomic budget, framing-reset pin)
+- **Head-await** on `/v1/responses` and `/proxy/*` SSE: first effective frame before the first client write (real breaker charge, stall-bounded reads, honest kinds)
+- **Reasoning-class header-wait headroom** (10m default) · **affinity header family** emission (one identity, every provider spelling) · **empty-assistant content normalization** on tool-call turns · **TTL-aware cache-warmth freshness window** (1h prefixes stay warm)
+
+### Fixed
+
+- **Canary marker template no longer doubles the prefix** — emissions were `NENYA-CANARY-NENYA-CANARY-<hex>`; the tripwire still matched, but the emitted marker never matched the harness-exemption regex
+- **Refusal taxonomy** (5 rounds): policy refusals never charge provider health; sticky carve-out, phrase gap, embedded-200 guard, head-error probe-slot release, failover on the wired sites, empty-body fail reason
+- **Summary validation rounds 1–2**: ship-size validation, locale tails, site-scoped fence exemption, truthfulness; the window cache stores the shipped-size artifact; CJK + indented-continuation fixtures strengthened
+- **Streaming/adapter review rounds 1–4**: consumed deltas never start clocks, exact caps, escape trim, coherent streaming markers, guarded tool_choice, typed degradation for Anthropic server-side tool search
+- **Exfil NENYA-147 boundary pins**: normalization-sensitive splits, streaming artifact boundary, EOF evaluation, audit corrections
+- `max_body_bytes` upper sanity bound (budget-overflow footgun); primary-path decode denial attribution
+
+### Changed
+
+- Charging-invariant pins (truncated/empty-200, declined relay, exhaustion relay, reservation release, recency corrective slot); mutation-observable assertions for nested-close/frontmatter pins; US spelling per misspell gate
+
+*Full per-commit list: see the GitHub release page (auto-generated).*
+
 ## [0.21.0] - 2026-12-02
 
 ### Added

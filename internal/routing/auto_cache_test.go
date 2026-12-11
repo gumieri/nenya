@@ -284,7 +284,9 @@ func TestAutoCacheBreakpointsAlreadyAnchoredOutcome(t *testing.T) {
 }
 
 func pipelineCanaryMarker() string {
-	return pipeline.CanaryMarker("0123456789abcdef0123456789abcdef")
+	// Production construction: GenerateCanary already carries the prefix
+	// (the marker template must not repeat it — doubled-prefix round trip).
+	return pipeline.CanaryMarker(pipeline.CanaryPrefix + "0123456789abcdef0123456789abcdef")
 }
 
 func systemText(body map[string]interface{}) string {

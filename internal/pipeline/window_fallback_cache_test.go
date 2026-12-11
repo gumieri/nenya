@@ -27,6 +27,7 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 	var failing atomic.Bool
 	failing.Store(true) // engine is down for the first compaction
 
+	var served atomic.Pointer[string]
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		n := calls.Add(1)
@@ -35,9 +36,11 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"message":"engine down"}}`))
 			return
 		}
+		content := "summary-" + uint64String(n)
+		served.Store(&content)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"summary-` +
-			uint64String(n) + `"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":` +
+			jsonQuote(content) + `}}]}`))
 	}))
 	defer up.Close()
 
@@ -110,16 +113,23 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 	if gotEntries == 0 {
 		t.Fatal("the recovered engine summary was not cached")
 	}
-	// The cached head is the ENGINE summary (the compaction wraps it in the
-	// summary envelope, so assert on the cache entry itself).
+	// The cached head is the ENGINE summary at its SHIPPED size (round 2 of
+	// 06d4cf8a: the window caches the validated, final-size artifact — what
+	// ships is what's cached). SummaryMaxRunes=64 is below the envelope
+	// overhead, so headRuneBudget degenerates to 1 and the engine text
+	// trims to its leading rune; the invariant under test is that the
+	// cached entry is the engine output (never the truncation fallback).
 	cache.mu.Lock()
 	var cachedSummary string
 	for _, elem := range cache.entries {
 		cachedSummary = elem.Value.(*summaryCacheEntry).summary
 	}
 	cache.mu.Unlock()
-	if !strings.Contains(cachedSummary, "summary-") {
-		t.Fatalf("the cached head is not the engine summary: %q", cachedSummary)
+	if cachedSummary == "" || strings.Contains(cachedSummary, "alpha") {
+		t.Fatalf("the cached head is the truncation fallback, not the engine summary: %q", cachedSummary)
+	}
+	if servedContent := served.Load(); servedContent == nil || !strings.HasPrefix(*servedContent, cachedSummary) {
+		t.Fatalf("the cached head is not the engine summary at its shipped size: cached=%q served=%v", cachedSummary, served.Load())
 	}
 	if strings.Contains(serialize(payload2), "alpha") {
 		t.Fatalf("the engine summary must replace truncated history: %s", serialize(payload2))

@@ -51,7 +51,7 @@ type Host interface {
 	// RecordChatUsageTotals records the per-model usage counters.
 	RecordChatUsageTotals(gw *gateway.NenyaGateway, model string, totals stream.UsageTotals)
 	// RecordCostAndBilling records cost and one billing request.
-	RecordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, servedModel string, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens int)
+	RecordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, servedModel string, inputTokens, cachedInputTokens, cacheWriteTokens, cacheWrite1hTokens, outputTokens int)
 	// RecordNonStreamingMetrics records per-target non-streaming metrics.
 	RecordNonStreamingMetrics(gw *gateway.NenyaGateway, target routing.UpstreamTarget, agentName string, outputTokens, cacheHitTokens, cacheMissTokens, cacheCreationTokens, reasoningTokens int)
 	// RecordNonStreamingStats records per-model non-streaming Stats counters.

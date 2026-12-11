@@ -544,7 +544,7 @@ func demoteGeminiMidSessionSystem(deps *SanitizeDeps, messages []interface{}) bo
 		if !ok {
 			break
 		}
-		if role, _ := msg["role"].(string); role != "system" {
+		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		head++
@@ -574,18 +574,18 @@ func demoteGeminiMidSessionSystem(deps *SanitizeDeps, messages []interface{}) bo
 		}
 		role, _ := msg["role"].(string)
 
-		switch role {
-		case "system":
+		switch {
+		case util.IsSystemChatRole(role):
 			changed = true
 			if inToolRun {
 				pending = append(pending, msg)
 				continue
 			}
 			result = append(result, demoted(msg))
-		case "tool":
+		case role == "tool":
 			inToolRun = true
 			result = append(result, msgRaw)
-		case "assistant":
+		case role == "assistant":
 			if _, hasToolCalls := msg["tool_calls"]; !hasToolCalls {
 				flushGeminiPending(&pending, &inToolRun, &result, demoted)
 			}
@@ -601,11 +601,11 @@ func demoteGeminiMidSessionSystem(deps *SanitizeDeps, messages []interface{}) bo
 	flushGeminiPending(&pending, &inToolRun, &result, demoted)
 
 	if changed {
+		// len(result) == len(messages) invariant: every message is appended
+		// exactly once (the pending buffer flushes into result before the
+		// loop ends), so no tail cleanup is needed here.
 		copy(messages, result)
-		if tail := len(messages) - len(result); tail > 0 {
-			clear(messages[len(result):]) // nil out drained tail slots
-		}
-		deps.Logger.Debug("demoted mid-session system messages for gemini prefix stability", "count", len(messages)-countGeminiLeadingSystem(result))
+		deps.Logger.Debug("demoted mid-session system messages for gemini prefix stability", "post_head_messages", len(messages)-countGeminiLeadingSystem(result))
 	}
 	return changed
 }
@@ -643,8 +643,9 @@ func demoteMessageToUser(msg map[string]interface{}) {
 	}
 }
 
-// countGeminiLeadingSystem counts the contiguous system run at the head of
-// the message slice (used for debug logging only).
+// countGeminiLeadingSystem counts the contiguous SYSTEM-CLASS run (system
+// and developer roles) at the head of the message slice (used for debug
+// logging only).
 func countGeminiLeadingSystem(messages []interface{}) int {
 	n := 0
 	for _, msgRaw := range messages {
@@ -652,7 +653,7 @@ func countGeminiLeadingSystem(messages []interface{}) int {
 		if !ok {
 			break
 		}
-		if role, _ := msg["role"].(string); role != "system" {
+		if role, _ := msg["role"].(string); !util.IsSystemChatRole(role) {
 			break
 		}
 		n++

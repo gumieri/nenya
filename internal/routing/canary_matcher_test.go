@@ -18,7 +18,7 @@ import (
 // multi-turn conversation could be censused as one-shot.
 func TestCanaryMatcherEnvelopeAgreement(t *testing.T) {
 	bare := "let me repeat the token: " + pipeline.CanaryPrefix + "0123456789abcdef0123456789abcdef"
-	enveloped := pipeline.CanaryMarker("0123456789abcdef0123456789abcdef")
+	enveloped := pipeline.CanaryMarker(pipeline.CanaryPrefix + "0123456789abcdef0123456789abcdef")
 
 	// Routing census: the bare token is REAL history; only the enveloped
 	// trailer is gateway-produced. Two messages, one quoting the token:

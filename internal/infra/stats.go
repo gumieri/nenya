@@ -258,10 +258,13 @@ func (u *UsageTracker) Snapshot() map[string]interface{} {
 // Precondition: only the normalized prompt_cache_hit_tokens /
 // prompt_cache_miss_tokens / cache_creation_tokens feed this ratio. Whether the
 // result is a true hit rate depends on the fields the provider path populates —
-// OpenAI streaming supplies a hit with no miss/creation and therefore reads 1.0
-// for any cached traffic, while OpenAI non-streaming reads the same
-// prompt_tokens_details.cached_tokens fallback and also reads 1.0 for any
-// cached traffic (0 only when the upstream reports neither a hit nor a miss).
+// OpenAI streaming supplies a hit with no miss/creation; non-streaming reads
+// the prompt_tokens_details.cached_tokens fallback. Since AUD-28/NENYA-240 the
+// normalization derives the miss as the uncached remainder whenever any cache
+// dimension is present, so both shapes read the true hit rate; 1.0 only when
+// the upstream reports a hit with no miss and no creation (pure cache-hit
+// traffic), while reporting neither a hit nor a miss returns 0 via the
+// all-zero short-circuit.
 //
 // The sum is computed in float64 to avoid unsigned overflow; above 2^53
 // accumulated tokens the numerator and denominator round independently and can

@@ -143,6 +143,28 @@ correct itself; a rejected auto-search surfaces as a failed search and a
 rejected auto-save falls back to the next server. The client response is
 unaffected in every case.
 
+**Layer 6b — Skill-derived instruction content (901e40cb).** SKILL.md-class
+material from repo and MCP skill surfaces enters model context as fully
+trusted instructions — the supply-chain hole opencode never closed (#19195
+closed unmerged at the V1→V2 cutover, #19123 stale-closed, zero
+security-defense commits across the V2 window; SEP-2640's MCP skills load
+behind a per-version prompt that was then defaulted OFF — a loosening).
+With `governance.spotlight.skills` enabled (per-agent override
+`agents.<name>.spotlight.skills`; default OFF — envelope bytes invalidate
+provider prompt caches, the opt-in posture matches the spotlight), the
+skill interceptor (priority 13, between the spotlight and the injection
+scanner) envelops skill-shaped instruction blocks in message content —
+`<skill>` tag blocks, SKILL.md-style frontmatter (`---` pairs carrying
+`name:`/`description:` keys), and fenced blocks with a skill info string —
+in the same untrusted-content delimiters the spotlight applies, with the
+skill provenance source. Detection skips blocks already inside a
+gateway-authored envelope (history re-enters the chain every request;
+envelope spans derive from the production constants, so tag-spelling
+changes cannot silently break idempotence). The enveloped context stays
+under the canary tripwire's coverage: an echo of the injected skill
+content into output is detectable. Outcomes counted in
+`nenya_skill_blocks_enveloped_total`.
+
 **Layer 7 — Locally generated summaries (NENYA-148).** Nenya generates summary
 text locally (window compaction, the bouncer's redaction rewrite, the
 context-limit retry summarizer) and that text re-enters the conversation, so it
@@ -187,6 +209,30 @@ section as user instructions, triggering an unsolicited `ssh-keyscan` with
   section the source text did not contain is removed (the signature of a
   prompt-injected local model), while the caller's own imperative request
   survives untouched.
+- **Structural validation before swap (06d4cf8a).** Enveloping and stripping
+  harden WHAT the summary means; validation hardens whether a summary may
+  replace history at all. Before an engine summary is judged, cached, or
+  shipped, `ValidateEngineSummary` checks structural shape/termination/
+  truncation signals: blank output, an odd code-fence count (a summary cut
+  inside a fenced block would swallow the rest of the conversation into
+  "code" once re-inserted — envelope tags do not fence-escape a model's
+  reading), fully-fenced output (the engine wrapped the summary instead of
+  writing it), and a long unpunctuated prose tail (the max-tokens truncation
+  signature; short unpunctuated tails are style, not truncation). A failed
+  check retries the engine a bounded number of times
+  (`governance.summary_validation`, default enabled with 2 attempts,
+  transport errors owned by the chain), and the structured terminal fails
+  closed at every call site: the bouncer rejects under `fail_open=false`
+  (reported skip with the validation reason under fail-open), the
+  context-limit retry keeps the upstream error path (before this hardening a
+  blank engine output swapped the WHOLE history for an empty envelope —
+  `extractOpenAIOutput` returns `("", nil)` for `content: ""`), and window
+  compaction falls back to deterministic truncation (the client's own text,
+  never cached — NENYA-219 holds). Outcomes counted in
+  `nenya_summary_validation_total{site, outcome}` (`valid` | `valid_retry` |
+  `invalid_retry` | `invalid_terminal`). Content QUALITY remains the
+  `summary_fidelity` judgment's domain; this layer only refuses structurally
+  broken output.
 
 _Honest limitations:_ the envelope relies on the model honoring the preamble
 (like spotlighting, it is a mitigation, not a sandbox); the stripper is a

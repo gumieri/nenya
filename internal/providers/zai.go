@@ -3,6 +3,8 @@ package providers
 import (
 	"net/url"
 	"strings"
+
+	"github.com/nenya/internal/util"
 )
 
 func zaiSpec() ProviderSpec {
@@ -160,7 +162,9 @@ func zaiFilterMessages(deps *SanitizeDeps, messages []interface{}, validToolCall
 }
 
 func zaiShouldSkipMessage(role, content string, msg map[string]interface{}) bool {
-	if content == "" && role != "tool" && role != "assistant" && role != "system" {
+	// Keep in sync with adapter/zai.go shouldDropMessage (the two MUST
+	// stay in sync): an empty system-class message is a persona carrier.
+	if content == "" && role != "tool" && role != "assistant" && !util.IsSystemChatRole(role) {
 		return true
 	}
 

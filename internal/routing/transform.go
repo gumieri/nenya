@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/adapter"
@@ -215,6 +216,29 @@ func applyProviderSanitize(deps TransformDeps, payload map[string]interface{}, p
 	spec.SanitizeRequest(sanitizeDeps, payload)
 }
 
+// MaxAffinityKeyLen is the documented upstream bound for affinity keys:
+// opencode #67397 clamps prompt_cache_key and per-provider affinity
+// headers (x-grok-conv-id, x-session-affinity) to 64 chars when lowering.
+// Deterministic truncation keeps per-provider affinity stable across turns
+// (same id → same 64-prefix).
+const MaxAffinityKeyLen = 64
+
+// TruncateAffinityKey clamps an affinity key to MaxAffinityKeyLen bytes on
+// a rune boundary: the documented bound is a byte count, and slicing a
+// multi-byte UTF-8 sequence mid-rune would coerce to U+FFFD at JSON marshal
+// (deterministic, but the emitted key is mangled). ASCII passes through
+// unchanged.
+func TruncateAffinityKey(s string) string {
+	if len(s) <= MaxAffinityKeyLen {
+		return s
+	}
+	out := s[:MaxAffinityKeyLen]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
 // injectPromptCacheKey injects a stable cache key into the request body for
 // providers that support prompt caching (xAI, OpenAI). Controlled by
 // prefix_cache.enabled in config; a client-supplied prompt_cache_key always
@@ -233,6 +257,20 @@ func injectPromptCacheKey(deps TransformDeps, payload map[string]interface{}, pr
 		return
 	}
 
+	// A client-supplied key always wins — clamped to the documented
+	// 64-char bound BEFORE the convention gate: the header convention
+	// keeps the body free of INJECTED keys, but a client-supplied field
+	// rides the body verbatim on every convention, so the bound applies
+	// everywhere. String-typed values only — non-string JSON values pass
+	// untouched (the upstream validates the field's type). Truncation is
+	// rune-safe (Gateway Hardening II, opencode #67397).
+	if existing, ok := payload["prompt_cache_key"]; ok {
+		if s, isStr := existing.(string); isStr && len(s) > MaxAffinityKeyLen {
+			payload["prompt_cache_key"] = TruncateAffinityKey(s)
+		}
+		return
+	}
+
 	if deps.CacheAffinity == "header" {
 		// Header convention (NENYA-158): the identity rides the
 		// Session-Id header at dispatch; the body field stays clean.
@@ -240,10 +278,6 @@ func injectPromptCacheKey(deps TransformDeps, payload map[string]interface{}, pr
 	}
 	lower := strings.ToLower(providerName)
 	if lower != "xai" && lower != "openai" && deps.CacheAffinity != "body" {
-		return
-	}
-
-	if _, exists := payload["prompt_cache_key"]; exists {
 		return
 	}
 
@@ -356,7 +390,7 @@ func shouldInjectSystem(firstMsg map[string]interface{}, agent config.AgentConfi
 		return true
 	}
 	role, ok := firstMsg["role"].(string)
-	if !ok || role != "system" {
+	if !ok || !util.IsSystemChatRole(role) {
 		return true
 	}
 	return false
@@ -917,6 +951,15 @@ func TransformRequestForUpstream(deps TransformDeps, params TransformParams, pay
 	// same ID param-compat sanitization above used.
 	capSnapshot := snapshotTokenCaps(payload)
 	normalizeTargetParams(deps, payload, resolveParamCompatRules(&deps.Config.Governance), modelName, deps.SourceFormat)
+	// The tool-schema dialect pass joins the same target-aware stage
+	// (4a01f289): the neutral sanitize already ran (SanitizePayload at
+	// the top of this pass), so the strict rewrite sees an inlined,
+	// budget-capped tree. The rewrite mutates nested maps IN PLACE and
+	// the corrective lineage re-marshals the SHARED payload without a
+	// clone — so the pass snapshots the tools and the snapshot restores
+	// them next to the cap snapshot below (the same discipline as
+	// snapshotTokenCaps, NENYA-179 review).
+	toolSnap := normalizeToolSchemas(deps, payload, resolveToolSchemaCompatRules(&deps.Config.Governance), modelName)
 
 	inputBudget := resolveTransformInputBudget(deps, finalModel, maxContext, util.EffectiveOutputTokens(payload, effectiveMaxOutput))
 	historyTrimmed := false
@@ -954,6 +997,7 @@ func TransformRequestForUpstream(deps TransformDeps, params TransformParams, pay
 	newBody, err := json.Marshal(payload)
 	restoreOriginalModel(sharedPayload, origModel)
 	capSnapshot.restore(sharedPayload)
+	toolSnap.restore(sharedPayload)
 
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to marshal transformed request: %v", err)
