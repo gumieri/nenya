@@ -1160,8 +1160,9 @@ func (r *SSETransformingReader) finishOnContextDone(p []byte) (int, error) {
 		r.closed = true
 		r.observer.OnStreamClose(err)
 	}
-	// Terminal-state consistency with the other funnels: post-terminal
-	// reads funnel via the err branch, not a ctx re-entry.
+	// Terminal-state consistency with the other funnels: r.err mirrors
+	// the terminal even though post-terminal reads re-enter via the ctx
+	// branch (checked first); the value is idempotent on re-entry.
 	r.err = err
 	return r.finishWithError(err)
 }
