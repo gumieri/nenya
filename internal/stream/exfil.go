@@ -280,15 +280,13 @@ func (g *ExfilGuard) SetIdentityScreen(markers []string, action string) {
 	if len(markers) == 0 {
 		return
 	}
-	// Streaming strip requires cross-round span bookkeeping (the window
-	// retains spliced markers for several rounds and the hold re-scans
-	// pending bytes) — not built yet; the naive strip produced a corrupted
-	// double-splice with a fragment leak. Log is the safe effective action
-	// on streams; buffered surfaces and summaries strip via
-	// inspectIdentityTexts / StripSummaryIdentity (aff26600 follow-up).
-	if action == config.IdentityActionStrip {
-		action = config.IdentityActionLog
-	}
+	// Strip is LIVE on streams (4f045b72): scanIdentity appends marker
+	// spans and the hold/splice machinery handles chunk-boundary removal —
+	// the same cross-round discipline the URL spans are pinned under (the
+	// naive pre-scaffolding strip corrupted with a double-splice and a
+	// fragment leak; the span path replaced it and is pinned:
+	// TestIdentityScreenStripStripsOnStreams drives the split-marker
+	// corruption scenario).
 	g.identityMarkers = markers
 	g.identityAction = action
 }
@@ -523,7 +521,10 @@ func clipSpansWithin(spans []windowSpan, cut int) []windowSpan {
 		if end > cut {
 			end = cut
 		}
-		out = append(out, windowSpan{start: s.start, end: end})
+		// The placeholder rides the clip: an identity span clipped at the
+		// cut must keep its own redaction text, not the URL default
+		// (4f045b72).
+		out = append(out, windowSpan{start: s.start, end: end, placeholder: s.placeholder})
 	}
 	return out
 }
@@ -956,11 +957,11 @@ func (g *ExfilGuard) scanIdentity(windowStr string, prevWindowBytes, contentLen 
 				g.metrics.RecordIdentityDisclosure(g.identityAction)
 			}
 			if g.identityAction == config.IdentityActionStrip {
-				// Follow-up scaffolding (aff26600): unreachable in
-				// production while SetIdentityScreen coerces strip→log on
-				// streams — kept as the streaming-strip follow-up's
-				// foundation. The live strip paths are the buffered
-				// surfaces and engine summaries.
+				// The strip span joins the URL spans (4f045b72 — live on
+				// streams): holdCut pulls the cut back across a straddling
+				// marker (no fragment leak), clipSpansWithin bounds the
+				// splice to the emitted prefix (no double-splice), and the
+				// held tail re-enters next round whole.
 				spans = append(spans, windowSpan{start: fStart, end: fEnd, placeholder: pipeline.IdentityRedactedPlaceholder})
 			}
 			if reason == "" {

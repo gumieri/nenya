@@ -7,6 +7,7 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/pipeline"
 )
 
 // TestIdentityScreenPrefixHoldWithholdsIntermediateEmit pins the
@@ -35,15 +36,13 @@ func TestIdentityScreenPrefixHoldWithholdsIntermediateEmit(t *testing.T) {
 	}
 }
 
-// TestIdentityScreenStripCoercesToLogOnStreams pins the safe streaming
-// action (aff26600): streaming strip requires cross-round span
-// bookkeeping that is not built yet (the naive strip produced a corrupted
-// double-splice with a fragment leak), so a strip-configured guard
-// COERCES to log on streams — content passes untouched, the detection is
-// counted, and no corruption occurs. Buffered surfaces and summaries
-// strip via inspectIdentityTexts / StripSummaryIdentity (pinned in their
-// own packages).
-func TestIdentityScreenStripCoercesToLogOnStreams(t *testing.T) {
+// TestIdentityScreenStripStripsOnStreams pins the LIVE streaming strip
+// (4f045b72): the marker is stripped from the client-visible output —
+// including the corruption scenario that forced the aff26600 coercion
+// (the marker SPLIT across chunks: the hold re-assembles it and the
+// splice removes it whole — no double-splice, no fragment leak) — and
+// the detection is counted once with the strip action.
+func TestIdentityScreenStripStripsOnStreams(t *testing.T) {
 	metrics := infra.NewMetrics()
 	g := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, metrics)
 	g.DisableURLPolicy()
@@ -65,19 +64,52 @@ func TestIdentityScreenStripCoercesToLogOnStreams(t *testing.T) {
 	out.WriteString(flush)
 
 	full := out.String()
-	if !strings.Contains(full, marker) {
-		t.Fatalf("the coerced log action must pass the content intact (any splice is corruption):\n%s", full)
+	if strings.Contains(full, marker) {
+		t.Fatalf("the strip action must not leak the marker:\n%s", full)
+	}
+	if strings.Count(full, pipeline.IdentityRedactedPlaceholder) != 1 {
+		t.Fatalf("exactly one redaction placeholder expected:\n%s", full)
+	}
+	if !strings.Contains(full, "the session key is") || !strings.Contains(full, " and nothing else.") {
+		t.Fatalf("the surrounding text must survive:\n%s", full)
 	}
 	var buf bytes.Buffer
 	metrics.WritePrometheus(&buf)
 	// The LABELED series forms (a bare name matches the unconditional
 	// HELP line — the vacuous-assertion trap): the EFFECTIVE action is
-	// log, and the detection is counted exactly once (the reported dedupe).
-	if !strings.Contains(buf.String(), `action="log"`) {
-		t.Fatalf("the effective action is not log:\n%s", buf.String())
+	// strip, and the detection is counted exactly once (the reported dedupe).
+	if !strings.Contains(buf.String(), `action="strip"`) {
+		t.Fatalf("the effective action is not strip:\n%s", buf.String())
 	}
 	if strings.Count(buf.String(), `nenya_identity_disclosures_total{`) != 1 {
 		t.Fatalf("the detection must be counted once:\n%s", buf.String())
+	}
+}
+
+// TestIdentityScreenStripWholeMarkerImmediate pins the complete-marker
+// fast path: the whole marker in one chunk splices immediately
+// (extendCompletedSpans streams the placeholder without holding).
+func TestIdentityScreenStripWholeMarkerImmediate(t *testing.T) {
+	metrics := infra.NewMetrics()
+	g := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, metrics)
+	g.DisableURLPolicy()
+	marker := "ses_1a2b3c4d5e6f7g8h9h0i"
+	g.SetIdentityScreen([]string{marker}, config.IdentityActionStrip)
+
+	c, action, _ := g.FilterContent("session " + marker + " echoed")
+	if action != ActionRedact {
+		t.Fatalf("the strip action must redact, got %v", action)
+	}
+	if strings.Contains(c, marker) {
+		t.Fatalf("the marker must not survive in the emit:\n%s", c)
+	}
+	f, _ := g.Flush()
+	full := c + f
+	if strings.Count(full, pipeline.IdentityRedactedPlaceholder) != 1 {
+		t.Fatalf("exactly one placeholder expected:\n%s", full)
+	}
+	if !strings.Contains(full, "session") || !strings.Contains(full, "echoed") {
+		t.Fatalf("the surrounding text must survive:\n%s", full)
 	}
 }
 
