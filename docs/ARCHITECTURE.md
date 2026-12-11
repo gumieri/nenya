@@ -1452,9 +1452,9 @@ Providers sometimes truncate an SSE stream mid-generation: the client has receiv
 3. **Attempt budget** — `stream_continuation.max_attempts` (default `2`, capped at `5`) bounds the total attempts _including_ the original request, so amplification is bounded.
 4. **Transparency** — Continuation chunks are appended to the same SSE stream; the client sees one seamless response.
 
-Metrics: `nenya_stream_interrupts_total{model,provider,reason}` counts interrupted upstream streams (`reason="timeout"`), and `nenya_stream_continuations_total{model,provider,reason}` counts continuations by outcome: `recovered`, `gave_up_no_content`, `gave_up_tool_call`, `gave_up_redispatch`, or `gave_up_exhausted`.
+Metrics: `nenya_stream_interrupts_total{model,provider,reason}` counts interrupted upstream streams (`reason="timeout"`, `"truncated"` for a mid-generation cut, or `"empty"` for a content-less stream — 352a3a99), and `nenya_stream_continuations_total{model,provider,reason}` counts continuations by outcome: `recovered`, `gave_up_no_content`, `gave_up_tool_call`, `gave_up_redispatch`, or `gave_up_exhausted`.
 
-Cross-model fallback resume is not implemented: `stream_continuation.same_model_only` defaults to `true`, and an explicit `false` currently opts out of continuation entirely.
+Cross-model fallback resume is opt-in (345cedc3): `stream_continuation.same_model_only` defaults to `true`; an explicit `false` resumes onto the next eligible failover candidate — skipping wire formats that break the transformer carry-over — and falls back to the same target when none exists.
 
 ## Sticky Session Routing (SessionRouter)
 

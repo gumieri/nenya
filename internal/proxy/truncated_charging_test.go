@@ -26,7 +26,10 @@ import (
 // DISTINCT from the truncation signal
 // (nenya_stream_interrupts_total{reason="truncated"}): a cut with content
 // never counts as empty; a transport error at the head charges but is
-// never mislabeled as empty; and with empty_stream_as_error enabled the
+// never mislabeled as empty; the injected-terminal interrupt label
+// SPLITS the shapes (352a3a99): reason="empty" for a content-less
+// stream, reason="truncated" for a mid-generation cut; and with
+// empty_stream_as_error enabled the
 // empty head charges and fails over AT THE HEAD PROBE (before any SSE
 // reader exists) with the count made exactly once — the reader never runs
 // to double-count it (NENYA-160).
