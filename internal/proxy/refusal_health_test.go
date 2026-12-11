@@ -516,7 +516,7 @@ func TestHeadErrorRefusalSkipsHealthCharge(t *testing.T) {
 // sibling. Pre-fix the branch set no fail reason and lenient blocked on
 // failReasonNone (a generic 503 despite a healthy sibling); failReasonStream
 // was also wrong — its lenient case gates on target.Cooling, which only the
-// 429 pair-marking sets, so a CB charge alone stays blocked.
+// build-time flags set (a CB charge alone leaves it false).
 func TestStickyLenientEmptyBodyFailsOver(t *testing.T) {
 	upA, urlA := newCountingRefusalUpstream(t, http.StatusOK, "")
 

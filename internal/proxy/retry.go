@@ -447,9 +447,10 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 		}
 		// Round 4: the charged target is a provider-fault outcome — map to
 		// failReason5xx (lenient allows it unconditionally). failReasonStream
-		// would gate on target.Cooling, which only markRateLimitedPair sets:
-		// a CB charge alone leaves Cooling=false and the sweep stays blocked
-		// (observed: reason=6, sticky blocks, exhausted 503).
+		// would gate on target.Cooling, which only the build-time flags set
+		// (breaker-open at build, routing/targets.go — a CB charge during the
+		// sweep leaves it false) and the sweep stays blocked (observed:
+		// reason=6, sticky blocks, exhausted 503).
 		rl.lastFailReason = failReason5xx
 		rl.ctxLogger.Warn("empty non-streaming response from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
