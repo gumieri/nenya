@@ -124,7 +124,8 @@ func metricsString(p *Proxy) string {
 // emptyResponseCount extracts the accumulated VALUE of the
 // nenya_empty_responses_total{kind="stream"} series (0 when absent).
 // Counting series LINES cannot see double-counting: two increments
-// accumulate on one line.
+// accumulate on one line. The parser assumes space-free label values
+// (true for the guarded fixture labels — revisit if it generalizes).
 func emptyResponseCount(m string) int64 {
 	for _, line := range strings.Split(m, "\n") {
 		if !strings.HasPrefix(line, "nenya_empty_responses_total{") {
@@ -182,7 +183,10 @@ func TestTruncatedStreamChargesNotCountedAsEmpty(t *testing.T) {
 	}
 
 	// The charge: the breaker opened on the first failure (threshold 1),
-	// so the second request is refused locally without a dispatch.
+	// so the second request is refused locally without a dispatch. The
+	// 503 body ("All upstream targets exhausted") is identical for
+	// breaker-open and exhaustion shapes — the DISPATCH COUNT is the
+	// discriminating observation (M1-red proves the causal link).
 	rec2 := chargingChatRequest(t, p)
 	if rec2.Code != http.StatusServiceUnavailable {
 		t.Fatalf("second request after a charged truncation = %d, want a locally refused 503: %s", rec2.Code, rec2.Body.String())
@@ -193,12 +197,15 @@ func TestTruncatedStreamChargesNotCountedAsEmpty(t *testing.T) {
 }
 
 // TestEmpty200FlagOffCountsDistinct pins the flag-off empty-200 row as
-// observed: the empty head flows through the head probe UNCHARGED (the
-// flag-off early return), but the reader-sanitized exchange charges at
-// the done path, the always-on empty signal counts exactly once via the
-// reader's callback, and the DISTINCT empty-200 signal is the dedicated
-// nenya_empty_responses_total{kind="stream"} counter — a cut with content
-// never increments it (pinned in the truncation row).
+// observed. With the failover flag unset the HEAD PROBE IS DISABLED
+// ENTIRELY (headProbeEnabled false — probeStreamHead returns nil and
+// handleStreamHeadNoData is never entered), so the empty head flows
+// through trivially uncharged; the count lives at the reader callback
+// (stream.go ~781) and the charge at the done path (the injected
+// terminal is a provider failure per NENYA-27). The DISTINCT empty-200
+// signal is the dedicated nenya_empty_responses_total{kind="stream"}
+// counter — a cut with content never increments it (pinned in the
+// truncation row).
 func TestEmpty200FlagOffCountsDistinct(t *testing.T) {
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -225,12 +232,13 @@ func TestEmpty200FlagOffCountsDistinct(t *testing.T) {
 		t.Fatalf("the empty-200 signal must count exactly once, got %d:\n%s", got, m)
 	}
 
-	// The head-probe flow-through is uncharged, but the reader-sanitized
-	// empty exchange charges at the done path (the injected terminal is a
-	// provider failure per NENYA-27): the target is benched after the
-	// first request. The done-path interrupt label covers every injected
-	// terminal (empty included) — the DISTINCT empty-200 signal is the
-	// dedicated kind="stream" counter asserted above.
+	// The head probe is disabled in this fixture, so the flow-through is
+	// trivially uncharged; the reader-sanitized empty exchange charges at
+	// the done path (the injected terminal is a provider failure per
+	// NENYA-27): the target is benched after the first request. The
+	// done-path interrupt label covers every injected terminal (empty
+	// included — tracked as a follow-up) — the DISTINCT empty-200 signal
+	// is the dedicated kind="stream" counter asserted above.
 	rec2 := chargingChatRequest(t, p)
 	if rec2.Code != http.StatusServiceUnavailable {
 		t.Fatalf("second request after a charged empty-200 = %d, want a locally refused 503: %s", rec2.Code, rec2.Body.String())
@@ -303,8 +311,9 @@ func TestTransportErrorAtHeadChargedNotCountedAsEmpty(t *testing.T) {
 	p := newChargingStreamProxy(t, []string{up.URL}, false, false)
 
 	rec1 := chargingChatRequest(t, p)
-	if rec1.Code == http.StatusOK && !strings.Contains(rec1.Body.String(), "error") {
-		t.Fatalf("a transport failure must surface an error on the last target: %d %s", rec1.Code, rec1.Body.String())
+	// Exhausted()'s contract: 503 + the exhausted provider_error body.
+	if rec1.Code != http.StatusServiceUnavailable || !strings.Contains(rec1.Body.String(), "exhausted") {
+		t.Fatalf("a transport failure must surface the exhausted error on the last target: %d %s", rec1.Code, rec1.Body.String())
 	}
 	m := metricsString(p)
 	if strings.Contains(m, "nenya_empty_responses_total{") {
