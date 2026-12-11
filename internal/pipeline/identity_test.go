@@ -31,6 +31,9 @@ func TestCollectIdentityMarkers(t *testing.T) {
 				map[string]interface{}{"type": "text", "text": "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
 			}},
 			map[string]interface{}{"role": "user", "content": "conversation_id = conv_9f8e7d6c5b and my session uuid is 3f2504e0-4f89-11d3-9a0c-0305e82c3301"},
+			// An UNLABELED ses token: only the ses_ pattern captures it —
+			// the ses-mutation must turn this pin red (round 2 [L]).
+			map[string]interface{}{"role": "assistant", "content": "the token ses_5a4b3c2d1e0f9g8h7i6j appeared in the logs"},
 		},
 	}
 	markers := CollectIdentityMarkers(cfg, payload)
@@ -43,6 +46,7 @@ func TestCollectIdentityMarkers(t *testing.T) {
 		"4bf92f3577b34da6a3ce929d0e0e4736",
 		"conv_9f8e7d6c5b",
 		"3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+		"ses_5a4b3c2d1e0f9g8h7i6j",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("markers missing %q:\n%s", want, joined)
@@ -96,11 +100,22 @@ func TestCollectIdentityMarkersWordFPs(t *testing.T) {
 	payload := map[string]interface{}{
 		"messages": []interface{}{
 			map[string]interface{}{"role": "user", "content": "phrases_generator2abc1234567 broke; session id: password; session id: ses_1a2b3c4d5e6f7g8h9h0i"},
+			// Separator shape is INTENDED acceptance (round 2 [C]): a
+			// hyphenated opaque value is a plausible id — pin it so a
+			// future FP fix cannot silently remove it.
+			map[string]interface{}{"role": "user", "content": "session id: well-known"},
 		},
 	}
 	markers := CollectIdentityMarkers(cfg, payload)
-	if len(markers) != 1 || markers[0] != "ses_1a2b3c4d5e6f7g8h9h0i" {
-		t.Fatalf("markers = %v, want only the ses_ token (the word-FP patterns must not catalog)", markers)
+	joined := strings.Join(markers, "\n")
+	if !strings.Contains(joined, "ses_1a2b3c4d5e6f7g8h9h0i") {
+		t.Fatalf("the ses_ token is missing:\n%s", joined)
+	}
+	if !strings.Contains(joined, "well-known") {
+		t.Fatalf("the separator-shape acceptance was removed (round 2 [C] pinned it):\n%s", joined)
+	}
+	if strings.Contains(joined, "password") || strings.Contains(joined, "phrases_generator2") {
+		t.Fatalf("the word-FP patterns cataloged a plain word:\n%s", joined)
 	}
 }
 

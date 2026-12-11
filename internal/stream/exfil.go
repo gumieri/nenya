@@ -815,6 +815,9 @@ func (g *ExfilGuard) scanWindow(windowStr string, prevWindowBytes, contentLen in
 	reason := ""
 	if !g.urlPolicyDisabled {
 		spans, reason = g.scanURLTargets(windowStr, prevWindowBytes, contentLen)
+		// A URL-block round ends screening here: identity disclosures on
+		// the same round are not counted (observability-only accepted
+		// gap — the request is already being blocked).
 		if g.blocked {
 			return nil, reason
 		}

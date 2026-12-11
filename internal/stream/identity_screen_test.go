@@ -9,6 +9,32 @@ import (
 	"github.com/nenya/internal/infra"
 )
 
+// TestIdentityScreenPrefixHoldWithholdsIntermediateEmit pins the
+// prefix-hold's intermediate behavior (aff26600 round 2 [M]): with the
+// screen armed, a chunk's emit withholds at least the holdback window
+// (the longest marker minus one) — a possible marker head must not
+// precede the marker's completion — and Flush releases the withheld tail
+// intact. The holdback-off mutation fails this pin (the emit would carry
+// the full chunk); the streaming-strip follow-up builds on this
+// machinery, so the behavior must stay bound.
+func TestIdentityScreenPrefixHoldWithholdsIntermediateEmit(t *testing.T) {
+	metrics := infra.NewMetrics()
+	g := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, metrics)
+	g.DisableURLPolicy()
+	marker := "ses_" + strings.Repeat("a", 20) // 24 chars; holdback 23
+	g.SetIdentityScreen([]string{marker}, config.IdentityActionLog)
+
+	fresh := strings.Repeat("x", 40) + "see ses_1a2"
+	c, _, _ := g.FilterContent(fresh)
+	if len(c) > len(fresh)-23 {
+		t.Fatalf("the prefix-hold did not withhold the possible marker head: emitted %d of %d bytes", len(c), len(fresh))
+	}
+	f, _ := g.Flush()
+	if got := c + f; got != fresh {
+		t.Fatalf("the withheld tail was not released intact:\n%q", got)
+	}
+}
+
 // TestIdentityScreenStripCoercesToLogOnStreams pins the safe streaming
 // action (aff26600): streaming strip requires cross-round span
 // bookkeeping that is not built yet (the naive strip produced a corrupted

@@ -24,6 +24,9 @@ const (
 	maxIdentityMarkers = 8
 	// maxIdentityMarkerLen caps a single marker's length: identity values
 	// beyond this are correlation keys no reader needs preserved verbatim.
+	// MUST stay below exfilWindowRunes (stream): the prefix-hold's
+	// pending-suffix-of-window invariant relies on the holdback (a marker
+	// length) fitting the window (aff26600 round 2).
 	maxIdentityMarkerLen = 128
 	// maxIdentityScanBytes bounds the total prompt text scanned per
 	// request: disclosures live in system/context content, not in
@@ -42,15 +45,17 @@ var (
 	// clients emit, e.g. opencode's ses_ ids) — word-anchored so a word
 	// ENDING in ses_ (phrases_generator2) is not a marker.
 	identitySesToken = regexp.MustCompile(`\bses_[0-9a-zA-Z]{10,}`)
-	// labeled ids: session/conversation/thread/trace id := value.
-	identityLabeledID = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?id["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_-]{7,63})`)
+	// labeled ids: session/conversation/thread/trace id or uuid := value
+	// (round 2: the uuid spelling restored — the id-suffix tightening had
+	// silently dropped "session uuid is <uuid>" disclosures).
+	identityLabeledID = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?(?:id|uuid)s?["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_-]{7,63})`)
 	// W3C traceparent: 00-<trace-id>-<span-id>; the trace id is the
 	// correlation key (version-hex prefix retained for uniqueness).
 	identityTraceparent = regexp.MustCompile(`(?i)traceparent["']?\s*[:=]\s*["']?[0-9]{2}-([0-9a-f]{16,32})-[0-9a-f]{16}`)
-	// canonical UUID on a line mentioning an identity KIND WITH ITS id
-	// suffix (bare "trace" alone would fingerprint every request trace
-	// UUID).
-	identityUUIDLine = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?id\b.{0,80}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
+	// canonical UUID on a line mentioning an identity KIND WITH ITS id or
+	// uuid suffix (bare "trace" alone would fingerprint every request
+	// trace UUID).
+	identityUUIDLine = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?(?:id|uuid)s?\b.{0,80}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 )
 
 // CollectIdentityMarkers walks the payload's message contents and returns
@@ -109,7 +114,11 @@ func CollectIdentityMarkers(cfg *config.IdentityScreenConfig, payload map[string
 // the capture extends over the full value run — the pattern caps at 64
 // chars, and stripping only a captured prefix would leave the tail
 // dangling after the placeholder (a partial correlation-key leak) — and
-// word-shaped values are filtered (identityValuePlausible).
+// word-shaped values are filtered (identityValuePlausible). A capture
+// longer than maxIdentityMarkerLen is rejected wholesale: cataloging a
+// capped prefix would strip only the prefix and leave the tail dangling
+// after the placeholder (the round-1 partial-leak finding), so an
+// over-long value ships unredacted instead — accepted tradeoff.
 func scanLabeledIDs(text string, add func(string)) {
 	for _, loc := range identityLabeledID.FindAllStringSubmatchIndex(text, 4) {
 		if len(loc) < 4 || loc[2] < 0 {
