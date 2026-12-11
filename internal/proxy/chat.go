@@ -1912,7 +1912,9 @@ func (p *Proxy) embeddedProviderFailure(gw *gateway.NenyaGateway, target routing
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 		gw.Logger.Warn("provider refusal embedded in HTTP-200 body, trying next target without charging health",
 			"model", target.Model, "provider", target.Provider, "class", class)
-		return streamResult{Empty: true}, true
+		// The reason is carried (round 3) so the loop can fail over under
+		// lenient sticky — the refusal is not a stream fault.
+		return streamResult{Empty: true, FailoverReason: streamFailoverRefusal}, true
 	}
 	gw.AgentState.RecordFailure(target, cooldownDuration)
 	gw.Logger.Warn("provider error embedded in HTTP-200 body, trying next target",

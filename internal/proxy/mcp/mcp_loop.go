@@ -1287,8 +1287,9 @@ type bufferedOutcome struct {
 // bufferedRefusalOutcome diagnoses a credential/plan refusal on the MCP
 // buffered path (f58d9c89, round 2): a refusal never charges provider
 // health — record the skip, release the probe slot the dispatch consumed,
-// and advance to the next target without pacing (the sibling is healthy).
-// Returns nil when the body is not a diagnosed refusal.
+// and advance to the next target (the caller does not pace a StepNext
+// advance; the sibling is healthy). Returns nil when the body is not a
+// diagnosed refusal.
 func bufferedRefusalOutcome(gw *gateway.NenyaGateway, target routing.UpstreamTarget, status int, body []byte, cancel func()) *bufferedOutcome {
 	class := util.ClassifyUpstreamRefusal(status, string(body))
 	if class == "" {
@@ -1299,7 +1300,7 @@ func bufferedRefusalOutcome(gw *gateway.NenyaGateway, target routing.UpstreamTar
 	gw.Logger.Warn("MCP buffered: upstream refusal diagnosed, continuing without charging health",
 		"class", class, "status", status, "model", target.Model, "provider", target.Provider)
 	cancel()
-	return &bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
+	return &bufferedOutcome{Step: BufferedStepNext, Status: status}
 }
 
 // bufferedErrorTail resolves the post-HandleUpstreamError outcome: Done and
@@ -1326,9 +1327,9 @@ func bufferedErrorTail(h Host, ctx context.Context, gw *gateway.NenyaGateway, ta
 		h.WaitWithCancel(ctx, backoff)
 	}
 	if signal == retrySignalRetry {
-		return bufferedOutcome{Step: bufferedStepRetry, Status: status, Waited: true}
+		return bufferedOutcome{Step: BufferedStepRetry, Status: status, Waited: true}
 	}
-	return bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
+	return bufferedOutcome{Step: BufferedStepNext, Status: status, Waited: true}
 }
 
 func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, attempt, localRetries, maxRetries int, canary pipeline.CanarResult, stemMap map[string]string) (*BufferedSSE, BufferedOutcome) {
@@ -1440,10 +1441,12 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 		// An in-stream error frame is a failed upstream attempt even though the
 		// HTTP status was 200: charge the failure rather than a success
 		// (NENYA-153).
-		// f58d9c89 follow-up: this branch charges on the frame FLAG — the
-		// frame TEXT is not plumbed to this layer, so a refusal-worded
-		// in-stream frame still charges health. Route through
-		// util.ClassifyRefusalText when the text reaches this layer.
+		// f58d9c89 follow-up: this branch charges on the frame FLAG. The
+		// frame text IS in hand (buf.RawBytes) but is deliberately not
+		// scanned for refusal wording: an in-stream frame rides a 200
+		// alongside model-written content frames, and incidental plan/quota
+		// wording in that text would skip legitimate charges (scan-noise).
+		// Wiring needs frame-scoped text extraction first.
 		gw.AgentState.RecordFailure(target, cooldownDuration)
 		return buf, nil
 	}

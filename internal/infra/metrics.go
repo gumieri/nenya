@@ -1969,11 +1969,14 @@ func (m *Metrics) RecordInvalidImageRejected() {
 // health-charging taxonomy (f58d9c89): cooldown and circuit breaker were
 // NOT charged for it. `class` is a closed taxonomy label (subscription_
 // denied | policy_refusal | credential_failure | usage_capped); `model`
-// is the operator-configured target model. Nil-safe.
+// runs the NENYA-144 label guard like every model-labeled recorder — it
+// may be discovery/client-derived for pattern-matched agents, so hostile
+// ids collapse to the guard labels. Nil-safe.
 func (m *Metrics) RecordRefusalHealthSkip(provider, model, class string) {
 	if m == nil {
 		return
 	}
+	model = m.ModelLabel(model)
 	e := getOrCreateEntry(&m.refusalHealthSkips, map[string]string{
 		"provider": provider, "model": model, "class": class,
 	})

@@ -62,6 +62,8 @@ const (
 // above).
 const streamFailoverPolicyRefusal = mcpproxy.StreamFailoverPolicyRefusal
 
+const streamFailoverRefusal = mcpproxy.StreamFailoverRefusal
+
 // Buffered sweep step constants (moved with the subsystem).
 const (
 	bufferedStepRetry = mcpproxy.BufferedStepRetry

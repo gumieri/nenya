@@ -105,6 +105,11 @@ func (p *Proxy) probeStreamHead(gw *gateway.NenyaGateway, action upstreamAction,
 		kind = classifyStreamHead(chunk)
 	}
 	if kind == headError && opts.idx+1 < len(opts.targets) {
+		// The refusal scan (f58d9c89) covers the whole chunk here, not a
+		// scanEnd-bounded prefix like the bootstrap buffer: a single SSE
+		// chunk is the decisive-frame window in practice, and read-ahead
+		// refusal wording in a multi-frame chunk is an accepted trade-off
+		// (it would only skip a charge, never add one).
 		return p.failoverEarlyHeadError(gw, action, target, cooldownDuration, stallR, "failover", string(chunk))
 	}
 
@@ -318,7 +323,7 @@ func (p *Proxy) resolveBootstrapRejection(pp bootstrapProbeParams, acc []byte, s
 		pp.gw.Metrics.RecordStreamBootstrap(pp.target.Model, pp.target.Provider, "rejected_failover")
 		pp.gw.Logger.Warn("in-stream rejection before commit, failing over",
 			"model", pp.target.Model, "provider", pp.target.Provider, "held_bytes", len(acc))
-		return p.failoverEarlyHeadError(pp.gw, pp.action, pp.target, pp.cooldown, pp.stallR, "bootstrap_failover", string(acc))
+		return p.failoverEarlyHeadError(pp.gw, pp.action, pp.target, pp.cooldown, pp.stallR, "bootstrap_failover", string(acc[:scanEnd]))
 	}
 	pp.gw.Metrics.RecordStreamBootstrap(pp.target.Model, pp.target.Provider, "rejected_forwarded")
 	pp.gw.Metrics.RecordEarlyStreamError(pp.target.Model, pp.target.Provider, "bootstrap_forwarded")
@@ -398,12 +403,16 @@ func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstream
 	action.Cancel()
 	// Refusal taxonomy (f58d9c89, round 2): a diagnosed refusal skips the
 	// health charge — the account or plan is the verdict, not provider
-	// illness.
+	// illness. The failover reason is carried (round 3) so the loop can
+	// fail over under lenient sticky, and the early-error counter records
+	// the refusal_failover outcome — the same no-charge pattern as the
+	// policy-refusal failover.
 	if class := util.ClassifyRefusalText(errorText); class != "" {
 		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		gw.Metrics.RecordEarlyStreamError(target.Model, target.Provider, "refusal_failover")
 		gw.Logger.Warn("upstream refusal at stream head, falling back without charging health",
 			"model", target.Model, "provider", target.Provider, "class", class)
-		return &streamResult{Empty: true}
+		return &streamResult{Empty: true, FailoverReason: streamFailoverRefusal}
 	}
 	gw.AgentState.RecordFailure(target, cooldownDuration)
 	gw.Metrics.RecordEarlyStreamError(target.Model, target.Provider, outcome)

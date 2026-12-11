@@ -78,11 +78,3 @@ var (
 	ErrMCPServerUnavailable = errMCPServerUnavailable
 	ErrMCPArgumentPolicy    = errMCPArgumentPolicy
 )
-
-// Exported buffered sweep steps live in mcp_loop.go (BufferedStep*). The
-// parent keeps the historical lowercase spellings via mcp_compat.go, and
-// the package-internal bodies keep their unexported spellings here.
-const (
-	bufferedStepNext  = BufferedStepNext
-	bufferedStepRetry = BufferedStepRetry
-)

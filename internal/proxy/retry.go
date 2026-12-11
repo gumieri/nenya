@@ -379,6 +379,12 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 				"model", target.Model, "provider", target.Provider)
 			return actionOutcome{retryable: true}
 		}
+		if result.FailoverReason == streamFailoverRefusal {
+			rl.lastFailReason = failReasonRefusal
+			rl.ctxLogger.Warn("refusal before any output, failing over without breaker charge",
+				"model", target.Model, "provider", target.Provider)
+			return actionOutcome{retryable: true}
+		}
 		rl.lastFailReason = failReasonStream
 		rl.ctxLogger.Warn("empty stream from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
@@ -427,6 +433,12 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 		return actionOutcome{handled: true}
 	}
 	if result.Empty {
+		if result.FailoverReason == streamFailoverRefusal {
+			rl.lastFailReason = failReasonRefusal
+			rl.ctxLogger.Warn("refusal embedded in HTTP-200 body, failing over without breaker charge",
+				"model", target.Model, "provider", target.Provider)
+			return actionOutcome{retryable: true}
+		}
 		rl.ctxLogger.Warn("empty non-streaming response from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
 		return actionOutcome{retryable: true}

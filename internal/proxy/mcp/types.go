@@ -216,6 +216,11 @@ const (
 	// (NENYA-191) — not a provider fault, so the target was not charged and
 	// the sticky lenient policy allows the failover.
 	StreamFailoverPolicyRefusal
+	// StreamFailoverRefusal: a diagnosed credential/plan refusal
+	// (f58d9c89) — the account or plan is the verdict, not provider
+	// illness; the target was not charged and the sticky lenient policy
+	// allows the failover (same contract as StreamFailoverPolicyRefusal).
+	StreamFailoverRefusal
 )
 
 // StreamResult carries the outcome of the streaming response back to the
