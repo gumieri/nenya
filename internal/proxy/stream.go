@@ -564,7 +564,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		_, copyErr := copyStream(r.Context(), dst, transformingReader, *buf)
 
 		if isStreamCut(cont, transformingReader, copyErr) && attempt+1 < maxAttempts {
-			status, newAction := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
+			status, newAction, newTarget := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
 			if status == streamContinueOK {
 				// The abandoned attempt's dispatch consumed a half-open probe
 				// slot and no outcome is recorded for it: release it, or a
@@ -577,6 +577,11 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 				// (AUD-05).
 				action.ReleaseSlot()
 				action = newAction
+				// Cross-target continuation (345cedc3): the swapped-in
+				// action belongs to the RESOLVED target — the next
+				// attempt's transforming reader, slot releases, and final
+				// attribution must follow it.
+				target = newTarget
 				// The action swap happened for this attempt; the new action's
 				// http response carries the continuation's StatusCode, which is
 				// equal to the original (both should be 200). Ensure the
