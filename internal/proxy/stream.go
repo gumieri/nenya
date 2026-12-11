@@ -530,18 +530,20 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// key; a nil key fails closed (nil view = no cached signature state).
 		sigCache := scopedThoughtSigCache(gw, opts.apiKey)
 		transformingReader, contentBuilder, stallR := p.setupTransformingReader(gw, transformReaderOpts{
-			target:       target,
-			agentName:    opts.agentName,
-			sourceFormat: opts.sourceFormat,
-			action:       action,
-			ctx:          r.Context(),
-			reuse:        attemptStall,
-			canary:       opts.canary,
-			sigCache:     sigCache,
-			stemMap:      opts.stemMap,
-			dispatchAt:   ttftDispatchAtFor(attempt, opts.dispatchAt),
-			slowCall:     slowCall,
-			upstreamErr:  upstreamErr,
+			target:          target,
+			agentName:       opts.agentName,
+			sourceFormat:    opts.sourceFormat,
+			action:          action,
+			ctx:             r.Context(),
+			reuse:           attemptStall,
+			canary:          opts.canary,
+			identityMarkers: opts.identityMarkers,
+			identityAction:  opts.identityAction,
+			sigCache:        sigCache,
+			stemMap:         opts.stemMap,
+			dispatchAt:      ttftDispatchAtFor(attempt, opts.dispatchAt),
+			slowCall:        slowCall,
+			upstreamErr:     upstreamErr,
 		})
 		if transformingReader == nil {
 			// Defensive: setupTransformingReader does not return nil today. If
@@ -722,7 +724,12 @@ type transformReaderOpts struct {
 	ctx          context.Context
 	reuse        *stallReader
 	canary       pipeline.CanarResult
-	sigCache     infra.ThoughtSignatureKV
+	// identityMarkers carry the request's cataloged prompt-carried
+	// session identity markers (aff26600); identityAction resolves the
+	// screen's response to a detection (log | strip).
+	identityMarkers []string
+	identityAction  string
+	sigCache        infra.ThoughtSignatureKV
 	// stemMap is the request-scoped C050 cloak rendering map (NENYA-360):
 	// the restore surfaces arm with the merged derived + stem map.
 	stemMap map[string]string
@@ -790,7 +797,18 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 			gw.Config.Governance.EffectiveInvisibleTextSet() == config.InvisibleSetExtended,
 			gw.Metrics))
 	}
-	if guard := pseudonymRestoreGuardFor(gw, o.agentName, o.stemMap); guard != nil {
+	guard := pseudonymRestoreGuardFor(gw, o.agentName, o.stemMap)
+	// Identity-in-prompt hygiene (aff26600): arm the guard with the
+	// request's cataloged markers even when the ExfilGuard URL policy is
+	// disabled — the identity screen is independent of it.
+	if gw.Config.Governance.IdentityScreen.EffectiveEnabled() {
+		if guard == nil {
+			guard = stream.NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, gw.Metrics)
+			guard.DisableURLPolicy()
+		}
+		guard.SetIdentityScreen(o.identityMarkers, o.identityAction)
+	}
+	if guard != nil {
 		transformingReader.SetExfilGuard(guard)
 	}
 	// NENYA-357/C030: the streamed tool-call argument restorer — the wire

@@ -153,7 +153,13 @@ func (f *StreamFilter) checkSecretPatterns(content string) (string, FilterAction
 // redacted ungated — over-redaction is fail-safe, a leaked fragment is not.
 // windowSpan is a redaction range in content coordinates for a secret
 // match straddling the stream window boundary.
-type windowSpan struct{ start, end int }
+type windowSpan struct {
+	start, end int
+	// placeholder overrides the caller's splice placeholder for this
+	// span (aff26600: identity spans redact with the identity marker
+	// placeholder, URL spans with the exfil one).
+	placeholder string
+}
 
 // collectWindowSpans finds straddling secret matches in content
 // coordinates. Checksum-gated matches fully inside the fresh chunk are
@@ -175,7 +181,7 @@ func (f *StreamFilter) collectWindowSpans(windowStr string, prevWindowBytes, con
 				end = contentLen
 			}
 			if start < end {
-				spans = append(spans, windowSpan{start, end})
+				spans = append(spans, windowSpan{start: start, end: end})
 				if reason == "" {
 					// Pattern source, never the matched text — reason
 					// values surface in logs and metrics.

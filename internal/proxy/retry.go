@@ -124,7 +124,12 @@ func (p *Proxy) doUpstreamRoundTrip(ctx context.Context, gw *gateway.NenyaGatewa
 // bufferedEgressOpts groups the egress-policy inputs of the buffered
 // response checkpoint (AGENTS.md §11 parameter grouping).
 type bufferedEgressOpts struct {
-	Canary          pipeline.CanarResult
+	Canary pipeline.CanarResult
+	// IdentityMarkers (aff26600): the request's cataloged prompt-carried
+	// session identity markers; the buffered surface scan strips (strip
+	// action) or counts (log action) their occurrences.
+	IdentityMarkers []string
+	IdentityAction  string
 	Screen          *egressScreenRuntime
 	EntropyRedacted bool
 	// SigCache is the caller-namespaced thought-signature view (NENYA-189).
@@ -364,6 +369,8 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 		tokenCount:      rl.opts.TokenCount,
 		apiKey:          rl.opts.APIKey,
 		canary:          rl.opts.Canary,
+		identityMarkers: rl.opts.IdentityMarkers,
+		identityAction:  rl.opts.IdentityAction,
 		stemMap:         rl.opts.StemRestoreMap,
 		dispatchAt:      action.DispatchAt,
 	}, action)
@@ -428,6 +435,8 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 	}
 	egress := bufferedEgressOpts{
 		Canary:          rl.opts.Canary,
+		IdentityMarkers: rl.opts.IdentityMarkers,
+		IdentityAction:  rl.opts.IdentityAction,
 		Screen:          rl.opts.Screen,
 		EntropyRedacted: rl.opts.EntropyRedacted,
 		SigCache:        scopedThoughtSigCache(rl.gw, rl.opts.APIKey),

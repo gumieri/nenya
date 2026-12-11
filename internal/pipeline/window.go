@@ -73,6 +73,11 @@ type WindowDeps struct {
 	SummaryValidation *config.SummaryValidationConfig
 	// Metrics records gate fallbacks; nil disables those counters.
 	Metrics *infra.Metrics
+	// IdentityScreen configures the identity-in-prompt hygiene screen
+	// (aff26600); nil disables it. Compaction strips cataloged markers
+	// from engine-generated summaries so a correlation key never enters
+	// the compacted head.
+	IdentityScreen *config.IdentityScreenConfig
 }
 
 func ApplyWindowCompaction(ctx context.Context, deps WindowDeps, payload map[string]interface{}, messages []interface{}, tokenCount int, windowCfg config.WindowConfig, maxContext int, countRequestTokens func(payload map[string]interface{}) int) (bool, error) {
@@ -142,6 +147,13 @@ func ApplyWindowCompaction(ctx context.Context, deps WindowDeps, payload map[str
 	if summary == "" {
 		return false, nil
 	}
+
+	// Identity hygiene (aff26600): the covered history disclosed session
+	// identity — an engine-generated summary must never carry it verbatim,
+	// or the summary hands every downstream observer the correlation key.
+	// Deterministic heads (the client's own verbatim text) are exempt by
+	// contract (NENYA-148).
+	summary = stripEngineSummaryIdentity(deps, summary, history, engineGenerated)
 
 	// The head header embeds a token estimate. Use the COMPACTED REGION's
 	// estimate (cached with the head), not the live request total: the live
@@ -599,6 +611,23 @@ func trimSummaryToMaxRunes(summary string, maxRunes int) string {
 		i++
 	}
 	return summary
+}
+
+// stripEngineSummaryIdentity applies the identity-in-prompt hygiene to an
+// engine-generated summary (aff26600): the covered history disclosed
+// session identity and the summary must never carry it verbatim, or the
+// summary hands every downstream observer the correlation key.
+// Deterministic heads (the client's own verbatim text) are exempt by
+// contract (NENYA-148).
+func stripEngineSummaryIdentity(deps WindowDeps, summary string, history []interface{}, engineGenerated bool) string {
+	if !engineGenerated {
+		return summary
+	}
+	stripped, changed := StripSummaryIdentity(deps.IdentityScreen, summary, history)
+	if changed {
+		deps.Metrics.RecordIdentityDisclosure("summary")
+	}
+	return stripped
 }
 
 // compactedHead groups the head that replaces the covered history region.

@@ -45,6 +45,12 @@ type streamResponseOpts struct {
 	// the guard is disabled).
 	canary pipeline.CanarResult
 
+	// identityMarkers carry the request's cataloged prompt-carried
+	// session identity markers (aff26600); identityAction resolves the
+	// screen's response to a detection (log | strip).
+	identityMarkers []string
+	identityAction  string
+
 	// dispatchAt is when the upstream request was sent (NENYA-178): the start
 	// of the TTFT clock recorded for this target on streaming paths.
 	dispatchAt time.Time

@@ -147,6 +147,12 @@ type ForwardOptions struct {
 	// Canary carries the per-request tripwire token (empty when the
 	// guard is disabled).
 	Canary pipeline.CanarResult
+
+	// IdentityMarkers (aff26600): the session-identity strings disclosed
+	// in prompt content, cataloged once per request; the response-path
+	// screens strip or log them, and engine summaries never carry them.
+	IdentityMarkers []string
+	IdentityAction  string
 	// Screen carries the per-request egress screen runtime (nil when
 	// the judgment site is disabled); its budget is shared across all
 	// checkpoints of the request.

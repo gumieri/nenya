@@ -1425,6 +1425,12 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 	// response-path watchers.
 	canaryResult := pipeline.InjectCanary(gw.Config.Governance.Canary, req.Payload)
 	screen := egressScreenFor(gw)
+	// Identity-in-prompt hygiene (aff26600): catalog the session
+	// identity disclosed in prompt content once per request; the
+	// response-path screens strip or log it and engine summaries never
+	// carry it verbatim.
+	identityMarkers := pipeline.CollectIdentityMarkers(gw.Config.Governance.IdentityScreen, req.Payload)
+	identityAction := gw.Config.Governance.IdentityScreen.EffectiveAction()
 	if canaryResult.Token != "" {
 		gw.Logger.Debug("canary injected", "agent", req.AgentName)
 	}
@@ -1446,6 +1452,8 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 			SourceFormat:     req.SourceFormat,
 			APIKey:           apiKey,
 			Canary:           canaryResult,
+			IdentityMarkers:  identityMarkers,
+			IdentityAction:   identityAction,
 			Screen:           screen,
 			EntropyRedacted:  pipelineOutcome.EntropyRedacted,
 			WindowCompacted:  pipelineOutcome.WindowCompacted,
@@ -1470,6 +1478,8 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 		SourceFormat:     req.SourceFormat,
 		APIKey:           apiKey,
 		Canary:           canaryResult,
+		IdentityMarkers:  identityMarkers,
+		IdentityAction:   identityAction,
 		Screen:           screen,
 		EntropyRedacted:  pipelineOutcome.EntropyRedacted,
 		WindowCompacted:  pipelineOutcome.WindowCompacted,
@@ -1605,6 +1615,10 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 		})
 	}
 	canaryHit, terminal := p.bufferedCanaryScan(gw, w, r, target, agentName, responseMap, egress.Canary)
+	// Identity hygiene (aff26600): strip or count the cataloged markers
+	// on every text surface; strip rewrites the surfaces in place (the
+	// established NENYA-346 re-encode mechanics).
+	p.bufferedIdentityScan(gw, responseMap, egress.IdentityMarkers, egress.IdentityAction)
 	if terminal {
 		return true
 	}

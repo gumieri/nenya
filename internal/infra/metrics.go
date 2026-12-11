@@ -115,6 +115,9 @@ type Metrics struct {
 	// refusalHealthSkips counts upstream refusals diagnosed by the
 	// health-charging taxonomy (f58d9c89) — cooldown/breaker NOT charged.
 	refusalHealthSkips sync.Map
+	// identityDisclosures counts identity-in-prompt hygiene detections by
+	// configured action (aff26600).
+	identityDisclosures sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -660,6 +663,8 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Inlined images refused at admission by magic-byte validation (4b16e663).", &m.invalidImagesRejected)
 	m.writeCounterMap(w, "nenya_refusal_health_skips_total",
 		"Upstream refusals diagnosed by the health-charging taxonomy — cooldown/breaker NOT charged (f58d9c89).", &m.refusalHealthSkips)
+	m.writeCounterMap(w, "nenya_identity_disclosures_total",
+		"Session-identity disclosures detected on output surfaces or engine summaries, by action (log | strip | summary) (aff26600).", &m.identityDisclosures)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -1979,6 +1984,20 @@ func (m *Metrics) RecordRefusalHealthSkip(provider, model, class string) {
 	model = m.ModelLabel(model)
 	e := getOrCreateEntry(&m.refusalHealthSkips, map[string]string{
 		"provider": provider, "model": model, "class": class,
+	})
+	e.value.Add(1)
+}
+
+// RecordIdentityDisclosure records one identity-in-prompt hygiene
+// detection (aff26600): a session-identity string disclosed in prompt
+// content was seen on an output surface. `action` is the closed set
+// log | strip. Nil-safe.
+func (m *Metrics) RecordIdentityDisclosure(action string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.identityDisclosures, map[string]string{
+		"action": action,
 	})
 	e.value.Add(1)
 }

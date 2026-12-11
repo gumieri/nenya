@@ -279,6 +279,47 @@ func (p *PseudonymConfig) EffectiveCodeEnabled() bool {
 	return p != nil && p.Code != nil && p.Code.Enabled != nil && *p.Code.Enabled
 }
 
+// IdentityScreenConfig configures the identity-in-prompt hygiene screen
+// (work item aff26600): session-identity strings disclosed in prompt
+// content are cataloged, screened on the output surfaces, and stripped
+// from engine summaries, so identity cannot serve as an exfil correlation
+// key (default off).
+type IdentityScreenConfig struct {
+	// Enabled turns the screen on.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Action selects the response to a disclosure detected in output:
+	// "log" (default — metric + log only, output continues) or "strip"
+	// (replace the identity occurrence with an [identity redacted]
+	// placeholder).
+	Action string `json:"action,omitempty"`
+}
+
+// IdentityScreen actions.
+const (
+	// IdentityActionLog records the detection without altering output.
+	IdentityActionLog = "log"
+	// IdentityActionStrip replaces the identity occurrence with a
+	// placeholder in the output surface.
+	IdentityActionStrip = "strip"
+)
+
+// EffectiveEnabled reports whether the screen is on (nil-safe; default
+// OFF).
+func (c *IdentityScreenConfig) EffectiveEnabled() bool {
+	return c != nil && c.Enabled != nil && *c.Enabled
+}
+
+// EffectiveAction resolves the configured action, defaulting to log.
+func (c *IdentityScreenConfig) EffectiveAction() string {
+	if c == nil || c.Action == "" {
+		return IdentityActionLog
+	}
+	if c.Action == IdentityActionStrip {
+		return IdentityActionStrip
+	}
+	return IdentityActionLog
+}
+
 // ExfilGuardConfig configures deterministic output-side egress control:
 // URL policy applied to model-produced markdown links/images and bare
 // URLs on the response path (default off).
@@ -1329,6 +1370,12 @@ type GovernanceConfig struct {
 	// dispatch, response text restored. See PseudonymConfig.
 	Pseudonym *PseudonymConfig `json:"pseudonym,omitempty"`
 	Canary    *CanaryConfig    `json:"canary,omitempty"`
+	// IdentityScreen configures the identity-in-prompt hygiene screen
+	// (work item aff26600, default disabled): session-identity strings
+	// disclosed in prompt content are cataloged, screened on output
+	// surfaces, and stripped from engine summaries. See
+	// IdentityScreenConfig.
+	IdentityScreen *IdentityScreenConfig `json:"identity_screen,omitempty"`
 	// Judgments configures advisory typed-judgment sites. Contracts
 	// (system prompt, verdict enum) are code-owned; each entry selects
 	// the engine and tunes budgets. Entries without consumers are

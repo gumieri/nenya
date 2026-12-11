@@ -88,6 +88,42 @@ func inspectCanaryTexts(responseMap map[string]interface{}, canary string) canar
 	return hits
 }
 
+// inspectIdentityTexts scans every model-produced text surface for the
+// request's cataloged identity markers (aff26600). strip action rewrites
+// the surfaces in place; log action leaves them untouched.
+func inspectIdentityTexts(responseMap map[string]interface{}, markers []string, action string) (tripped, changed bool) {
+	rewrite := func(surface string) string {
+		if !pipeline.IdentityMarkersTripped(markers, surface) {
+			return surface
+		}
+		tripped = true
+		if action == config.IdentityActionStrip {
+			stripped, _ := pipeline.StripIdentityMarkers(surface, markers)
+			changed = true
+			return stripped
+		}
+		return surface
+	}
+	walkResponseText(responseMap, rewrite)
+	return tripped, changed
+}
+
+// bufferedIdentityScan screens the response surfaces for the request's
+// cataloged identity markers (aff26600). strip action rewrites the
+// surfaces in place; log action counts only.
+func (p *Proxy) bufferedIdentityScan(gw *gateway.NenyaGateway, responseMap map[string]interface{}, markers []string, action string) {
+	if len(markers) == 0 {
+		return
+	}
+	tripped, _ := inspectIdentityTexts(responseMap, markers, action)
+	if !tripped {
+		return
+	}
+	gw.Metrics.RecordIdentityDisclosure(action)
+	gw.Logger.Warn("identity disclosure detected in buffered output",
+		"agent", "chat", "channel", "buffered", "action", action)
+}
+
 // responseExfilHits is the aggregated outcome of inspecting every text
 // surface of a non-streaming response.
 type responseExfilHits struct {
