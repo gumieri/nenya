@@ -376,6 +376,11 @@ func TestStickyLenientHeadErrorRefusalFailsOver(t *testing.T) {
 	cfg.Server.MaxBodyBytes = 10 << 20
 	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
 	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	// MinimalConfig does not apply the production defaults: the SSE
+	// head-error probe (early_stream_error_failover, default-on) must be
+	// enabled explicitly or the site never engages and the error frame is
+	// forwarded instead of failed over.
+	cfg.Governance.EarlyStreamErrorFailover = config.PtrTo(true)
 	cfg.Providers = map[string]config.ProviderConfig{
 		"test-provider-0": {URL: urlA + "/v1/chat/completions", AuthStyle: "none"},
 		"test-provider-1": {URL: srvB.URL + "/v1/chat/completions", AuthStyle: "none"},
@@ -406,6 +411,12 @@ func TestStickyLenientHeadErrorRefusalFailsOver(t *testing.T) {
 	rec := refusalChatStreamRequest(t, p)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (sticky lenient must allow a head-error refusal failover): %s", rec.Code, rec.Body.String())
+	}
+	// The client must see the SIBLING's clean stream — if the refusing
+	// target's error frame were forwarded instead (a vacuous 200), the
+	// failover under test never happened.
+	if body := rec.Body.String(); strings.Contains(body, "plan does not include") {
+		t.Fatalf("the refusal frame was forwarded to the client, not failed over:\n%s", body)
 	}
 	if got := upA.dispatches(); got != 1 {
 		t.Fatalf("target A saw %d dispatches, want 1 (the head-error refusal must not charge health and re-dispatch)", got)
