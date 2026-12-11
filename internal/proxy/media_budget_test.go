@@ -296,3 +296,33 @@ func TestStickyAllowsMediaFailover(t *testing.T) {
 		t.Fatalf("strict must still reject plain-4xx failover")
 	}
 }
+
+// TestCorrectiveRecencySlot pins the round-1 [M1] fix: the corrective slot
+// is RECENCY-ordered — a later transform (a summarization after a media
+// cut, a strip after a summary) always supersedes an earlier one
+// regardless of kind; the type-ordered fields this replaced let a stale
+// pre-summary cut shadow fresh lineages.
+func TestCorrectiveRecencySlot(t *testing.T) {
+	rl := &retryLoop{}
+	if rl.correctivePayload() != nil {
+		t.Fatalf("a fresh loop must carry no corrective lineage")
+	}
+
+	media := map[string]interface{}{"stage": "media"}
+	rl.setCorrective("media", media)
+	if rl.correctivePayload() == nil || rl.correctiveKind != "media" {
+		t.Fatalf("the media cut must be the lineage: %+v", rl.corrective)
+	}
+
+	summarized := map[string]interface{}{"stage": "summary"}
+	rl.setCorrective("summary", summarized)
+	if rl.correctivePayload() == nil || rl.correctiveKind != "summary" {
+		t.Fatalf("a later summarization must supersede the media cut: %+v kind=%s", rl.corrective, rl.correctiveKind)
+	}
+
+	stripped := map[string]interface{}{"stage": "param-strip"}
+	rl.setCorrective("param-strip", stripped)
+	if rl.correctivePayload() == nil || rl.correctiveKind != "param-strip" {
+		t.Fatalf("a later strip must supersede the summary: %+v kind=%s", rl.corrective, rl.correctiveKind)
+	}
+}
