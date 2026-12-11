@@ -1906,6 +1906,10 @@ func (p *Proxy) embeddedProviderFailure(gw *gateway.NenyaGateway, target routing
 	// health charge; fail over without benching the target.
 	if class := util.ClassifyRefusalText(details.Message); class != "" {
 		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		// Release the probe slot the dispatch consumed — skipping the
+		// RecordFailure must not wedge a half-open circuit's probe budget
+		// (round 2; an embedded refusal fires on EVERY dispatch).
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 		gw.Logger.Warn("provider refusal embedded in HTTP-200 body, trying next target without charging health",
 			"model", target.Model, "provider", target.Provider, "class", class)
 		return streamResult{Empty: true}, true

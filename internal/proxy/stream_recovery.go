@@ -316,6 +316,11 @@ func resolveRedispatchOutcome(gw *gateway.NenyaGateway, target routing.UpstreamT
 		return
 	}
 	if action.Kind == actionError && action.Resp != nil {
+		// f58d9c89 follow-up: the body is EMPTY here — nothing for
+		// ClassifyUpstreamRefusal to diagnose — so this charge cannot skip
+		// refusal classes. If a refusal diagnosis ever becomes possible at
+		// this site (a richer action payload), route it through the
+		// taxonomy before charging.
 		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, "")
 		return
 	}

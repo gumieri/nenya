@@ -1284,6 +1284,53 @@ type bufferedOutcome struct {
 // concurrency slot, records cooldown/failure state, and either stops the
 // retry sweep, waits out a cooldown retry, or fails over. Every path frees
 // the per-model slot acquired by prepareAndSend (idempotent release).
+// bufferedRefusalOutcome diagnoses a credential/plan refusal on the MCP
+// buffered path (f58d9c89, round 2): a refusal never charges provider
+// health — record the skip, release the probe slot the dispatch consumed,
+// and advance to the next target without pacing (the sibling is healthy).
+// Returns nil when the body is not a diagnosed refusal.
+func bufferedRefusalOutcome(gw *gateway.NenyaGateway, target routing.UpstreamTarget, status int, body []byte, cancel func()) *bufferedOutcome {
+	class := util.ClassifyUpstreamRefusal(status, string(body))
+	if class == "" {
+		return nil
+	}
+	gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+	gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+	gw.Logger.Warn("MCP buffered: upstream refusal diagnosed, continuing without charging health",
+		"class", class, "status", status, "model", target.Model, "provider", target.Provider)
+	cancel()
+	return &bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
+}
+
+// bufferedErrorTail resolves the post-HandleUpstreamError outcome: Done and
+// max-retries stop the sweep; otherwise pace the next dispatch (a parsed
+// provider delay when present, exponential backoff otherwise) and map the
+// signal to retry-same-target vs advance.
+func bufferedErrorTail(h Host, ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, attempt, maxRetries int, agentName string, status int, signal RetrySignal, retryDelay time.Duration) bufferedOutcome {
+	if signal == retrySignalDone {
+		return bufferedOutcome{Step: BufferedStepStop, Status: status}
+	}
+	if maxRetries > 0 && attempt > maxRetries {
+		gw.Logger.Warn("max retries reached in buffered mode after error",
+			"attempt", attempt, "max", maxRetries, "agent", agentName)
+		return bufferedOutcome{Step: BufferedStepStop, Status: status}
+	}
+	if retryDelay > 0 {
+		gw.Logger.Info("retrying with parsed delay (buffered)",
+			"model", target.Model, "delay_ms", retryDelay.Milliseconds())
+		h.WaitWithCancel(ctx, retryDelay)
+	} else {
+		backoff := h.CalculateBackoff(attempt - 1)
+		gw.Logger.Info("retrying with exponential backoff (buffered)",
+			"model", target.Model, "attempt", attempt, "delay_ms", backoff.Milliseconds())
+		h.WaitWithCancel(ctx, backoff)
+	}
+	if signal == retrySignalRetry {
+		return bufferedOutcome{Step: bufferedStepRetry, Status: status, Waited: true}
+	}
+	return bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
+}
+
 func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, attempt, localRetries, maxRetries int, canary pipeline.CanarResult, stemMap map[string]string) (*BufferedSSE, BufferedOutcome) {
 	// Every path must free the per-model concurrency slot acquired by
 	// prepareAndSend (idempotent release).
@@ -1328,30 +1375,17 @@ func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway,
 		// path has no quota-aware exhaustion report, so it is ignored here —
 		// exactly as before, minus the process-wide store that used to leak
 		// this loop's quota state into the next chat request's classification.
+		// Refusal taxonomy (f58d9c89, round 2): a credential/plan diagnosis
+		// never charges provider health — skip HandleUpstreamError's
+		// charging cascade and let the sweep advance. (The chat-route
+		// branch moved to the chat retry loop; this buffered sibling was
+		// stripped by that move and is restored here.)
+		if out := bufferedRefusalOutcome(gw, target, status, action.Body, action.Cancel); out != nil {
+			return nil, *out
+		}
 		signal, retryDelay, _ := h.HandleUpstreamError(gw, idx, targets, target, cooldownDuration, agentName, action)
 		action.Cancel()
-		if signal == retrySignalDone {
-			return nil, bufferedOutcome{Step: BufferedStepStop, Status: status}
-		}
-		if maxRetries > 0 && attempt > maxRetries {
-			gw.Logger.Warn("max retries reached in buffered mode after error",
-				"attempt", attempt, "max", maxRetries, "agent", agentName)
-			return nil, bufferedOutcome{Step: BufferedStepStop, Status: status}
-		}
-		if retryDelay > 0 {
-			gw.Logger.Info("retrying with parsed delay (buffered)",
-				"model", target.Model, "delay_ms", retryDelay.Milliseconds())
-			h.WaitWithCancel(ctx, retryDelay)
-		} else {
-			backoff := h.CalculateBackoff(attempt - 1)
-			gw.Logger.Info("retrying with exponential backoff (buffered)",
-				"model", target.Model, "attempt", attempt, "delay_ms", backoff.Milliseconds())
-			h.WaitWithCancel(ctx, backoff)
-		}
-		if signal == retrySignalRetry {
-			return nil, bufferedOutcome{Step: bufferedStepRetry, Status: status, Waited: true}
-		}
-		return nil, bufferedOutcome{Step: bufferedStepNext, Status: status, Waited: true}
+		return nil, bufferedErrorTail(h, ctx, gw, target, attempt, maxRetries, agentName, status, signal, retryDelay)
 	case actionStream:
 		buf, err := HandleBufferedStream(h, ctx, action, target, gw, cooldownDuration, agentName, canary, stemMap)
 		if err != nil {
@@ -1406,6 +1440,10 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 		// An in-stream error frame is a failed upstream attempt even though the
 		// HTTP status was 200: charge the failure rather than a success
 		// (NENYA-153).
+		// f58d9c89 follow-up: this branch charges on the frame FLAG — the
+		// frame TEXT is not plumbed to this layer, so a refusal-worded
+		// in-stream frame still charges health. Route through
+		// util.ClassifyRefusalText when the text reaches this layer.
 		gw.AgentState.RecordFailure(target, cooldownDuration)
 		return buf, nil
 	}

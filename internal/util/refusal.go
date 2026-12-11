@@ -35,6 +35,11 @@ var (
 		"not entitled", "does not have access", "terms of service",
 		"tos violation", "insufficient credits", "billing",
 		"insufficient balance", "insufficient quota",
+		// Underscore/verb spellings shared with the retryable-pattern lists
+		// (round 2): openrouterRetryablePatterns matches insufficient_quota
+		// and commonRetryablePatterns matches quota exceeded/_exceeded —
+		// without these, a 403 carrying them charges health.
+		"insufficient_quota", "quota exceeded", "quota_exceeded",
 	}
 	policyPhrases = []string{
 		"content policy", "safety system", "policy violation",

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
@@ -202,6 +203,164 @@ func TestUsageCapIsTerminalNotCooldown(t *testing.T) {
 	}
 }
 
+// TestStickyLenientRefusalFailsOver pins the sticky semantics end-to-end
+// (round 2 [C]): under sticky_provider=lenient, a diagnosed refusal on the
+// first target fails over to the sibling and the client sees success — the
+// behavioral counterpart of TestStickyRefusalLenientOnly (the round-1
+// defect surfaced as a blocked sweep with a generic 503 on the client).
+func TestStickyLenientRefusalFailsOver(t *testing.T) {
+	upA, urlA := newCountingRefusalUpstream(t, http.StatusForbidden, subscriptionRefusalBody)
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeCleanChatStream(w)
+	}))
+	t.Cleanup(srvB.Close)
+
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	cfg.Providers = map[string]config.ProviderConfig{
+		"test-provider-0": {URL: urlA + "/v1/chat/completions", AuthStyle: "none"},
+		"test-provider-1": {URL: srvB.URL + "/v1/chat/completions", AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {
+			Strategy:       "fallback",
+			MaxRetries:     4,
+			StickyProvider: "lenient",
+			Models: []config.AgentModel{
+				{Provider: "test-provider-0", Model: "test-model"},
+				{Provider: "test-provider-1", Model: "test-model"},
+			},
+		},
+	}
+	secrets := &config.SecretsConfig{
+		ClientToken:  "key-a-token-1234567890",
+		ProviderKeys: map[string]string{},
+		ApiKeys: map[string]config.ApiKey{
+			"key-a": {Name: "key-a", Token: "key-a-token-1234567890", Roles: []string{"user"}, Enabled: true},
+		},
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { _ = gw.Shutdown(context.Background()) })
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	rec := refusalChatRequest(t, p)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (sticky lenient must allow refusal failover): %s", rec.Code, rec.Body.String())
+	}
+	if got := upA.dispatches(); got != 1 {
+		t.Fatalf("target A saw %d dispatches, want 1 (the refusal must not charge health and re-dispatch)", got)
+	}
+}
+
+// TestHeadErrorRefusalSkipsHealthCharge pins the round-2 [L] fix: a
+// refusal-worded SSE head-error frame fails over WITHOUT charging breaker
+// health or the early-stream-error counter (the same no-charge pattern as
+// the policy-refusal failover), while a non-refusal head error still
+// charges and counts.
+func TestHeadErrorRefusalSkipsHealthCharge(t *testing.T) {
+	gw := newTestGateway(&config.Config{}, map[string]*config.Provider{"prov": {Name: "prov"}})
+	p := &Proxy{}
+	target := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "agent|x|prov|test-model"}
+
+	newAction := func() upstreamAction {
+		return upstreamAction{
+			Cancel: func() {},
+			Resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader("")),
+			},
+		}
+	}
+
+	// Refusal wording: no charge, no early-error counter, diagnosis recorded.
+	res := p.failoverEarlyHeadError(gw, newAction(), target, time.Second, nil, "failover", "Your plan does not include access to this model")
+	if !res.Empty {
+		t.Fatal("the head-error failover must return an empty failover result")
+	}
+	var buf bytes.Buffer
+	gw.Metrics.WritePrometheus(&buf)
+	// The LABELED series forms (a bare name matches the unconditional HELP
+	// line — the vacuous-assertion trap).
+	if !strings.Contains(buf.String(), `nenya_refusal_health_skips_total{`) || !strings.Contains(buf.String(), `class="subscription_denied"`) {
+		t.Fatalf("the head-error refusal is not diagnosed:\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), `nenya_stream_early_errors_total{`) {
+		t.Fatalf("a diagnosed refusal counted as an early stream error (it must not):\n%s", buf.String())
+	}
+
+	// Control: non-refusal wording still charges and counts.
+	res = p.failoverEarlyHeadError(gw, newAction(), target, time.Second, nil, "failover", `{"error":"upstream exploded"}`)
+	if !res.Empty {
+		t.Fatal("the control failover must return an empty failover result")
+	}
+	buf.Reset()
+	gw.Metrics.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), `nenya_stream_early_errors_total{`) {
+		t.Fatalf("a non-refusal head error stopped counting as an early stream error:\n%s", buf.String())
+	}
+}
+
+// TestEmbeddedRefusalReleasesHalfOpenProbe pins the round-2 [M] fix: the
+// embedded-200 refusal guard RELEASES the half-open probe slot (a skipped
+// RecordFailure must not wedge the probe budget — an embedded refusal fires
+// on EVERY dispatch), while a non-refusal embedded error still charges and
+// re-opens the circuit.
+func TestEmbeddedRefusalReleasesHalfOpenProbe(t *testing.T) {
+	gw := newTestGateway(&config.Config{}, map[string]*config.Provider{"prov": {Name: "prov"}})
+	p := &Proxy{}
+	refusalTarget := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "case|refusal"}
+	chargeTarget := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "case|charge"}
+
+	// Open both circuits with a SHORT override cooldown, then let it elapse.
+	// Generous failure count covers any default threshold.
+	for range 10 {
+		gw.AgentState.CB.RecordFailure(refusalTarget.CoolKey, 50*time.Millisecond)
+		gw.AgentState.CB.RecordFailure(chargeTarget.CoolKey, 50*time.Millisecond)
+	}
+	time.Sleep(120 * time.Millisecond)
+
+	// Exhaust the half-open probe budget (default halfOpenMaxRequests = 3).
+	for range 3 {
+		if !gw.AgentState.CB.Allow(refusalTarget.CoolKey) {
+			t.Fatal("precondition: the elapsed cooldown must grant half-open probes")
+		}
+	}
+	if gw.AgentState.CB.Allow(refusalTarget.CoolKey) {
+		t.Fatal("precondition: the probe budget (3) must be exhausted")
+	}
+	if !gw.AgentState.CB.Allow(chargeTarget.CoolKey) {
+		t.Fatal("precondition: the elapsed cooldown must grant a half-open probe")
+	}
+
+	// An embedded refusal: no charge, and the probe slot is RELEASED —
+	// the next probe is granted again.
+	res, failed := p.embeddedProviderFailure(gw, refusalTarget, map[string]interface{}{
+		"error": "Your plan does not include access to this model",
+	}, time.Second)
+	if !failed || !res.Empty {
+		t.Fatalf("an embedded refusal must report a failover result, got failed=%v empty=%v", failed, res.Empty)
+	}
+	if !gw.AgentState.CB.Allow(refusalTarget.CoolKey) {
+		t.Fatal("an embedded refusal must release the half-open probe slot (a skipped RecordFailure must not wedge the probe budget)")
+	}
+
+	// Control: a non-refusal embedded error charges and re-opens the circuit.
+	res, failed = p.embeddedProviderFailure(gw, chargeTarget, map[string]interface{}{
+		"error": "upstream exploded",
+	}, time.Second)
+	if !failed || !res.Empty {
+		t.Fatalf("a non-refusal embedded error must report a failover result, got failed=%v empty=%v", failed, res.Empty)
+	}
+	if gw.AgentState.CB.Allow(chargeTarget.CoolKey) {
+		t.Fatal("a charged embedded failure must consume the probe slot (the circuit re-opens)")
+	}
+}
+
 // TestStickyRefusalLenientOnly pins the round-1 [M2] fix: a diagnosed
 // refusal maps to failReasonRefusal, treated like failReasonPolicy —
 // lenient sticky allows the failover to a differently-credentialed
@@ -231,6 +390,8 @@ func TestClassifyUpstreamRefusal(t *testing.T) {
 		want   string
 	}{
 		{"403 insufficient balance", 403, `insufficient balance for this request`, util.RefusalSubscription},
+		{"403 underscore quota spelling", 403, `insufficient_quota: add credits`, util.RefusalSubscription},
+		{"403 quota exceeded spelling", 403, `quota exceeded for this model`, util.RefusalSubscription},
 		{"403 subscription", 403, `Your plan does not include access to this model`, util.RefusalSubscription},
 		{"403 upgrade", 403, `upgrade your plan to continue`, util.RefusalSubscription},
 		{"403 TOS violation", 403, `violation of our terms of service`, util.RefusalSubscription},

@@ -20,6 +20,7 @@ import (
 	providerpkg "github.com/nenya/internal/providers"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/stream"
+	"github.com/nenya/internal/util"
 )
 
 // streamBufferSize is the size of buffers used in the streaming hot path (32KB).
@@ -104,7 +105,7 @@ func (p *Proxy) probeStreamHead(gw *gateway.NenyaGateway, action upstreamAction,
 		kind = classifyStreamHead(chunk)
 	}
 	if kind == headError && opts.idx+1 < len(opts.targets) {
-		return p.failoverEarlyHeadError(gw, action, target, cooldownDuration, stallR, "failover")
+		return p.failoverEarlyHeadError(gw, action, target, cooldownDuration, stallR, "failover", string(chunk))
 	}
 
 	// Wrap so the probe's first chunk is served before the stall reader
@@ -317,7 +318,7 @@ func (p *Proxy) resolveBootstrapRejection(pp bootstrapProbeParams, acc []byte, s
 		pp.gw.Metrics.RecordStreamBootstrap(pp.target.Model, pp.target.Provider, "rejected_failover")
 		pp.gw.Logger.Warn("in-stream rejection before commit, failing over",
 			"model", pp.target.Model, "provider", pp.target.Provider, "held_bytes", len(acc))
-		return p.failoverEarlyHeadError(pp.gw, pp.action, pp.target, pp.cooldown, pp.stallR, "bootstrap_failover")
+		return p.failoverEarlyHeadError(pp.gw, pp.action, pp.target, pp.cooldown, pp.stallR, "bootstrap_failover", string(acc))
 	}
 	pp.gw.Metrics.RecordStreamBootstrap(pp.target.Model, pp.target.Provider, "rejected_forwarded")
 	pp.gw.Metrics.RecordEarlyStreamError(pp.target.Model, pp.target.Provider, "bootstrap_forwarded")
@@ -383,9 +384,10 @@ func (p *Proxy) flushBootstrapPrefix(pp bootstrapProbeParams, acc []byte) *strea
 
 // failoverEarlyHeadError fails over before any client byte is committed: the
 // upstream body is closed and the retry loop dispatches the next target via
-// streamResult{empty}. outcome is the metric reason ("failover" for the
-// first-event probe, "bootstrap_failover" for the bootstrap buffer).
-func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstreamAction, target routing.UpstreamTarget, cooldownDuration time.Duration, stallR *stallReader, outcome string) *streamResult {
+// streamResult{empty}. errorText is the head-error frame text when available
+// ("" otherwise) — refusal wording (f58d9c89) skips the health charge, the
+// same no-charge pattern as the policy-refusal failover.
+func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstreamAction, target routing.UpstreamTarget, cooldownDuration time.Duration, stallR *stallReader, outcome string, errorText string) *streamResult {
 	if err := action.Resp.Body.Close(); err != nil {
 		gw.Logger.Debug("close errored upstream body", "err", err, "provider", target.Provider)
 	}
@@ -394,6 +396,15 @@ func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstream
 		stallR.DrainBuffered()
 	}
 	action.Cancel()
+	// Refusal taxonomy (f58d9c89, round 2): a diagnosed refusal skips the
+	// health charge — the account or plan is the verdict, not provider
+	// illness.
+	if class := util.ClassifyRefusalText(errorText); class != "" {
+		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		gw.Logger.Warn("upstream refusal at stream head, falling back without charging health",
+			"model", target.Model, "provider", target.Provider, "class", class)
+		return &streamResult{Empty: true}
+	}
 	gw.AgentState.RecordFailure(target, cooldownDuration)
 	gw.Metrics.RecordEarlyStreamError(target.Model, target.Provider, outcome)
 	gw.Logger.Warn("upstream error event at stream head, falling back to next target",
