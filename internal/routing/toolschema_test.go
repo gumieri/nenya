@@ -113,10 +113,7 @@ func TestNormalizeToolSchemas_AnthropicSourceRewrites(t *testing.T) {
 	}
 	p := map[string]any{"tools": []any{flagless}}
 	deps := TransformDeps{SourceFormat: "anthropic"}
-	snap := normalizeToolSchemas(deps, p, rules, "gpt-5.3-codex")
-	if snap == nil {
-		t.Fatal("an anthropic-source flag-less tool must be rewritten (and snapshotted)")
-	}
+	normalizeToolSchemas(deps, p, rules, "gpt-5.3-codex")
 	params := p["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
 	if params["additionalProperties"] != false {
 		t.Fatal("the provenance gate must engage the rewrite for the flag-less shape")

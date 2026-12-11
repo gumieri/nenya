@@ -108,6 +108,28 @@ func TestSanitizeStrict_StaleRequiredDropped(t *testing.T) {
 	}
 }
 
+func TestSanitizeStrict_MapItemsWalked(t *testing.T) {
+	// The STANDARD array-of-objects shape: items as a single map
+	// subschema. The tuple-walk fix briefly regressed this form out of
+	// the walk (round-2, M) — the most common items shape must gain the
+	// contract.
+	schema := map[string]any{
+		"type":  "array",
+		"items": map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "string"}}},
+	}
+	raw, changed := SanitizeStrict(schema)
+	if !changed {
+		t.Fatal("a map-items rewrite must report changed")
+	}
+	entry := raw.(map[string]any)["items"].(map[string]any)
+	if entry["additionalProperties"] != false {
+		t.Fatal("the map form of items must gain the contract (the standard array-of-objects shape)")
+	}
+	if req := entry["required"].([]any); !reflect.DeepEqual(req, []any{"x"}) {
+		t.Fatalf("items required = %v, want [x]", req)
+	}
+}
+
 func TestSanitizeStrict_Idempotent(t *testing.T) {
 	mk := func() map[string]any {
 		return map[string]any{

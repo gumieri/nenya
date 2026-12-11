@@ -13,6 +13,7 @@ func FuzzSanitizeStrict(f *testing.F) {
 	f.Add(`{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}`)
 	f.Add(`{"type":["object","null"],"properties":{},"required":["x"],"additionalProperties":{"type":"string"}}`)
 	f.Add(`{"items":[{"type":"object","properties":{"x":{}}},{"type":"string"}]}`)
+	f.Add(`{"type":"array","items":{"type":"object","properties":{"x":{"type":"string"}}}}`)
 	f.Add(`{"allOf":[{"type":"object","properties":{"a":{}}}],"not":{"type":"object"},"unevaluatedProperties":true}`)
 	f.Add(`{"type":"object","properties":{},"required":["ghost"]}`)
 	f.Fuzz(func(t *testing.T, s string) {

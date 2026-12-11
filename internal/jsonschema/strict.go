@@ -87,8 +87,10 @@ func strictWalkSubschemas(m map[string]any, depth int, changed *bool) {
 		for i, v := range items {
 			items[i] = strictWalk(v, depth+1, changed)
 		}
-	case map[string]any, bool, string, nil:
+	case nil, bool, string:
+		// non-schema forms carry no subschema to walk
 	default:
+		// the map form — the standard array-of-objects shape
 		m["items"] = strictWalk(items, depth+1, changed)
 	}
 	for _, kw := range strictSubschemaSingleKeys {
