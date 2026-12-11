@@ -29,6 +29,7 @@ var dagExcluded = map[string]bool{
 // last element without colliding with the parent layer).
 var dagNestedAllow = map[string]string{
 	"internal/proxy/mcp": "mcpproxy",
+	"internal/mcp/oauth": "oauth",
 }
 
 // dagTokenIsNested reports whether a DAG token names a nested-package entry.

@@ -2437,6 +2437,11 @@ type MCPServerConfig struct {
 	// result. Empty or whitespace-only = fall through the precedence
 	// chain (agent override > this > server-provided > neutral base).
 	Instructions string `json:"instructions,omitempty"`
+	// OAuth configures the upstream OAuth client for this server
+	// (b5288a01, part 1: the discovery/PKCE/DCR primitives and the
+	// sealed token store; part 2 wires the authorization flow onto the
+	// transports). Nil or disabled = plain header auth only.
+	OAuth *MCPOAuthConfig `json:"oauth,omitempty"`
 	// TrustInstructions opts the server's OWN initialize instructions out
 	// of the untrusted-content posture (NENYA-371): default false wraps
 	// them in the spotlight envelope (or drops them when spotlight is
@@ -2445,6 +2450,37 @@ type MCPServerConfig struct {
 	// control: it is remote-controlled input to every request's system
 	// prompt.
 	TrustInstructions *bool `json:"trust_instructions,omitempty"`
+}
+
+// MCPOAuthConfig configures the upstream OAuth client for one MCP
+// server (b5288a01, part 1: discovery/PKCE/DCR primitives and the
+// sealed token store; part 2 wires the authorization flow onto the
+// transports).
+type MCPOAuthConfig struct {
+	// Enabled arms the OAuth client for this server.
+	Enabled bool `json:"enabled,omitempty"`
+	// ClientID is a PRE-REGISTERED client (skipping dynamic
+	// registration). Empty = the gateway registers dynamically at the
+	// authorization server's registration endpoint.
+	ClientID string `json:"client_id,omitempty"`
+	// ClientSecret is the pre-registered client's secret, as a secret
+	// reference (env:/file:). Requires ClientID; dynamic registration
+	// takes the server's secret directly from the registration
+	// response.
+	ClientSecret string `json:"client_secret,omitempty"`
+	// Scopes requested at authorization. Empty = fall back to the
+	// authorization server's scopes_supported.
+	Scopes []string `json:"scopes,omitempty"`
+	// RedirectURI is the loopback redirect the authorization code lands
+	// on (required; part 2 binds the listener).
+	RedirectURI string `json:"redirect_uri,omitempty"`
+	// TokenStorePath is the sealed store file (created on first save;
+	// atomic writes at mode 0600).
+	TokenStorePath string `json:"token_store_path,omitempty"`
+	// SealKey is the store's seal key as a secret REFERENCE (env:/file:)
+	// resolving to >= 32 bytes. Never an inline value: an inline key
+	// would sit in the config file beside the tokens it seals.
+	SealKey string `json:"seal_key,omitempty"`
 }
 
 // MCPGuardConfig controls the Nenya-managed MCP tool-call argument

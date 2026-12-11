@@ -639,6 +639,9 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 		}
 	}
 	for name, server := range cfg.MCPServers {
+		if server.OAuth != nil && server.OAuth.Enabled {
+			errors = append(errors, validateMCPOAuth(name, server.OAuth)...)
+		}
 		for _, list := range [][]string{server.ToolInclude, server.ToolExclude} {
 			for _, pat := range list {
 				if !validToolPattern(pat) {
@@ -648,6 +651,26 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 		}
 	}
 	return errors
+}
+
+// validateMCPOAuth checks one server's enabled OAuth config (b5288a01
+// part 1): the store path, the redirect URI, a secret-REFERENCE seal
+// key (never inline), and the client_id/secret pairing.
+func validateMCPOAuth(name string, o *MCPOAuthConfig) []string {
+	var errs []string
+	if o.TokenStorePath == "" {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires token_store_path", name))
+	}
+	if !IsSecretReference(o.SealKey) {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: seal_key must be a secret reference (env:/file:) — an inline key would sit beside the tokens it seals", name))
+	}
+	if o.RedirectURI == "" {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires redirect_uri", name))
+	}
+	if o.ClientSecret != "" && o.ClientID == "" {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: client_secret requires client_id", name))
+	}
+	return errs
 }
 
 // validToolPattern reports whether an include/exclude pattern is sane: a
