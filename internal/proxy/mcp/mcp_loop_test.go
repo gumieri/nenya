@@ -15,7 +15,7 @@ import (
 
 // TestBufferedRefusalOutcomeSkipsHealth pins the MCP buffered-path refusal
 // diagnosis (f58d9c89 round 2): a credential/plan refusal advances the sweep
-// (next-target outcome, the upstream action cancelled) WITHOUT charging
+// (next-target outcome, the upstream action canceled) WITHOUT charging
 // provider health, and a non-refusal body returns nil so
 // HandleUpstreamError's charging cascade proceeds unchanged.
 func TestBufferedRefusalOutcomeSkipsHealth(t *testing.T) {
@@ -28,8 +28,8 @@ func TestBufferedRefusalOutcomeSkipsHealth(t *testing.T) {
 		AgentState: routing.NewAgentStateWithConfig(slog.Default(), nil, nil, nil),
 	}
 	target := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "agent|x|prov|test-model"}
-	cancelled := false
-	cancel := func() { cancelled = true }
+	canceled := false
+	cancel := func() { canceled = true }
 
 	out := bufferedRefusalOutcome(gw, target, 403, []byte(`{"error":"Your plan does not include access to this model"}`), cancel)
 	if out == nil {
@@ -38,7 +38,7 @@ func TestBufferedRefusalOutcomeSkipsHealth(t *testing.T) {
 	if out.Step != bufferedStepNext || !out.Waited {
 		t.Fatalf("refusal outcome = %+v, want bufferedStepNext with Waited (the sibling is healthy — no pacing)", out)
 	}
-	if !cancelled {
+	if !canceled {
 		t.Fatal("the refusal path must cancel the upstream action")
 	}
 	var buf bytes.Buffer
