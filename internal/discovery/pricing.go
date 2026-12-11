@@ -76,7 +76,8 @@ type PricingUsage struct {
 	CacheWriteInput int64
 	// CacheWrite1hInput is the 1h-TTL subset of the write tokens (the
 	// Anthropic ephemeral_1h bucket, NENYA-310). Priced at
-	// CacheWrite1hCostPer1M (explicit, or 2x the effective write rate).
+	// CacheWrite1hCostPer1M (explicit, or derived per resolveRates:
+	// 1.6x a declared write rate, else 2x input).
 	CacheWrite1hInput int64
 	Output            int64
 	Peak              bool
@@ -170,7 +171,8 @@ func (p PricingEntry) resolveRates(peak bool) pricingRates {
 }
 
 // pricingTokens is the non-negative, disjoint token split one cost
-// computation bills: reads, writes, and the remainder of the input.
+// computation bills: reads, 5m writes, 1h writes, and the remainder
+// of the input.
 type pricingTokens struct {
 	cached    int64
 	written   int64
