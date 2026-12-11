@@ -2,20 +2,22 @@ package discovery
 
 import "testing"
 
-// TestCalculateCostCacheWrite1h pins the 1h-TTL surcharge (47a3eff0):
-// the 1h write subset prices at the 1h rate while the 5m subset prices
-// at the write rate — the split is disjoint and the 1h rate is
-// independent of the peak window (matches the flat TTL surcharge).
-func TestCalculateCostCacheWrite1h(t *testing.T) {
+// TestPricingEntry_CalculateCostCacheWrite1h pins the 1h-TTL write rate
+// (47a3eff0): the 1h write subset prices at the 1h rate while the 5m
+// subset prices at the write rate. Explicit rates are peak-independent
+// (mirroring the 5m write rate); the derived fallback is not (it keys
+// off the window-selected input rate — see TestCacheWrite1hDerivedRate).
+func TestPricingEntry_CalculateCostCacheWrite1h(t *testing.T) {
 	entry := PricingEntry{
 		InputCostPer1M:        3.0,
 		OutputCostPer1M:       15.0,
 		CacheWriteCostPer1M:   3.75,
-		CacheWrite1hCostPer1M: 7.5,
+		CacheWrite1hCostPer1M: 6.0,
 	}
 	// input 1000 = cached 200 + write-5m 300 + write-1h 100 + uncached 400;
-	// output 50. Expected: (200*3 + 300*3.75 + 100*7.5 + 400*3 + 50*15)/1M.
-	want := (200*3.0 + 300*3.75 + 100*7.5 + 400*3.0 + 50*15.0) / 1_000_000
+	// output 50. The 1h rate is the published Anthropic tier (2x base
+	// input). Expected: (200*3 + 300*3.75 + 100*6 + 400*3 + 50*15)/1M.
+	want := (200*3.0 + 300*3.75 + 100*6.0 + 400*3.0 + 50*15.0) / 1_000_000
 	got := entry.CalculateCost(PricingUsage{
 		Input:             1000,
 		CachedInput:       200,
@@ -34,18 +36,19 @@ func TestCalculateCostCacheWrite1h(t *testing.T) {
 	}
 }
 
-// TestCacheWrite1hDerivedRate pins the derived fallback: a card without
-// an explicit 1h rate bills 1h writes at 2x the effective write rate
-// (the published Anthropic ratio), and a card without a write rate
+// TestCacheWrite1hDerivedRate pins the derived fallback: a card with a
+// DECLARED 5m write rate bills 1h writes at 1.6x that rate (published
+// Anthropic pricing: 5m write = 1.25x input, 1h = 2x input, so
+// 1h = 1.6x the declared 5m rate), and a card without a write rate
 // bills 1h writes at 2x the input rate.
 func TestCacheWrite1hDerivedRate(t *testing.T) {
 	entry := PricingEntry{InputCostPer1M: 4.0, CacheWriteCostPer1M: 5.0}
-	// 1h 100 at the derived 2x-write rate (10) vs at the write rate (5):
+	// 1h 100 at the derived 1.6x-write rate (8) vs at the write rate (5):
 	// input 200 = write 100 + 1h 100.
 	got := entry.CalculateCost(PricingUsage{Input: 200, CacheWriteInput: 100, CacheWrite1hInput: 100})
-	want := (100*5.0 + 100*10.0) / 1_000_000
+	want := (100*5.0 + 100*8.0) / 1_000_000
 	if got != want {
-		t.Fatalf("derived 1h rate cost = %v, want %v", got, want)
+		t.Fatalf("derived 1h rate cost = %v, want %v (1.6x the declared write rate)", got, want)
 	}
 	noWrite := PricingEntry{InputCostPer1M: 4.0}
 	got = noWrite.CalculateCost(PricingUsage{Input: 200, CacheWriteInput: 100, CacheWrite1hInput: 100})
