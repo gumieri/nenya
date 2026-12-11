@@ -127,6 +127,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateTfidfRerankConfig(cfg)...)
 	errors = append(errors, validateSpotlightRiskTiersConfig(cfg)...)
 	errors = append(errors, validateParamCompatConfig(cfg)...)
+	errors = append(errors, validateToolSchemaCompatConfig(cfg)...)
 	errors = append(errors, validateAutoCacheBreakpointsConfig(cfg, logger)...)
 	errors = append(errors, validateBYOKConfig(cfg, logger)...)
 	errors = append(errors, validateMCPToolSurfaces(cfg)...)
@@ -812,6 +813,27 @@ func validateParamCompatConfig(cfg *Config) []string {
 					"governance.param_compat[%d].int_typed_params contains %q, which no target-aware coercion applies to",
 					i, param))
 			}
+		}
+	}
+	return errors
+}
+
+// validateToolSchemaCompatConfig checks the tool-schema dialect rules
+// (4a01f289): a rule that can never match a target (no prefix) or can
+// never transform a schema (no dialect axis) is dead config — a typo
+// would silently leave a strict target failing its schema contract.
+func validateToolSchemaCompatConfig(cfg *Config) []string {
+	var errors []string
+	for i, rule := range cfg.Governance.ToolSchemaCompat {
+		if rule.ModelPrefix == "" {
+			errors = append(errors, fmt.Sprintf(
+				"governance.tool_schema_compat[%d] declares no model_prefix, so it can never match a target",
+				i))
+		}
+		if !rule.StrictOpenAI {
+			errors = append(errors, fmt.Sprintf(
+				"governance.tool_schema_compat[%d] declares no dialect axis (strict_openai), so it can never transform a schema",
+				i))
 		}
 	}
 	return errors

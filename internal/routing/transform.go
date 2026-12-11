@@ -951,6 +951,11 @@ func TransformRequestForUpstream(deps TransformDeps, params TransformParams, pay
 	// same ID param-compat sanitization above used.
 	capSnapshot := snapshotTokenCaps(payload)
 	normalizeTargetParams(deps, payload, resolveParamCompatRules(&deps.Config.Governance), modelName, deps.SourceFormat)
+	// The tool-schema dialect pass joins the same target-aware stage
+	// (4a01f289): the neutral sanitize already ran (SanitizePayload at
+	// the top of this pass), so the strict rewrite sees an inlined,
+	// budget-capped tree.
+	normalizeToolSchemas(deps, payload, resolveToolSchemaCompatRules(&deps.Config.Governance), modelName)
 
 	inputBudget := resolveTransformInputBudget(deps, finalModel, maxContext, util.EffectiveOutputTokens(payload, effectiveMaxOutput))
 	historyTrimmed := false

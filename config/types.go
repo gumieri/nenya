@@ -1509,6 +1509,13 @@ type GovernanceConfig struct {
 	// table; first match wins) and may drop parameters, clamp the
 	// reasoning effort floor, or relax forced tool_choice.
 	ParamCompat []ParamCompatRule `json:"param_compat,omitempty"`
+	// ToolSchemaCompat declares tool-schema dialect rules for targets
+	// whose executor rejects schemas that violate its dialect contract
+	// (4a01f289, the NENYA-179 lesson for schemas): the rewrite is a
+	// function of the (client shape, target executor) pair, so rules are
+	// matched by model-ID prefix and NEVER inferred from a client-format
+	// guess. Config-declared only — no built-in table.
+	ToolSchemaCompat []ToolSchemaCompatRule `json:"tool_schema_compat,omitempty"`
 	// AutoRetryOnParamReject enables the safety-net retry: when an
 	// upstream 400 rejects a known parameter by name, the gateway strips
 	// it and retries once (default false).
@@ -1786,6 +1793,21 @@ type ParamCompatRule struct {
 	// JSON-decoded float is coerced to an integer, and the coercion is
 	// recorded (NENYA-179).
 	IntTypedParams []string `json:"int_typed_params,omitempty"`
+}
+
+// ToolSchemaCompatRule declares one tool-schema dialect requirement
+// (4a01f289). StrictOpenAI reshapes the target's tool schemas into OpenAI
+// strict-mode form (every object schema carries additionalProperties=false
+// and required names every declared property — optional properties become
+// required, the strict-mode contract). OpenAI-shaped tool declarations are
+// reshaped only when the tool itself declares strict:true; the flag-less
+// Anthropic shape (input_schema) is reshaped whenever the rule matches,
+// because the operator's target declaration is the only evidence there is.
+type ToolSchemaCompatRule struct {
+	ModelPrefix string `json:"model_prefix"`
+	// StrictOpenAI enforces the OpenAI strict-mode schema contract on the
+	// matching target's tool schemas.
+	StrictOpenAI bool `json:"strict_openai,omitempty"`
 }
 
 // AutoRetryOnParamRejectEnabled reports whether the strip-and-retry
