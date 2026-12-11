@@ -381,7 +381,9 @@ type SSETransformingReader struct {
 	// several Read calls, so the buffer is retained here until the next line is
 	// fetched or the stream ends — returning it to the process-wide pool
 	// earlier would let another reader overwrite bytes this stream has not
-	// delivered yet.
+	// delivered yet. releaseLineBuffer kills the served alias (r.buffer)
+	// together with the return (508f0d09): a post-release read must never
+	// serve the recycled bytes.
 	lineBuf *[]byte
 }
 
@@ -623,9 +625,10 @@ func (r *SSETransformingReader) SetLogger(logger *slog.Logger) {
 // created per-request, so this is reserved for future reader-pooling
 // implementations.
 //
-// Precondition: the reader must be drained (no pending buffered bytes). The
-// retained line-copy buffer is released only in that state, because it may back
-// output that has not been delivered yet.
+// The retained line-copy buffer is released only when the reader is
+// drained (the method checks the drained state before releasing) — a
+// mid-line buffer backs output that has not been delivered yet and must
+// survive the reset (508f0d09).
 func (r *SSETransformingReader) ResetCounters() {
 	r.transformedBytes = 0
 	r.discarding = false
@@ -1157,6 +1160,9 @@ func (r *SSETransformingReader) finishOnContextDone(p []byte) (int, error) {
 		r.closed = true
 		r.observer.OnStreamClose(err)
 	}
+	// Terminal-state consistency with the other funnels: post-terminal
+	// reads funnel via the err branch, not a ctx re-entry.
+	r.err = err
 	return r.finishWithError(err)
 }
 
