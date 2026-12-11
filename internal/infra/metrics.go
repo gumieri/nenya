@@ -112,6 +112,9 @@ type Metrics struct {
 	// invalidImagesRejected counts inlined images refused at admission by
 	// magic-byte validation (4b16e663) — single closed series.
 	invalidImagesRejected sync.Map
+	// refusalHealthSkips counts upstream refusals diagnosed by the
+	// health-charging taxonomy (f58d9c89) — cooldown/breaker NOT charged.
+	refusalHealthSkips sync.Map
 	// exfilDetections counts egress-guard URL violations by reason and
 	// configured action.
 	exfilDetections sync.Map
@@ -655,6 +658,8 @@ func (m *Metrics) writeJudgments(w io.Writer) {
 		"Provider media-limit rejections that reached the recovery ladder, by agent/provider/model (4b16e663).", &m.mediaBudgetRecoveries)
 	m.writeCounterMap(w, "nenya_invalid_images_total",
 		"Inlined images refused at admission by magic-byte validation (4b16e663).", &m.invalidImagesRejected)
+	m.writeCounterMap(w, "nenya_refusal_health_skips_total",
+		"Upstream refusals diagnosed by the health-charging taxonomy — cooldown/breaker NOT charged (f58d9c89).", &m.refusalHealthSkips)
 }
 
 // RecordSummaryGateFallback records a summary-fidelity gate outcome
@@ -1957,6 +1962,21 @@ func (m *Metrics) RecordInvalidImageRejected() {
 		return
 	}
 	e := getOrCreateEntry(&m.invalidImagesRejected, map[string]string{})
+	e.value.Add(1)
+}
+
+// RecordRefusalHealthSkip records one upstream refusal diagnosed by the
+// health-charging taxonomy (f58d9c89): cooldown and circuit breaker were
+// NOT charged for it. `class` is a closed taxonomy label (subscription_
+// denied | policy_refusal | credential_failure | usage_capped); `model`
+// is the operator-configured target model. Nil-safe.
+func (m *Metrics) RecordRefusalHealthSkip(provider, model, class string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.refusalHealthSkips, map[string]string{
+		"provider": provider, "model": model, "class": class,
+	})
 	e.value.Add(1)
 }
 

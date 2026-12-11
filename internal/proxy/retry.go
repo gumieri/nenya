@@ -1689,6 +1689,24 @@ func (p *Proxy) handleUpstreamError(gw *gateway.NenyaGateway,
 		return retrySignalRetry, concurrencyRetryDelay(), false
 	}
 
+	// Refusal taxonomy (f58d9c89): a credential/plan diagnosis outranks
+	// status-class retryability — an operator classifying 403/429
+	// retryable must not make a plan refusal charge provider health
+	// (NENYA-42: the account or plan is the verdict, not provider
+	// illness). No cooldown, no circuit outcome; the sweep advances (a
+	// sibling provider may serve) and the last refusal surfaces verbatim.
+	if class := util.ClassifyUpstreamRefusal(action.Resp.StatusCode, string(errorBody)); class != "" {
+		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		ctxLogger.Warn("upstream refusal diagnosed, continuing without charging health",
+			"class", class, "status", action.Resp.StatusCode)
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		if idx+1 < len(targets) {
+			return retrySignalContinue, 0, false
+		}
+		logErrorRetryable(ctxLogger, errorBody, gw, "refusal diagnosed, no more targets")
+		return retrySignalDone, 0, false
+	}
+
 	if p.isRetryableStatus(gw, target.Provider, action.Resp.StatusCode) {
 		logRetryableError(ctxLogger, errorBody, gw)
 		delay, isQuota := handleRetryableError429(ctxLogger, errorBody, action, cooldownDuration, target, agentName, gw)
