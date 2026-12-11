@@ -604,10 +604,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// response cache with the partial cut stream.
 		if isStreamCut(cont, transformingReader, copyErr) {
 			gw.Metrics.RecordStreamContinuation(target.Model, target.Provider, "gave_up_exhausted")
-			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop()}, opts.apiKey)
+			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
 		}
 
-		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop()}, opts.apiKey)
+		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
 	}
 
 	putStreamBuffer(buf)
@@ -1087,6 +1087,11 @@ type terminalSignals struct {
 	// injectedErr marks a stream the reader terminated with a synthesized
 	// gateway_error.
 	injectedErr bool
+	// sawContent is the reader's content signal at copy end: an injected
+	// terminal on a stream that never produced content is an EMPTY shape,
+	// distinct from a mid-generation cut (352a3a99) — the interrupts
+	// label splits the two.
+	sawContent bool
 	// slowCall carries the logical request's first-token measurement
 	// (NENYA-153); nil when the slow-call threshold is off.
 	slowCall *slowCallSignal
@@ -1160,10 +1165,16 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		// provider failure (cooldown the target) even though the copy loop
 		// saw a clean EOF, and the truncated output must never reach the
 		// response cache or the MCP auto-save below.
-		gw.Logger.Warn("stream truncated, sanitized with injected gateway_error terminal",
-			"model", target.Model, "provider", target.Provider)
+		reason := "truncated"
+		if !terminal.sawContent {
+			// 352a3a99: an EMPTY stream (no content at all) is a distinct
+			// failure shape from a mid-generation cut — label it so.
+			reason = "empty"
+		}
+		gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
+			"model", target.Model, "provider", target.Provider, "shape", reason)
 		gw.AgentState.RecordFailure(target, cooldownDuration)
-		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, "truncated")
+		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
 		return streamResult{}
 	}
 

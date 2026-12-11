@@ -178,6 +178,9 @@ func TestTruncatedStreamChargesNotCountedAsEmpty(t *testing.T) {
 	if !strings.Contains(m, `reason="truncated"`) {
 		t.Errorf("the truncation interrupt is not counted:\n%s", m)
 	}
+	if strings.Contains(m, `reason="empty"`) {
+		t.Errorf("a stream that delivered content must not label reason=\"empty\":\n%s", m)
+	}
 	if strings.Contains(m, "nenya_empty_responses_total{") {
 		t.Errorf("a stream that delivered content must not count as empty-200:\n%s", m)
 	}
@@ -231,14 +234,22 @@ func TestEmpty200FlagOffCountsDistinct(t *testing.T) {
 	if got := emptyResponseCount(m); got != 1 {
 		t.Fatalf("the empty-200 signal must count exactly once, got %d:\n%s", got, m)
 	}
+	// 352a3a99: the injected terminal on a content-less stream labels
+	// reason="empty" — the truncated label is for mid-generation cuts.
+	if !strings.Contains(m, `reason="empty"`) {
+		t.Errorf("the injected empty-stream terminal must label reason=\"empty\":\n%s", m)
+	}
+	if strings.Contains(m, `reason="truncated"`) {
+		t.Errorf("an empty stream must not label reason=\"truncated\":\n%s", m)
+	}
 
 	// The head probe is disabled in this fixture, so the flow-through is
 	// trivially uncharged; the reader-sanitized empty exchange charges at
 	// the done path (the injected terminal is a provider failure per
 	// NENYA-27): the target is benched after the first request. The
-	// done-path interrupt label covers every injected terminal (empty
-	// included — tracked as a follow-up) — the DISTINCT empty-200 signal
-	// is the dedicated kind="stream" counter asserted above.
+	// done-path interrupt label SPLITS the shapes (352a3a99): an empty
+	// stream labels reason="empty" — the DISTINCT empty-200 signal is the
+	// dedicated kind="stream" counter asserted above.
 	rec2 := chargingChatRequest(t, p)
 	if rec2.Code != http.StatusServiceUnavailable {
 		t.Fatalf("second request after a charged empty-200 = %d, want a locally refused 503: %s", rec2.Code, rec2.Body.String())
