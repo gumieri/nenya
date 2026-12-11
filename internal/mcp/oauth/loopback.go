@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,9 @@ type LoopbackRedirect struct {
 	srv         *http.Server
 	ch          chan loopbackResult
 	closeOnce   sync.Once
+	// drained marks the redirect as consumed: later fetches (a browser
+	// reload, a prefetch) get Gone instead of a second confirmation.
+	drained bool
 }
 
 // loopbackResult carries the redirect's query outcome to AwaitCode.
@@ -43,7 +47,13 @@ func NewState() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// StartLoopbackRedirect binds the configured loopback redirect. A
+// StartLoopbackRedirect binds the configured loopback redirect.
+//
+// OWNERSHIP (AGENTS §14): the listener + Serve goroutine leak if the
+// flow abandons between Start and AwaitCode — EVERY path must reach
+// AwaitCode (which closes on return) or call Close explicitly.
+//
+// A
 // redirect with NO port (or port 0) binds an EPHEMERAL port (RFC 8252
 // §7.3 port-variance) and the returned RedirectURI carries the bound
 // port; a FIXED port must bind successfully (the configured
@@ -103,31 +113,63 @@ func StartLoopbackRedirect(redirectURI string) (*LoopbackRedirect, error) {
 // relays the query outcome so the browser gets its confirmation page
 // immediately.
 func (l *LoopbackRedirect) handle(w http.ResponseWriter, r *http.Request) {
+	if l.drained {
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write([]byte("<html><body><p>This authorization redirect has already been processed.</p></body></html>"))
+		return
+	}
 	q := r.URL.Query()
-	res := loopbackResult{code: q.Get("code"), state: q.Get("state")}
-	if e := q.Get("error"); e != "" {
-		msg := e
-		if desc := q.Get("error_description"); desc != "" {
+	code := q.Get("code")
+	state := q.Get("state")
+	e := q.Get("error")
+	desc := q.Get("error_description")
+	if code == "" && e == "" {
+		// Junk on the loopback port (a favicon fetch, a port probe) must
+		// not consume the one-shot redirect slot (round-1 M).
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not the authorization redirect"))
+		return
+	}
+	l.drained = true
+	msg := ""
+	status := http.StatusOK
+	page := "<html><body><p>Authorization received — you can close this window.</p></body></html>"
+	res := loopbackResult{code: code, state: state}
+	if e != "" {
+		msg = e
+		if desc != "" {
 			msg = e + ": " + desc
 		}
 		res.err = fmt.Errorf("authorization server error: %s", msg)
-	} else if res.code == "" {
-		res.err = errors.New("the redirect carried no code")
+		status = http.StatusBadRequest
+		page = "<html><body><p>Authorization failed: " + html.EscapeString(msg) + "</p></body></html>"
 	}
 	select {
 	case l.ch <- res:
 	default:
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("<html><body><p>Authorization received — you can close this window.</p></body></html>"))
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(page))
 }
 
 // AwaitCode waits for the redirect and validates the anti-CSRF state
 // (constant-time). Bounded by ctx and the timeout; the listener closes
 // on return either way — one redirect per flow.
 func (l *LoopbackRedirect) AwaitCode(ctx context.Context, expectedState string, timeout time.Duration) (string, error) {
-	defer l.Close()
+	if timeout <= 0 {
+		return "", errors.New("AwaitCode requires a positive timeout (the wait must be bounded)")
+	}
+	// Graceful teardown: the redirect handler may still be writing the
+	// browser's confirmation page when the result lands in the channel —
+	// a hard Close here would EOF the browser mid-response (pinned by
+	// the race-mode flow test).
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_ = l.srv.Shutdown(shutdownCtx)
+		_ = l.ln.Close()
+	}()
 	var timeoutCh <-chan time.Time
 	if timeout > 0 {
 		timer := time.NewTimer(timeout)

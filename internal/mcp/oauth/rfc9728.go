@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/nenya/internal/util"
 )
 
 // resourceWellKnownRoot is the RFC 9728 §5 well-known path.
@@ -68,8 +70,9 @@ func ParseResourceMetadata(body []byte) (*ResourceMetadata, error) {
 }
 
 // FetchResourceMetadata probes the well-known candidates in order (the
-// first 200 response carrying a parseable document wins); the client
-// must carry explicit timeouts.
+// first 200 response carrying a parseable document wins). A nil client
+// is rejected — the caller owns its timeouts. Transport blips retry the
+// whole probe (AGENTS §8's discovery-fetch mandate).
 func FetchResourceMetadata(ctx context.Context, client *http.Client, serverURL string) (*ResourceMetadata, error) {
 	if client == nil {
 		return nil, fmt.Errorf("resource-metadata fetch requires an HTTP client with explicit timeouts")
@@ -78,6 +81,23 @@ func FetchResourceMetadata(ctx context.Context, client *http.Client, serverURL s
 	if err != nil {
 		return nil, err
 	}
+	var meta *ResourceMetadata
+	rerr := util.DoWithRetry(ctx, 3, func() error {
+		m, ferr := probeResourceCandidates(ctx, client, urls)
+		if ferr != nil {
+			return ferr
+		}
+		meta = m
+		return nil
+	})
+	if rerr != nil {
+		return nil, fmt.Errorf("fetching protected-resource metadata: %w", rerr)
+	}
+	return meta, nil
+}
+
+// probeResourceCandidates walks the candidate URLs once.
+func probeResourceCandidates(ctx context.Context, client *http.Client, urls []string) (*ResourceMetadata, error) {
 	var lastErr error
 	for _, u := range urls {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -100,15 +120,10 @@ func FetchResourceMetadata(ctx context.Context, client *http.Client, serverURL s
 			lastErr = fmt.Errorf("resource metadata %d at %s", resp.StatusCode, u)
 			continue
 		}
-		m, perr := ParseResourceMetadata(body)
-		if perr != nil {
-			lastErr = perr
-			continue
-		}
-		return m, nil
+		return ParseResourceMetadata(body)
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("no candidate URLs for %q", serverURL)
+		lastErr = fmt.Errorf("no candidate URLs")
 	}
-	return nil, fmt.Errorf("fetching protected-resource metadata: %w", lastErr)
+	return nil, lastErr
 }

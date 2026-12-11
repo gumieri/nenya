@@ -45,17 +45,7 @@ func ParseRegistrationResponse(body []byte) (*RegistrationResponse, error) {
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &probe); err == nil && probe.Error != "" {
-		msg := probe.Error
-		if len(msg) > 200 {
-			// Cut on a rune boundary: a byte cut can split a multibyte
-			// rune into invalid UTF-8 in the error text.
-			cut := msg[:200]
-			for len(cut) > 0 && cut[len(cut)-1]&0xC0 == 0x80 {
-				cut = cut[:len(cut)-1]
-			}
-			msg = cut + "…"
-		}
-		return nil, fmt.Errorf("registration rejected: %s", msg)
+		return nil, fmt.Errorf("registration rejected: %s", truncateRuneSafe(probe.Error, maxErrorBytes))
 	}
 	var r RegistrationResponse
 	if err := json.Unmarshal(body, &r); err != nil {

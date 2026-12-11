@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,10 +34,52 @@ func truncateRuneSafe(msg string, max int) string {
 		return msg
 	}
 	cut := msg[:max]
-	for len(cut) > 0 && cut[len(cut)-1]&0xC0 == 0x80 {
+	// Strip any split multi-byte rune: continuation bytes AND a lead
+	// byte whose continuation was cut (the lead alone is invalid UTF-8).
+	for len(cut) > 0 && cut[len(cut)-1]&0x80 != 0 {
 		cut = cut[:len(cut)-1]
 	}
 	return cut + "…"
+}
+
+// flexibleSeconds decodes expires_in as a JSON number or a numeric
+// string (non-compliant authorization servers quote it).
+func flexibleSeconds(raw json.RawMessage) (int64, error) {
+	var secs int64
+	if err := json.Unmarshal(raw, &secs); err == nil {
+		return secs, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return 0, fmt.Errorf("decoding expires_in: %w", err)
+	}
+	secs, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("token response carries an unparsable expires_in: %s", truncateRuneSafe(s, 60))
+	}
+	return secs, nil
+}
+
+// foldExpiresIn folds expires_in into the absolute ExpiresAt.
+// Non-compliant ASs send it as a STRING — accept both; a value whose
+// Duration would overflow clamps to a 10-year ceiling (a negative
+// ExpiresAt would read as already-expired and loop refreshes).
+func foldExpiresIn(raw json.RawMessage, t *StoredTokens) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	secs, err := flexibleSeconds(raw)
+	if err != nil {
+		return err
+	}
+	if secs > 0 {
+		const maxSecs = int64(10*365) * 24 * 3600
+		if secs > maxSecs {
+			secs = maxSecs
+		}
+		t.ExpiresAt = time.Now().Add(time.Duration(secs) * time.Second)
+	}
+	return nil
 }
 
 // tokenErrorOf extracts an RFC 6749 §5.2 error object (ok=true) with a
@@ -63,25 +106,54 @@ func tokenErrorOf(body []byte) (string, bool) {
 // applies its default). An empty authorization endpoint, or an empty
 // client/state/verifier/redirect, fails before any redirect is issued.
 // The PKCE VERIFIER never travels — only its S256 challenge.
-func AuthorizeURL(m *ServerMetadata, clientID, redirectURI, verifier, state string, scopes []string) (string, error) {
+// validateAuthorizeInputs checks the flow's mandatory inputs and the
+// RFC 7636 §4.1 verifier shape (43-128 unreserved chars — a
+// mis-generated verifier would round-trip a useless challenge).
+func validateAuthorizeInputs(m *ServerMetadata, clientID, redirectURI, verifier, state string) error {
 	if m == nil || m.AuthorizationEndpoint == "" {
-		return "", fmt.Errorf("authorization endpoint missing from server metadata")
+		return fmt.Errorf("authorization endpoint missing from server metadata")
 	}
 	if clientID == "" {
-		return "", fmt.Errorf("authorization requires a client_id")
+		return fmt.Errorf("authorization requires a client_id")
 	}
 	if redirectURI == "" {
-		return "", fmt.Errorf("authorization requires a redirect_uri")
+		return fmt.Errorf("authorization requires a redirect_uri")
 	}
 	if verifier == "" {
-		return "", fmt.Errorf("authorization requires a PKCE verifier")
+		return fmt.Errorf("authorization requires a PKCE verifier")
+	}
+	if err := validateVerifier(verifier); err != nil {
+		return err
 	}
 	if state == "" {
-		return "", fmt.Errorf("authorization requires an anti-CSRF state")
+		return fmt.Errorf("authorization requires an anti-CSRF state")
 	}
-	u, err := url.Parse(m.AuthorizationEndpoint)
-	if err != nil {
-		return "", fmt.Errorf("parsing authorization endpoint: %w", err)
+	return nil
+}
+
+// validateVerifier checks the RFC 7636 §4.1 verifier shape (43-128
+// unreserved chars — a mis-generated verifier would round-trip a
+// useless challenge).
+func validateVerifier(verifier string) error {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return fmt.Errorf("the PKCE verifier must be 43-128 chars (RFC 7636 §4.1), got %d", len(verifier))
+	}
+	for _, r := range verifier {
+		if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.' || r == '_' || r == '~' {
+			continue
+		}
+		return fmt.Errorf("the PKCE verifier carries a character outside the RFC 7636 §4.1 unreserved set: %q", r)
+	}
+	return nil
+}
+
+func AuthorizeURL(m *ServerMetadata, clientID, redirectURI, verifier, state string, scopes []string) (string, error) {
+	if err := validateAuthorizeInputs(m, clientID, redirectURI, verifier, state); err != nil {
+		return "", err
+	}
+	u, aerr := url.Parse(m.AuthorizationEndpoint)
+	if aerr != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("authorization endpoint must be an absolute http(s) URL, got %q", m.AuthorizationEndpoint)
 	}
 	q := u.Query()
 	q.Set("response_type", "code")
@@ -109,9 +181,9 @@ func ParseTokenResponse(body []byte) (*StoredTokens, error) {
 		return nil, fmt.Errorf("token endpoint rejected: %s", msg)
 	}
 	var raw struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token,omitempty"`
-		ExpiresIn    int64  `json:"expires_in,omitempty"`
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token,omitempty"`
+		ExpiresIn    json.RawMessage `json:"expires_in,omitempty"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decoding token response: %w", err)
@@ -123,8 +195,8 @@ func ParseTokenResponse(body []byte) (*StoredTokens, error) {
 		AccessToken:  raw.AccessToken,
 		RefreshToken: raw.RefreshToken,
 	}
-	if raw.ExpiresIn > 0 {
-		t.ExpiresAt = time.Now().Add(time.Duration(raw.ExpiresIn) * time.Second)
+	if err := foldExpiresIn(raw.ExpiresIn, t); err != nil {
+		return nil, err
 	}
 	return t, nil
 }
@@ -164,9 +236,10 @@ func RefreshTokens(ctx context.Context, client *http.Client, m *ServerMetadata, 
 	return tokenPOST(ctx, client, m.TokenEndpoint, clientID, clientSecret, form)
 }
 
-// tokenPOST performs one retrying token-endpoint exchange. The client
-// must carry explicit timeouts (the default client is rejected — a
-// hung token exchange would wedge the whole flow).
+// tokenPOST performs one retrying token-endpoint exchange. A nil
+// client is rejected — the caller owns its timeouts (a hung token
+// exchange would wedge the whole flow); the wiring slice gates the
+// client's construction.
 func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, clientSecret string, form url.Values) (*StoredTokens, error) {
 	if client == nil {
 		return nil, fmt.Errorf("token exchange requires an HTTP client with explicit timeouts")
@@ -198,7 +271,7 @@ func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, cli
 				body = b
 				return nil
 			}
-			return fmt.Errorf("token endpoint %d", resp.StatusCode)
+			return fmt.Errorf("token endpoint %d: %s", resp.StatusCode, truncateRuneSafe(strings.TrimSpace(string(b)), 120))
 		}
 		body = b
 		return nil

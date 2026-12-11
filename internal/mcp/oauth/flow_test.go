@@ -15,7 +15,8 @@ import (
 
 func TestAuthorizeURL(t *testing.T) {
 	m := &ServerMetadata{AuthorizationEndpoint: "https://auth.example.com/authorize?tenant=acme"}
-	u, err := AuthorizeURL(m, "client-1", "http://127.0.0.1:9925/cb", "verifier-value", "state-value", []string{"mcp.read", "mcp.write"})
+	verifier := strings.Repeat("v", 43)
+	u, err := AuthorizeURL(m, "client-1", "http://127.0.0.1:9925/cb", verifier, "state-value", []string{"mcp.read", "mcp.write"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func TestAuthorizeURL(t *testing.T) {
 	if q.Get("code_challenge_method") != "S256" {
 		t.Errorf("code_challenge_method = %q, want S256 (a plain challenge is a downgrade)", q.Get("code_challenge_method"))
 	}
-	if q.Get("code_challenge") != ChallengeS256("verifier-value") {
+	if q.Get("code_challenge") != ChallengeS256(verifier) {
 		t.Errorf("code_challenge mismatch")
 	}
 	if q.Get("state") != "state-value" {
@@ -52,7 +53,7 @@ func TestAuthorizeURL(t *testing.T) {
 		t.Errorf("existing endpoint query params must survive")
 	}
 	// The PKCE VERIFIER never travels — only its S256 challenge.
-	if strings.Contains(u, "verifier-value") {
+	if strings.Contains(u, verifier) {
 		t.Fatal("the PKCE verifier must never appear in the authorize URL")
 	}
 	// Validation errors.
@@ -67,6 +68,12 @@ func TestAuthorizeURL(t *testing.T) {
 	}
 	if _, err := AuthorizeURL(m, "c", "r", "", "s", nil); err == nil {
 		t.Error("a missing verifier must fail")
+	}
+	if _, err := AuthorizeURL(m, "c", "r", "short", "s", nil); err == nil {
+		t.Error("a sub-43-char verifier must fail (RFC 7636 §4.1)")
+	}
+	if _, err := AuthorizeURL(m, "c", "r", strings.Repeat("v", 42)+" ", "s", nil); err == nil {
+		t.Error("a verifier with a non-unreserved char must fail")
 	}
 	if _, err := AuthorizeURL(m, "c", "r", "v", "", nil); err == nil {
 		t.Error("a missing state must fail")
@@ -87,7 +94,7 @@ func TestExchangeCode(t *testing.T) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	m := &ServerMetadata{TokenEndpoint: up.URL}
 
-	toks, err := ExchangeCode(context.Background(), client, m, "client-1", "secret-1", "http://127.0.0.1:1/cb", "the-verifier", "the-code")
+	toks, err := ExchangeCode(context.Background(), client, m, "client-1", "secret-1", "http://127.0.0.1:1/cb", strings.Repeat("v", 43), "the-code")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +107,13 @@ func TestExchangeCode(t *testing.T) {
 	if gotForm.Get("grant_type") != "authorization_code" {
 		t.Errorf("grant_type = %q", gotForm.Get("grant_type"))
 	}
-	if gotForm.Get("code") != "the-code" || gotForm.Get("code_verifier") != "the-verifier" {
+	if gotForm.Get("code") != "the-code" || gotForm.Get("code_verifier") != strings.Repeat("v", 43) {
 		t.Errorf("code/verifier = %q/%q", gotForm.Get("code"), gotForm.Get("code_verifier"))
+	}
+	// The body id is mandatory for the public-client case and must match
+	// the BASIC credentials when both are present (6749bis).
+	if gotForm.Get("client_id") != "client-1" {
+		t.Errorf("client_id in body = %q", gotForm.Get("client_id"))
 	}
 	if gotForm.Get("redirect_uri") != "http://127.0.0.1:1/cb" {
 		t.Errorf("redirect_uri = %q", gotForm.Get("redirect_uri"))
@@ -184,6 +196,9 @@ func TestRefreshTokens(t *testing.T) {
 	}
 	if gotForm.Get("grant_type") != "refresh_token" || gotForm.Get("refresh_token") != "rt-stored" {
 		t.Errorf("grant/refresh = %q/%q", gotForm.Get("grant_type"), gotForm.Get("refresh_token"))
+	}
+	if gotForm.Get("client_id") != "client-1" {
+		t.Errorf("client_id in body = %q", gotForm.Get("client_id"))
 	}
 }
 
