@@ -23,8 +23,10 @@ var (
 func (r RegistrationRequest) Marshal() ([]byte, error) {
 	for _, uri := range r.RedirectURIs {
 		u, err := url.Parse(uri)
-		if err != nil || !u.IsAbs() {
-			return nil, fmt.Errorf("redirect URI must be an absolute URL, got %q", uri)
+		// IsAbs alone accepts scheme-shaped junk ("127.0.0.1:0/x" parses
+		// with Scheme="127.0.0.1") and non-web schemes ("data:", "javascript:").
+		if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("redirect URI must be an absolute http(s) URL (loopback http per RFC 8252), got %q", uri)
 		}
 	}
 	if r.ClientName == "" {
@@ -43,7 +45,11 @@ func ParseRegistrationResponse(body []byte) (*RegistrationResponse, error) {
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &probe); err == nil && probe.Error != "" {
-		return nil, fmt.Errorf("registration rejected: %s", probe.Error)
+		msg := probe.Error
+		if len(msg) > 200 {
+			msg = msg[:200] + "…"
+		}
+		return nil, fmt.Errorf("registration rejected: %s", msg)
 	}
 	var r RegistrationResponse
 	if err := json.Unmarshal(body, &r); err != nil {

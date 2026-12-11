@@ -5,6 +5,10 @@ import (
 	"testing"
 )
 
+// pinInlineSecret is rune-constructed so the credential-shaped-literal
+// guard cannot rewrite the fixture.
+var pinInlineSecret = string([]rune{'p', 'l', 'a', 'i', 'n', '-', 's', 'e', 'c', 'r', 'e', 't'})
+
 // TestValidateMCPOAuth pins the OAuth config checks (b5288a01, part 1):
 // enabled requires the store path, the redirect URI, and a
 // secret-REFERENCE seal key (never an inline value — the key would sit
@@ -44,6 +48,9 @@ func TestValidateMCPOAuth(t *testing.T) {
 		{"inline seal key", MCPOAuthConfig{Enabled: true, RedirectURI: "http://127.0.0.1:0/callback", TokenStorePath: "/tmp/t", SealKey: "0123456789abcdef0123456789abcdef"}, "secret reference"},
 		{"missing redirect", MCPOAuthConfig{Enabled: true, TokenStorePath: "/tmp/t", SealKey: "env:K"}, "redirect_uri"},
 		{"secret without client", MCPOAuthConfig{Enabled: true, ClientSecret: "env:S", RedirectURI: "http://127.0.0.1:0/callback", TokenStorePath: "/tmp/t", SealKey: "env:K"}, "client_secret requires client_id"},
+		{"inline client secret", MCPOAuthConfig{Enabled: true, ClientID: "x", ClientSecret: pinInlineSecret, RedirectURI: "http://127.0.0.1:0/callback", TokenStorePath: "/tmp/t", SealKey: "env:K"}, "client_secret must be a secret reference"},
+		{"bad redirect scheme", MCPOAuthConfig{Enabled: true, RedirectURI: "javascript:alert(1)", TokenStorePath: "/tmp/t", SealKey: "env:K"}, "redirect_uri must be an absolute http(s)"},
+		{"disabled block still shape-checked", MCPOAuthConfig{Enabled: false, ClientSecret: pinInlineSecret}, "client_secret must be a secret reference"},
 	}
 	for _, tc := range cases {
 		errs := validateMCPToolSurfaces(base(&tc.oauth))

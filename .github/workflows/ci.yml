@@ -48,11 +48,14 @@ jobs:
           # (issue #150; floor ratchets down to 0 — raise, never lower).
           # Allowlisted: internal/testutil + internal/ssefixtures
           # (intentional test-only helpers/fixtures; deadcode analyzes
-          # main-reachability and cannot see test callers).
+          # main-reachability and cannot see test callers) and
+          # internal/mcp/oauth (b5288a01 PART 1 of 2: the OAuth
+          # primitives land before part 2 wires the flow onto the
+          # transports — RE-TIGHTEN this allowlist when part 2 merges).
           report=$(go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./...)
           echo "$report"
           findings=$(echo "$report" | grep -c 'unreachable func' || true)
-          allowlisted=$(echo "$report" | grep -c -E 'internal/(testutil|ssefixtures)/' || true)
+          allowlisted=$(echo "$report" | grep -c -E 'internal/(testutil|ssefixtures|mcp/oauth)/' || true)
           over=$((findings - allowlisted))
           echo "unreachable: $findings total, $allowlisted allowlisted (internal/testutil + internal/ssefixtures)"
           if [ "$over" -gt 0 ]; then

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -27,10 +28,12 @@ const minSealKeyLen = 32
 // ExpiresAt are optional (a server may hand out long-lived tokens
 // without a refresh grant).
 type StoredTokens struct {
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token,omitempty"`
-	ClientID     string    `json:"client_id,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	// ExpiresAt serializes unconditionally (omitempty is a no-op on a
+	// struct); the zero time means the server handed out no expiry.
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // SealedTokenStore persists per-server OAuth tokens in ONE file sealed
@@ -41,8 +44,14 @@ type StoredTokens struct {
 // (temp file + rename) at mode 0600.
 type SealedTokenStore struct {
 	path string
-	key  []byte
 	aead cipher.AEAD
+
+	// mu serializes the whole-file read-modify-write cycles: Save/
+	// Load/Clear each rewrite the store, and part 2's refresh loops run
+	// concurrently per server — without the lock, concurrent Saves lose
+	// updates (the whole-file model amplifies one server's lost write
+	// across every server).
+	mu sync.Mutex
 }
 
 // OpenSealedTokenStore opens (or creates on first Save) the store at
@@ -62,7 +71,7 @@ func OpenSealedTokenStore(path string, key []byte) (*SealedTokenStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("token store GCM: %w", err)
 	}
-	return &SealedTokenStore{path: path, key: key, aead: aead}, nil
+	return &SealedTokenStore{path: path, aead: aead}, nil
 }
 
 // storePayload is the sealed plaintext: every server's tokens in one
@@ -106,8 +115,13 @@ func (s *SealedTokenStore) saveRaw(payload storePayload) error {
 	}
 	sealed := s.aead.Seal(nil, nonce, plaintext, storeMagic)
 	out := append(append(append([]byte{}, storeMagic...), nonce...), sealed...)
-	// Atomic replace: a crashed write leaves the previous store intact.
+	// Atomic replace (no fsync — a power cut can leave the new file
+	// short; tokens are recoverable by re-authorization, and a crashed
+	// write still leaves the PREVIOUS store intact on disk). The residue
+	// is removed first so a stale temp from an interrupted write cannot
+	// carry a foreign mode into the rename.
 	tmp := s.path + ".tmp"
+	_ = os.Remove(tmp)
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return fmt.Errorf("writing token store: %w", err)
 	}
@@ -122,6 +136,8 @@ func (s *SealedTokenStore) Save(server string, t StoredTokens) error {
 	if server == "" {
 		return fmt.Errorf("token store requires a server key")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, err := s.loadRaw()
 	if err != nil {
 		return err
@@ -136,6 +152,8 @@ func (s *SealedTokenStore) Load(server string) (StoredTokens, error) {
 	if server == "" {
 		return StoredTokens{}, fmt.Errorf("token store requires a server key")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, err := s.loadRaw()
 	if err != nil {
 		return StoredTokens{}, err
@@ -149,6 +167,8 @@ func (s *SealedTokenStore) Load(server string) (StoredTokens, error) {
 
 // Clear removes one server's tokens (an idempotent no-op when absent).
 func (s *SealedTokenStore) Clear(server string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, err := s.loadRaw()
 	if err != nil {
 		return err

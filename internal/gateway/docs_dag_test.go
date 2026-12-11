@@ -141,8 +141,16 @@ func goListRepoPackages() (map[string]dagPackage, error) {
 		}
 		path := strings.TrimPrefix(parts[0], dagModulePrefix)
 		rest := strings.TrimPrefix(path, dagInternalPrefix)
+		// A nested-allow package positions at its DOCUMENTED token
+		// (e.g. internal/mcp/oauth at the stdlib-only leaf "oauth"),
+		// never at its parent segment's layer — otherwise the
+		// import-order guard cannot enforce the leaf's claims.
+		name := strings.SplitN(rest, "/", 2)[0]
+		if token, nested := dagNestedAllow["internal/"+rest]; nested {
+			name = token
+		}
 		pkg := dagPackage{
-			name: strings.SplitN(rest, "/", 2)[0],
+			name: name,
 			path: path,
 		}
 		for _, imp := range strings.Fields(strings.Trim(parts[1], "[]")) {

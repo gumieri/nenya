@@ -639,7 +639,7 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 		}
 	}
 	for name, server := range cfg.MCPServers {
-		if server.OAuth != nil && server.OAuth.Enabled {
+		if server.OAuth != nil {
 			errors = append(errors, validateMCPOAuth(name, server.OAuth)...)
 		}
 		for _, list := range [][]string{server.ToolInclude, server.ToolExclude} {
@@ -653,11 +653,24 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 	return errors
 }
 
-// validateMCPOAuth checks one server's enabled OAuth config (b5288a01
-// part 1): the store path, the redirect URI, a secret-REFERENCE seal
-// key (never inline), and the client_id/secret pairing.
+// validateMCPOAuth checks one server's OAuth config (b5288a01 part 1):
+// reference and pairing checks run whenever the block EXISTS (flipping
+// enabled on later must not detonate on a config that never validated);
+// the enabled-gated requirements (store path, redirect) apply only to
+// armed servers.
 func validateMCPOAuth(name string, o *MCPOAuthConfig) []string {
 	var errs []string
+	if o.ClientSecret != "" {
+		if !IsSecretReference(o.ClientSecret) {
+			errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: client_secret must be a secret reference (env:/file:)", name))
+		}
+		if o.ClientID == "" {
+			errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: client_secret requires client_id", name))
+		}
+	}
+	if !o.Enabled {
+		return errs
+	}
 	if o.TokenStorePath == "" {
 		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires token_store_path", name))
 	}
@@ -666,9 +679,12 @@ func validateMCPOAuth(name string, o *MCPOAuthConfig) []string {
 	}
 	if o.RedirectURI == "" {
 		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: enabled requires redirect_uri", name))
+		return errs
 	}
-	if o.ClientSecret != "" && o.ClientID == "" {
-		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: client_secret requires client_id", name))
+	// RFC 8252: https, or http restricted to loopback redirects — part 2
+	// binds a listener to this string, so junk schemes fail at load.
+	if u, err := url.Parse(o.RedirectURI); err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s oauth: redirect_uri must be an absolute http(s) URL (loopback http per RFC 8252), got %q", name, o.RedirectURI))
 	}
 	return errs
 }

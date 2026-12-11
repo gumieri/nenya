@@ -1,7 +1,10 @@
 package oauth
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,17 +67,26 @@ func TestWellKnownURLs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("root: %v", err)
 	}
-	if len(root) != 1 || root[0] != "https://auth.example.com/.well-known/oauth-authorization-server" {
+	// Two candidates: the RFC 8414 root form, then the OIDC fallback.
+	if len(root) != 2 || root[0] != "https://auth.example.com/.well-known/oauth-authorization-server" || root[1] != "https://auth.example.com/.well-known/openid-configuration" {
 		t.Fatalf("root candidates = %v", root)
 	}
 	pathed, err := WellKnownURLs("https://auth.example.com/mcp-server/v1")
 	if err != nil {
 		t.Fatalf("pathed: %v", err)
 	}
-	if len(pathed) != 2 ||
+	// Three: the path-inserted RFC 8414 form first, root form, OIDC.
+	if len(pathed) != 3 ||
 		pathed[0] != "https://auth.example.com/.well-known/oauth-authorization-server/mcp-server/v1" ||
-		pathed[1] != "https://auth.example.com/.well-known/oauth-authorization-server" {
+		pathed[1] != "https://auth.example.com/.well-known/oauth-authorization-server" ||
+		pathed[2] != "https://auth.example.com/.well-known/openid-configuration" {
 		t.Fatalf("path candidates = %v", pathed)
+	}
+	if _, err := WellKnownURLs("https:///mcp"); err == nil {
+		t.Fatal("a hostless server URL must be rejected")
+	}
+	if _, err := WellKnownURLs("https://auth.example.com/mcp?x=1"); err == nil {
+		t.Fatal("a query-bearing server URL must be rejected")
 	}
 	if _, err := WellKnownURLs("ftp://auth.example.com"); err == nil {
 		t.Fatal("a non-http(s) server URL must be rejected")
@@ -233,4 +245,98 @@ func TestSealedTokenStoreRoundTrip(t *testing.T) {
 	if _, err := OpenSealedTokenStore(filepath.Join(dir, "short"), []byte("too-short")); err == nil {
 		t.Fatal("a sub-32-byte seal key must be refused")
 	}
+}
+
+// TestFetchServerMetadataCandidates pins the discovery fetch: the
+// path-inserted candidate is tried FIRST, non-200 responses fall
+// through, the OIDC fallback never runs once a candidate matched, and
+// a nil client means http.DefaultClient.
+func TestFetchServerMetadataCandidates(t *testing.T) {
+	metadata := []byte(`{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/a","token_endpoint":"https://auth.example.com/t"}`)
+	var hits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.Path)
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server/mcp/v1":
+			_, _ = w.Write(metadata) // the path-inserted candidate lands
+		case "/.well-known/oauth-authorization-server":
+			w.WriteHeader(http.StatusNotFound) // non-200 falls through
+		case "/.well-known/openid-configuration":
+			t.Error("the OIDC fallback must not run once a candidate matched")
+			_, _ = w.Write(metadata)
+		}
+	}))
+	defer srv.Close()
+
+	m, err := FetchServerMetadata(context.Background(), srv.Client(), srv.URL+"/mcp/v1")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if m.TokenEndpoint != "https://auth.example.com/t" {
+		t.Fatalf("metadata: %+v", m)
+	}
+	if len(hits) != 1 || hits[0] != "/.well-known/oauth-authorization-server/mcp/v1" {
+		t.Fatalf("candidate order wrong: %v", hits)
+	}
+
+	// Every candidate failing: the last probe error surfaces.
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer empty.Close()
+	if _, err := FetchServerMetadata(context.Background(), empty.Client(), empty.URL); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("all-candidates-fail must surface the last probe error: %v", err)
+	}
+}
+
+// TestPKCESamplingBound pins the rejection threshold: the charset is
+// non-power-of-two (bias exists without rejection) and the bound is the
+// exact unbiased threshold for it — replacing the bound with raw modulo
+// would break this pin's invariants.
+func TestPKCESamplingBound(t *testing.T) {
+	if len(pkceCharset) != 66 {
+		t.Fatalf("charset length %d, want the RFC 7636 unreserved set (66)", len(pkceCharset))
+	}
+	if 256%len(pkceCharset) == 0 {
+		t.Fatal("charset grew to a power-of-two divisor — the rejection sampler is dead weight, remove it")
+	}
+	if pkceRejectAbove != 198 {
+		t.Fatalf("rejection bound = %d, want 198 (256 - 256%%66)", pkceRejectAbove)
+	}
+}
+
+// FuzzParseServerMetadata pins the parser's invariant over arbitrary
+// untrusted bytes: a nil error implies the two flow endpoints are set.
+func FuzzParseServerMetadata(f *testing.F) {
+	f.Add([]byte(`{"issuer":"x","authorization_endpoint":"a","token_endpoint":"t"}`))
+	f.Add([]byte(``))
+	f.Add([]byte(`{"authorization_endpoint":123}`))
+	f.Add([]byte(`{"issuer":"x","authorization_endpoint":"a","token_endpoint":"t","registration_endpoint":"r"}`))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		m, err := ParseServerMetadata(body)
+		if err != nil {
+			return
+		}
+		if m.AuthorizationEndpoint == "" || m.TokenEndpoint == "" {
+			t.Fatalf("accepted metadata without the flow endpoints: %+v", m)
+		}
+	})
+}
+
+// FuzzParseRegistrationResponse pins the registration parser's
+// invariant over arbitrary untrusted bytes: a nil error implies a
+// client_id.
+func FuzzParseRegistrationResponse(f *testing.F) {
+	f.Add([]byte(`{"client_id":"srv-1"}`))
+	f.Add([]byte(`{"error":"invalid_redirect_uri"}`))
+	f.Add([]byte(``))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		r, err := ParseRegistrationResponse(body)
+		if err != nil {
+			return
+		}
+		if r.ClientID == "" {
+			t.Fatalf("accepted a registration response without client_id: %+v", r)
+		}
+	})
 }

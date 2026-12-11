@@ -14,6 +14,10 @@ const pkceCharset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 // of entropy is the common practice (e.g. the RFC's own example).
 const pkceVerifierLen = 64
 
+// pkceRejectAbove is the rejection threshold that keeps the draw
+// unbiased: bytes at/above it are discarded because 256 % 66 != 0.
+const pkceRejectAbove = 256 - 256%len(pkceCharset)
+
 // NewCodeVerifier returns a fresh PKCE code verifier: pkceVerifierLen
 // characters drawn uniformly from the RFC 7636 unreserved set. Rejection
 // sampling keeps the draw unbiased (256 % 66 != 0, so raw modulo would
@@ -34,7 +38,7 @@ func NewCodeVerifier() (string, error) {
 		}
 		b := buf[len(buf)-1]
 		buf = buf[:len(buf)-1]
-		if int(b) >= 256-256%n {
+		if int(b) >= pkceRejectAbove {
 			continue // reject: would bias the uniform draw
 		}
 		out[i] = pkceCharset[int(b)%n]

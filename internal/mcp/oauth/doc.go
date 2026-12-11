@@ -17,13 +17,6 @@
 //     secret.
 package oauth
 
-// Well-known path suffixes (RFC 8414 §3): the authorization server's
-// metadata is discovered at the issuer's well-known endpoint, with the
-// path-inserted form tried first when the MCP server URL carries a path.
-const (
-	wellKnownRoot = "/.well-known/oauth-authorization-server"
-)
-
 // ServerMetadata is the subset of RFC 8414 §2 authorization-server
 // metadata the upstream MCP client consumes.
 type ServerMetadata struct {
