@@ -154,13 +154,24 @@ type retryLoop struct {
 	// replaced let a post-media summarization be shadowed by the stale cut).
 	corrective     map[string]interface{}
 	correctiveKind string // "media" | "summary" | "param-strip"
+	// correctiveGen bumps on every corrective write; dispatchedGen snapshots
+	// it at dispatch — the same-target 413 exemption fires only when a
+	// corrective write happened AFTER the failed dispatch (a changed body),
+	// never for a lineage that predates it (round 2).
+	correctiveGen int
+	dispatchedGen int
 	// summarized latches the summarization retry (one attempt) and the
 	// param-strip's shared gate; the lineages those produced live in
 	// corrective.
 	summarized bool
 	// mediaDrops counts the ladder's corrective cuts for this request (the
 	// step cap lives in media_budget.go).
-	mediaDrops     int
+	mediaDrops int
+	// mediaDeclined latches a DECLINED media ladder on this request (round
+	// 2): only then does a non-retryable 4xx snapshot for the exhaustion
+	// relay — the sticky-exhaustion contract (generic 503) is preserved
+	// everywhere else.
+	mediaDeclined  bool
 	attempt        int
 	quotaExhausted bool
 	// telemetry carries the once-per-request telemetry gates shared with
@@ -205,10 +216,10 @@ type retryLoop struct {
 	// skipped the sleep for an immediate corrective retry) before Run decides
 	// whether to repeat the same target, so the backoff is not applied twice.
 	waited bool
-	// lastRetryable4xx snapshots the most recent retryable 4xx upstream
+	// lastUpstream4xx snapshots the most recent upstream 4xx-class
 	// error so Exhausted can relay the real client-class status instead of
 	// a generic 503 when the retry budget runs out.
-	lastRetryable4xx *upstreamErrorSnapshot
+	lastUpstream4xx *upstreamErrorSnapshot
 }
 
 // upstreamErrorSnapshot captures the parts of a retryable upstream error
@@ -278,7 +289,7 @@ func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, ac
 		rl.upstreamReached = true
 	}
 	if action.Kind != actionError {
-		rl.lastRetryable4xx = nil
+		rl.lastUpstream4xx = nil
 	}
 	switch action.Kind {
 	case actionContinue:
@@ -540,6 +551,7 @@ func (rl *retryLoop) clientCanceledDuringErrorHandling(action upstreamAction, co
 func (rl *retryLoop) setCorrective(kind string, payload map[string]interface{}) {
 	rl.corrective = payload
 	rl.correctiveKind = kind
+	rl.correctiveGen++
 }
 
 // correctivePayload returns the most recent corrective-transform lineage
@@ -571,10 +583,10 @@ func (rl *retryLoop) paramRejectCorrectiveRetry(i int, target routing.UpstreamTa
 // handleActionError processes an upstream error action, applies backoff, and returns a loop signal.
 func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, action upstreamAction) retrySignal {
 	rl.attempt++
-	// Any previously remembered retryable 4xx is stale the moment a new
-	// upstream error is classified; handleUpstreamError re-snapshots below
-	// when this failure is itself a retryable 4xx.
-	rl.lastRetryable4xx = nil
+	// Any previously remembered upstream 4xx verdict is stale the moment a
+	// new upstream error is classified; rememberUpstream4xx re-snapshots
+	// below when this failure is itself 4xx-class.
+	rl.lastUpstream4xx = nil
 	rl.consumeErrorBody(target, &action)
 	// The upstream response is fully consumed; release its request context on
 	// every path so retries do not abandon in-flight upstream contexts.
@@ -641,7 +653,7 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 	}
 
 	signal, retryDelay := rl.handleUpstreamError(i, target, action)
-	rl.rememberRetryable4xx(target, action, signal)
+	rl.rememberUpstream4xx(target, action, signal)
 	if signal == retrySignalDone {
 		gwErr := ParseProviderError(target.Provider, action.Resp.StatusCode, action.Body, nil)
 		rl.writeUpstreamErrorToClient(action.Resp.StatusCode, gwErr)
@@ -688,26 +700,37 @@ func (rl *retryLoop) pacingAfterUpstreamError(target routing.UpstreamTarget, act
 	return signal
 }
 
-// rememberRetryable4xx snapshots a retryable 4xx so a later exhaustion can
-// relay the real client-class status instead of a generic 503. 429 is excluded
-// (its quota semantics keep the 503 quota_exhausted flow). Any other failure
-// clears a previously remembered snapshot: the exhaustion relay must reflect
-// the *last* failure, not a stale earlier target's 4xx.
-func (rl *retryLoop) rememberRetryable4xx(target routing.UpstreamTarget, action upstreamAction, signal retrySignal) {
-	if signal != retrySignalRetry || action.Resp.StatusCode < 400 || action.Resp.StatusCode >= 500 ||
-		action.Resp.StatusCode == http.StatusTooManyRequests {
-		rl.lastRetryable4xx = nil
+// rememberUpstream4xx snapshots an upstream 4xx-class verdict so a later
+// exhaustion relays the real client-class status instead of a generic 503 —
+// non-retryable verdicts too (round 2: a declined media 413 used to die as
+// a generic 503). 429 is excluded (its quota semantics keep the 503
+// quota_exhausted flow). Any other failure clears a previously remembered
+// snapshot: the exhaustion relay must reflect the *last* failure, not a
+// stale earlier target's 4xx.
+func (rl *retryLoop) rememberUpstream4xx(target routing.UpstreamTarget, action upstreamAction, signal retrySignal) {
+	status := action.Resp.StatusCode
+	if status < 400 || status >= 500 || status == http.StatusTooManyRequests {
+		rl.lastUpstream4xx = nil
 		return
 	}
 	// A 4xx-class quota exhaustion (e.g. ZAI 1308/1310 on 403) is not a
 	// client error: it must keep the 503 quota_exhausted contract.
 	if rl.quotaExhausted {
-		rl.lastRetryable4xx = nil
+		rl.lastUpstream4xx = nil
 		return
 	}
-	rl.lastRetryable4xx = &upstreamErrorSnapshot{
+	// Round 2 (4b16e663): NON-retryable verdicts snapshot only after a
+	// DECLINED media ladder — the declined multi-target sweep used to die
+	// as a generic 503 instead of relaying the upstream 413. Everywhere
+	// else the sticky-exhaustion contract keeps its generic 503, and
+	// terminal paths write the error directly regardless.
+	if signal != retrySignalRetry && !rl.mediaDeclined {
+		rl.lastUpstream4xx = nil
+		return
+	}
+	rl.lastUpstream4xx = &upstreamErrorSnapshot{
 		provider: target.Provider,
-		status:   action.Resp.StatusCode,
+		status:   status,
 		body:     append([]byte(nil), action.Body...),
 	}
 }
@@ -732,13 +755,13 @@ func (rl *retryLoop) maybeStripAndRetryParamReject(i int, target routing.Upstrea
 		return false
 	}
 
-	// The retry re-dispatches from the pristine original payload, so the
-	// strip must not compound with prior per-target transforms.
+	// The retry re-dispatches from the current corrective lineage when one
+	// exists (recency decides — 4b16e663), so the strip must not compound
+	// with prior per-target transforms: work on a clone.
 	var payload map[string]interface{}
 	if cp := rl.correctivePayload(); cp != nil {
-		// The most recent corrective-transform lineage (media cut over
-		// summarized base) wins; re-dispatch must not compound with prior
-		// per-target transforms, so work on a clone.
+		// The most recent corrective-transform lineage wins — recency
+		// decides, never a type ordering.
 		clone := make(map[string]interface{}, len(cp))
 		for k, v := range cp {
 			clone[k] = v
@@ -957,8 +980,8 @@ func (rl *retryLoop) Run() bool {
 
 		var payloadToUse map[string]interface{}
 		if cp := rl.correctivePayload(); cp != nil {
-			// The most recent corrective-transform lineage (media cut over
-			// summarized base). NOTE (round 1, pre-existing hazard): the
+			// The most recent corrective-transform lineage — recency
+			// decides (4b16e663). NOTE (round 1, pre-existing hazard): the
 			// lineage is dispatched WITHOUT a clone — per-target transforms
 			// (sanitize, cache injection, TrimPayload, the vision gate)
 			// persist into this shared map, so a later ladder step cuts a
@@ -974,6 +997,10 @@ func (rl *retryLoop) Run() bool {
 			payloadToUse = workingPayload
 		}
 
+		// Snapshot the corrective generation this dispatch carries: a
+		// corrective write AFTER a failed dispatch voids the same-target
+		// 413 exclusion (the body changed — 4b16e663 round 2).
+		rl.dispatchedGen = rl.correctiveGen
 		action := rl.prepareAndSend(i, target, payloadToUse)
 		rl.dispatches++
 		if err := rl.r.Context().Err(); err != nil {
@@ -1044,7 +1071,14 @@ func (rl *retryLoop) consumeSameTargetRetry(i int, status int, retryable bool) b
 	if !retryable || i != len(rl.opts.Targets)-1 || rl.sameTargetRetries >= rl.maxSameTargetRetries() {
 		return false
 	}
-	if status == http.StatusRequestEntityTooLarge && rl.correctivePayload() == nil {
+	// A 413 is excluded — re-sending the same oversized payload can only
+	// fail again, so it is failover-only — UNLESS a corrective transform
+	// has changed the payload SINCE the failed dispatch (the media-budget
+	// ladder's cut, 4b16e663): the generation comparison keys on what the
+	// failed dispatch actually carried, so a lineage that predates the
+	// failure (ladder exhausted, param-strip, summary) does NOT exempt an
+	// unchanged body (round 2).
+	if status == http.StatusRequestEntityTooLarge && rl.correctiveGen == rl.dispatchedGen {
 		return false
 	}
 	rl.sameTargetRetries++
@@ -1121,10 +1155,11 @@ func (rl *retryLoop) Exhausted() {
 		rl.writeBudgetDenial("provider_budget")
 		return
 	}
-	// A retryable 4xx that consumed its retry budget is more useful to the
-	// client relayed verbatim than as a generic 503: the status is the
-	// upstream's own client-class verdict.
-	if snap := rl.lastRetryable4xx; snap != nil {
+	// An upstream 4xx verdict that consumed its retry budget is more useful
+	// to the client relayed verbatim than as a generic 503: the status is
+	// the upstream's own client-class verdict — retryable or not (round 2
+	// relayed declined media 413s too).
+	if snap := rl.lastUpstream4xx; snap != nil {
 		if rl.opts.AgentName != "" {
 			rl.gw.Metrics.RecordExhausted(rl.opts.AgentName)
 		}

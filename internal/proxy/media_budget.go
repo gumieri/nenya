@@ -31,8 +31,7 @@ const mediaBudgetLadderSteps = 4
 // the knob off, the ladder exhausted, nothing inlined to drop — return
 // retrySignalContinue WITHOUT writing a response, so the cascade continues
 // to the param-reject net, the request-scoped rules, and the normal
-// upstream handling (round 1: a decline used to terminate the request,
-// burning the safety nets and counting as a "recovery").
+// upstream handling.
 func (rl *retryLoop) handleMediaLimitError(target routing.UpstreamTarget, action upstreamAction) retrySignal {
 	rl.ctxLogger.Warn("media limit error from upstream",
 		"status", action.Resp.StatusCode,
@@ -41,14 +40,17 @@ func (rl *retryLoop) handleMediaLimitError(target routing.UpstreamTarget, action
 
 	if !rl.gw.Config.Governance.MediaBudgetRecoveryEnabled() {
 		rl.ctxLogger.Info("auto_recover_media_limits disabled")
+		rl.mediaDeclined = true
 		return retrySignalContinue
 	}
 	if rl.mediaDrops >= mediaBudgetLadderSteps {
 		rl.ctxLogger.Warn("media budget ladder exhausted", "steps", rl.mediaDrops)
+		rl.mediaDeclined = true
 		return retrySignalContinue
 	}
 	if !rl.cutOldestMediaForRetry() {
 		rl.ctxLogger.Info("media limit error but nothing to drop")
+		rl.mediaDeclined = true
 		return retrySignalContinue
 	}
 	// A cut re-enters the loop with a changed payload; the corrective

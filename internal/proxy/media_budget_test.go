@@ -278,6 +278,74 @@ func TestEmptyImageURLRejected(t *testing.T) {
 	}
 }
 
+// alwaysFailingUpstream answers every dispatch with the given status/body.
+func alwaysFailingUpstream(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newTwoTargetMediaProxy builds a two-target gateway for the sweep pins.
+func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool) *Proxy {
+	t.Helper()
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	cfg.Governance.AutoRecoverMediaLimits = config.PtrTo(recoverMedia)
+	cfg.Governance.AutoRetryOnParamReject = config.PtrTo(true)
+	cfg.Providers = map[string]config.ProviderConfig{
+		"test-provider-0": {URL: url1 + "/v1/chat/completions", AuthStyle: "none"},
+		"test-provider-1": {URL: url2 + "/v1/chat/completions", AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {
+			Strategy:   "fallback",
+			MaxRetries: 4,
+			Models: []config.AgentModel{
+				{Provider: "test-provider-0", Model: "gpt-4o"},
+				{Provider: "test-provider-1", Model: "gpt-4o"},
+			},
+		},
+	}
+	secrets := &config.SecretsConfig{
+		ClientToken:  "key-a-token-1234567890",
+		ProviderKeys: map[string]string{},
+		ApiKeys: map[string]config.ApiKey{
+			"key-a": {Name: "key-a", Token: "key-a-token-1234567890", Roles: []string{"user"}, Enabled: true},
+		},
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { _ = gw.Shutdown(context.Background()) })
+	p := &Proxy{}
+	p.StoreGateway(gw)
+	return p
+}
+
+// TestMediaDeclineRelaysUpstream413 pins the round-2 [L] relay fix: a
+// DECLINED media ladder (knob off) on an exhausted multi-target sweep
+// relays the upstream 413 verbatim — the sticky-generic-503 contract stays
+// scoped to non-media declines.
+func TestMediaDeclineRelaysUpstream413(t *testing.T) {
+	failBody := `{"error":{"message":"payload too large: request entity too large"}}`
+	s1 := alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody)
+	s2 := alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody)
+	p := newTwoTargetMediaProxy(t, s1.URL, s2.URL, false) // knob OFF: the ladder must decline
+
+	rec := mediaTwoImageRequest(t, p)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want the upstream 413 relayed (a declined media sweep must not generic-503): %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "payload too large") {
+		t.Fatalf("the upstream verdict is not relayed: %s", rec.Body.String())
+	}
+}
+
 // TestStickyAllowsMediaFailover pins the round-1 [M2] fix: a corrective
 // media cut sets failReasonMedia, and the sticky-provider gate treats it
 // like the summarized reason — the cut payload may be served by a sibling.
@@ -324,5 +392,37 @@ func TestCorrectiveRecencySlot(t *testing.T) {
 	rl.setCorrective("param-strip", stripped)
 	if rl.correctivePayload() == nil || rl.correctiveKind != "param-strip" {
 		t.Fatalf("a later strip must supersede the summary: %+v kind=%s", rl.corrective, rl.correctiveKind)
+	}
+}
+
+// TestConsumeSameTargetRetry413Exemption pins the round-2 generation
+// semantics: the 413 same-target exemption fires only when a corrective
+// write happened AFTER the failed dispatch — a lineage that predates the
+// dispatch (ladder exhausted, param-strip, summary) does not exempt an
+// unchanged body.
+func TestConsumeSameTargetRetry413Exemption(t *testing.T) {
+	rl := &retryLoop{opts: forwardOptions{
+		Targets:    []routing.UpstreamTarget{{}},
+		MaxRetries: 4, // short-circuits the governance lookup (nil gw safe)
+	}}
+
+	// A lineage written BEFORE the dispatch: the body is unchanged — the
+	// exclusion holds.
+	rl.setCorrective("media", map[string]interface{}{"stage": "before"})
+	rl.dispatchedGen = rl.correctiveGen
+	if rl.consumeSameTargetRetry(0, http.StatusRequestEntityTooLarge, true) {
+		t.Fatalf("an unchanged body (stale lineage) must not same-target retry")
+	}
+
+	// A corrective write AFTER the dispatch: the body changed — exempt.
+	rl.setCorrective("media", map[string]interface{}{"stage": "after"})
+	if !rl.consumeSameTargetRetry(0, http.StatusRequestEntityTooLarge, true) {
+		t.Fatalf("a changed body must same-target retry past the 413 exclusion")
+	}
+
+	// Plain retryable 4xx statuses never touched the 413 exclusion.
+	fresh := &retryLoop{opts: forwardOptions{Targets: []routing.UpstreamTarget{{}}, MaxRetries: 4}}
+	if !fresh.consumeSameTargetRetry(0, http.StatusBadRequest, true) {
+		t.Fatalf("a retryable 400 same-target repeat is unaffected by the exemption")
 	}
 }

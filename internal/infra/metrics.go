@@ -1931,8 +1931,11 @@ func (m *Metrics) RecordSkillBlocksEnveloped(n int) {
 }
 
 // RecordMediaBudgetRecovery records one provider media-limit rejection
-// that reached the recovery ladder (4b16e663) — per corrective cut or
-// fall-through decision. Nil-safe.
+// that the recovery ladder answered with a corrective CUT (4b16e663) —
+// declines (knob off, ladder exhausted, nothing inlined) are NOT recorded.
+// Nil-safe. Label note: `agent` is request-influenced (the model field,
+// length-bounded) without the NENYA-144 ModelLabelGuard — inherited
+// exposure, consistent with the sibling retry recorders.
 func (m *Metrics) RecordMediaBudgetRecovery(agent, provider, model string) {
 	if m == nil {
 		return

@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 )
 
@@ -172,9 +173,18 @@ func IsContextLengthError(status int, body string) bool {
 // and retry instead of failing the request. Same status family as
 // IsContextLengthError (400/413/422); rate-limit/quota wording vetoes the
 // classification even when a media pattern also matches.
+//
+// A 413 trusts the STATUS alone (round 2): it is THE payload-too-large
+// status, and the ladder declines safely when nothing is inlined — an
+// empty-body 413 no longer stays unrecoverable on single-target chains.
+// Context-length handling keeps precedence upstream of this gate, so an
+// overflow-shaped 413 still resolves to summarization.
 func IsMediaLimitError(status int, body string) bool {
 	if status != 400 && status != 413 && status != 422 {
 		return false
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return true
 	}
 	lower := strings.ToLower(body)
 	for _, p := range rateLimitIndicators {
