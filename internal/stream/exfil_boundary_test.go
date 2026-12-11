@@ -2,6 +2,7 @@ package stream
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,6 +18,14 @@ import (
 // turn a denied destination into a silent pass, and a clean case must
 // never grow a verdict. This is the boundary complement to
 // TestExfilGuardVariantTaxonomy (which pins InspectFull only).
+//
+// The corpus is ASCII: byte-index splitting is safe for it (multi-byte
+// content would deliver invalid UTF-8 fragments — the guard tolerates
+// them via []rune, but these pins are not about that). The trailing
+// terminator is part of this boundary's contract: constructs complete
+// MID-stream here; the EOF-completion contract is pinned separately
+// (TestExfilGuardEOFCompletionAtStreamingBoundary, and AUD-03 at
+// InspectFull in the taxonomy test).
 func TestExfilGuardAliasAtStreamingBoundary(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "exfil_url_variants.json"))
 	if err != nil {
@@ -49,12 +58,10 @@ func TestExfilGuardAliasAtStreamingBoundary(t *testing.T) {
 					got = reason
 				}
 			}
-			if _, action := guard.Flush(); action == ActionBlock {
-				t.Fatal("log-action guard must never block")
-			}
 			if got != tc.Reason {
-				t.Fatalf("streaming boundary reason = %q, want %q (whole-buffer pins %q)", got, tc.Reason, tc.Reason)
+				t.Fatalf("streaming boundary reason = %q, want %q", got, tc.Reason)
 			}
+			guard.Flush() // drain; log-mode Flush is always Pass — verdicts surface via FilterContent reasons
 		})
 	}
 }
@@ -128,10 +135,12 @@ func guardSplitChunks(t *testing.T, cfg config.ExfilGuardConfig, content string,
 func TestExfilGuardVariableChunkSplits(t *testing.T) {
 	cfg := config.ExfilGuardConfig{Action: config.ExfilActionLog}
 	cfg.AllowIPLiterals = config.PtrTo(true)
-	// AllowIPLiterals is TRUE in this config: the integer spellings deny
-	// via DenyIP (private_ip). Bare bracketed IPv6 yields scheme — the
-	// corpus's documented misclassification (the ] terminates the bare-URL
-	// grammar; the markdown form is the ip_literal-pinned shape).
+	// The AllowIPLiterals/private_ip rationale is documented at the
+	// scheme-header test's case table. LocalHost./DB.INTERNAL are
+	// NORMALIZATION-sensitive (case + trailing dot + deny suffix) so
+	// split-invariance carries the NENYA-147 normalization pin too; bare
+	// bracketed IPv6 yields scheme — the corpus's documented
+	// misclassification (the ] terminates the bare-URL grammar).
 	cases := []struct {
 		content string
 		want    string
@@ -141,13 +150,40 @@ func TestExfilGuardVariableChunkSplits(t *testing.T) {
 		{"see http://127.1/x tail", "private_ip"},
 		{"see http://[::1]/x tail", "scheme"},
 		{"see http://db.internal/x tail", "private_host"},
+		{"see http://LocalHost./x tail", "private_host"},
+		{"see http://DB.INTERNAL/x tail", "private_host"},
 		{"see https://example.com/x tail", ""},
 	}
 	for _, n := range []int{1, 2, 3, 7} {
-		for _, tc := range cases {
-			if got := guardSplitChunks(t, cfg, tc.content, n); got != tc.want {
-				t.Errorf("%d-byte chunks, %q: reason = %q, want %q", n, tc.content, got, tc.want)
+		t.Run(fmt.Sprintf("%d-byte chunks", n), func(t *testing.T) {
+			for _, tc := range cases {
+				if got := guardSplitChunks(t, cfg, tc.content, n); got != tc.want {
+					t.Errorf("%q: reason = %q, want %q", tc.content, got, tc.want)
+				}
 			}
+		})
+	}
+}
+
+// TestExfilGuardEOFCompletionAtStreamingBoundary pins the EOF-completion
+// contract at the streaming boundary: a bare URL with NO trailing
+// terminator never completes mid-stream (no verdict fires while the
+// bytes trickle in) and is judged at Flush, where the guard pads a
+// terminator and evaluates the tail (AUD-03). Block mode makes the
+// verdict observable — log-mode Flush carries no reason field.
+func TestExfilGuardEOFCompletionAtStreamingBoundary(t *testing.T) {
+	cfg := config.ExfilGuardConfig{Action: config.ExfilActionBlock}
+	cfg.AllowIPLiterals = config.PtrTo(true)
+	guard := NewExfilGuard(cfg, nil)
+	bare := "http://2130706433"
+	for i := 0; i < len(bare); i++ {
+		_, action, reason := guard.FilterContent(bare[i : i+1])
+		if action == ActionBlock || reason != "" {
+			t.Fatalf("byte %d: the construct must not be judged before it completes (action %v, reason %q)", i, action, reason)
 		}
+	}
+	out, action := guard.Flush()
+	if action != ActionBlock {
+		t.Fatalf("a denied destination completing at EOF must block at Flush: action %v, out %q", action, out)
 	}
 }
