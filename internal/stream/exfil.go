@@ -368,8 +368,10 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 	if len(spans) == 0 {
 		// The prefix-hold tightens only when no URL spans are present: a
 		// holdback below a URL span's start would double-splice the region
-		// (aff26600; a straddling marker co-occurring with URL violations
-		// is an accepted edge).
+		// (aff26600). Accepted edge (probed, 4f045b72 round 1): a split
+		// marker COMPLETING after a URL-span round is skipped whole by the
+		// retention guard — the full marker passes with NO detection
+		// metric (identical in log mode; strip worsens nothing).
 		cut = identityPrefixHoldCut(cut, fresh, g.identityMarkers)
 	}
 	g.pending = []rune(fresh[cut:])
@@ -918,9 +920,10 @@ func identityPrefixHoldCut(cut int, fresh string, markers []string) int {
 // overlapping spans); a marker SPLIT across deltas never completes
 // within one chunk and is handled by the prefix-hold instead, which
 // withholds its possible head until it rules the marker complete or
-// absent. Strip action appends a span (the hold/splice machinery
-// handles chunk-boundary removal — follow-up scaffolding while streams
-// coerce to log); log action reports once per marker.
+// absent. Strip action appends a span — the hold/splice machinery
+// handles chunk-boundary removal (live on streams since 4f045b72: the
+// span joins the URL spans and the same hold/clip/splice discipline
+// applies); log action reports once per marker.
 func (g *ExfilGuard) scanIdentity(windowStr string, prevWindowBytes, contentLen int) ([]windowSpan, string) {
 	if len(g.identityMarkers) == 0 {
 		return nil, ""

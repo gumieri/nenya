@@ -16,7 +16,7 @@ import (
 // (the longest marker minus one) — a possible marker head must not
 // precede the marker's completion — and Flush releases the withheld tail
 // intact. The holdback-off mutation fails this pin (the emit would carry
-// the full chunk); the streaming-strip follow-up builds on this
+// the full chunk); the live strip (4f045b72) builds on this
 // machinery, so the behavior must stay bound.
 func TestIdentityScreenPrefixHoldWithholdsIntermediateEmit(t *testing.T) {
 	metrics := infra.NewMetrics()
