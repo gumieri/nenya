@@ -118,7 +118,7 @@ func RecordMCPIterationUsage(h Host, ctx context.Context, gw *gateway.NenyaGatew
 	}
 	h.RecordNonStreamingStats(gw, model, totals.Completion, totals.CacheHit, totals.CacheMiss, totals.CacheCreation, totals.Reasoning)
 	h.RecordNonStreamingMetrics(gw, target, agentName, totals.Completion, totals.CacheHit, totals.CacheMiss, totals.CacheCreation, totals.Reasoning)
-	h.RecordCostAndBilling(ctx, gw, target, buf.Model, totals.Prompt, totals.CacheHit, totals.CacheCreation, totals.Completion)
+	h.RecordCostAndBilling(ctx, gw, target, buf.Model, totals.Prompt, totals.CacheHit, totals.CacheCreation, totals.CacheCreation1h, totals.Completion)
 	// NENYA-190 + Gateway Hardening II: observe the pair's cache warmth at
 	// the same site that sees the normalized usage, exactly like the
 	// buffered chat path (recordNonStreamingUsage) and the streaming path

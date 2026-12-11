@@ -26,20 +26,20 @@ func TestPricingUsagePeakWindow(t *testing.T) {
 	peakTime := time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC)
 	offPeakTime := time.Date(2026, 10, 2, 20, 0, 0, 0, time.UTC)
 
-	if u := pricingUsage(gw, target, 1000, 400, 0, 200, peakTime); !u.Peak {
+	if u := pricingUsage(gw, target, 1000, 400, 0, 0, 200, peakTime); !u.Peak {
 		t.Error("08:00 UTC must resolve peak")
 	}
-	if u := pricingUsage(gw, target, 1000, 400, 0, 200, offPeakTime); u.Peak {
+	if u := pricingUsage(gw, target, 1000, 400, 0, 0, 200, offPeakTime); u.Peak {
 		t.Error("20:00 UTC must be off-peak")
 	}
-	u := pricingUsage(gw, target, 1000, 400, 0, 200, peakTime)
+	u := pricingUsage(gw, target, 1000, 400, 0, 0, 200, peakTime)
 	if u.Input != 1000 || u.CachedInput != 400 || u.Output != 200 {
 		t.Errorf("usage fields = %+v", u)
 	}
 
 	// Missing provider entry: never peak, usage still carried.
 	missing := routing.UpstreamTarget{Provider: "unknown", Model: "m"}
-	if u := pricingUsage(gw, missing, 10, 0, 0, 5, peakTime); u.Peak {
+	if u := pricingUsage(gw, missing, 10, 0, 0, 0, 5, peakTime); u.Peak {
 		t.Error("missing provider must never be peak")
 	}
 }
@@ -69,26 +69,26 @@ func TestRecordCostAndBilling_PeakAndCached(t *testing.T) {
 
 	// Peak: 1M input (no cache) at the peak input rate.
 	gwPeak := newGW([]config.PeakWindow{{Start: "00:00", End: "23:59"}})
-	recordCostAndBilling(ctx, gwPeak, target, "", 1_000_000, 0, 0, 0)
+	recordCostAndBilling(ctx, gwPeak, target, "", 1_000_000, 0, 0, 0, 0)
 	if got := gwPeak.CostTracker.GetCostMicroUSD("deepseek-flash"); got != 300_000 {
 		t.Errorf("peak cost = %d microUSD, want 300000", got)
 	}
 
 	// Off-peak (window-less provider): same load at the standard rate — 2x cheaper.
 	gwOff := newGW(nil)
-	recordCostAndBilling(ctx, gwOff, target, "", 1_000_000, 0, 0, 0)
+	recordCostAndBilling(ctx, gwOff, target, "", 1_000_000, 0, 0, 0, 0)
 	if got := gwOff.CostTracker.GetCostMicroUSD("deepseek-flash"); got != 150_000 {
 		t.Errorf("off-peak cost = %d microUSD, want 150000", got)
 	}
 
 	// Cached half the input off-peak: cheaper than the same uncached load.
 	gwCached := newGW(nil)
-	recordCostAndBilling(ctx, gwCached, target, "", 1_000_000, 500_000, 0, 1_000_000)
+	recordCostAndBilling(ctx, gwCached, target, "", 1_000_000, 500_000, 0, 0, 1_000_000)
 	if got := gwCached.CostTracker.GetCostMicroUSD("deepseek-flash"); got != 700_000 {
 		t.Errorf("cached cost = %d microUSD, want 700000", got)
 	}
 	gwUncached := newGW(nil)
-	recordCostAndBilling(ctx, gwUncached, target, "", 1_000_000, 0, 0, 1_000_000)
+	recordCostAndBilling(ctx, gwUncached, target, "", 1_000_000, 0, 0, 0, 1_000_000)
 	if got := gwUncached.CostTracker.GetCostMicroUSD("deepseek-flash"); got != 750_000 {
 		t.Errorf("uncached cost = %d microUSD, want 750000", got)
 	}
@@ -156,5 +156,69 @@ func TestCostModelStats(t *testing.T) {
 	// Nil-safe on a gateway without a catalog.
 	if got := costModelStats(&gateway.NenyaGateway{}); got == nil {
 		t.Error("expected non-nil stats")
+	}
+}
+
+// TestPricingUsage_CarriesTTLWriteSplit pins the buffered TTL threading
+// (47a3eff0 slice 2): pricingUsage maps the disjoint per-TTL subsets onto
+// the cost-model usage — the 5m subset and the 1h subset arrive disjoint
+// (the caller subtracts the 1h subset from the write total).
+func TestPricingUsage_CarriesTTLWriteSplit(t *testing.T) {
+	provider := &config.Provider{Name: "deepseek"}
+	gw := &gateway.NenyaGateway{Providers: map[string]*config.Provider{"deepseek": provider}}
+	target := routing.UpstreamTarget{Provider: "deepseek", Model: "deepseek-flash"}
+	u := pricingUsage(gw, target, 1000, 400, 300, 100, 200, time.Now())
+	if u.CacheWriteInput != 300 || u.CacheWrite1hInput != 100 {
+		t.Fatalf("TTL write split = (%d, %d), want (300, 100)", u.CacheWriteInput, u.CacheWrite1hInput)
+	}
+}
+
+// TestStreamAccumulator_AdvanceCacheWrite1h pins the streaming 1h
+// high-water: the UsageData TTL fields are cumulative per chunk (state,
+// not delta), so the accumulator bills the maximum ever reported and a
+// smaller later restatement never lowers it.
+func TestStreamAccumulator_AdvanceCacheWrite1h(t *testing.T) {
+	acc := &streamCostAccumulator{}
+	acc.advanceCacheWrite1h(0)
+	if acc.CacheWrite1h != 0 {
+		t.Fatalf("zero state advanced %d", acc.CacheWrite1h)
+	}
+	acc.advanceCacheWrite1h(100)
+	if acc.CacheWrite1h != 100 {
+		t.Fatalf("first state: 1h = %d, want 100", acc.CacheWrite1h)
+	}
+	acc.advanceCacheWrite1h(60) // a later restatement below the high-water
+	if acc.CacheWrite1h != 100 {
+		t.Fatalf("high-water: 1h = %d, want 100 (restatement must not lower)", acc.CacheWrite1h)
+	}
+	acc.advanceCacheWrite1h(250)
+	if acc.CacheWrite1h != 250 {
+		t.Fatalf("growth: 1h = %d, want 250 (delta +150)", acc.CacheWrite1h)
+	}
+}
+
+// TestRecordCostAndBilling_1hSplitPriced pins the buffered end-to-end
+// pricing: the 1h subset bills at the card's 1h rate while the 5m subset
+// bills at the write rate — the disjoint split reaches CalculateCost.
+func TestRecordCostAndBilling_1hSplitPriced(t *testing.T) {
+	pricing := &discovery.PricingEntry{
+		InputCostPer1M:        3.0,
+		OutputCostPer1M:       15.0,
+		CacheWriteCostPer1M:   3.75,
+		CacheWrite1hCostPer1M: 6.0,
+	}
+	catalog := discovery.NewModelCatalog()
+	catalog.Add(discovery.DiscoveredModel{ID: "m1", Provider: "p1", Pricing: pricing})
+	gw := &gateway.NenyaGateway{
+		Providers:    map[string]*config.Provider{"p1": {Name: "p1"}},
+		ModelCatalog: catalog,
+		CostTracker:  infra.NewCostTracker(),
+	}
+	target := routing.UpstreamTarget{Provider: "p1", Model: "m1"}
+	// 1M input: 5m write 400k + 1h write 100k + 500k uncached input.
+	// 3.0*0.5 + 3.75*0.4 + 6.0*0.1 = 1.5 + 1.5 + 0.6 = 3.6 USD.
+	recordCostAndBilling(context.Background(), gw, target, "", 1_000_000, 0, 500_000, 100_000, 0)
+	if got := gw.CostTracker.GetCostMicroUSD("m1"); got != 3_600_000 {
+		t.Fatalf("1h-split cost = %d microUSD, want 3600000", got)
 	}
 }

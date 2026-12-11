@@ -60,15 +60,17 @@ For a request at instant `t` with `input`, `cachedInput`, and `output` tokens:
 3. **Cached rate.** `cachedRate = cached_input_cost_per_1m` when set, else
    `inRate`.
 4. **Cost.**
-   `cachedInput*cachedRate + (input - cachedInput)*inRate + output*outRate`,
-   all divided by `1,000,000`. `cachedInput` is clamped to `[0, input]`; token
-   counts are clamped non-negative; rates are clamped non-negative (a `NaN`
-   rate from an unvalidated feed contributes nothing). The implementation sums
-   the three products and divides once — equivalent to the legacy per-term
-   form up to one ulp.
+   `cachedInput*cachedRate + write5m*writeRate + write1h*write1hRate +
+   (input - cachedInput - write5m - write1h)*inRate + output*outRate`,
+   all divided by `1,000,000`. Each subset is clamped disjointly into
+   `[0, input]` — reads first, then the 5m writes, then the 1h writes
+   (47a3eff0); the remainder bills at the input rate. Token counts are
+   clamped non-negative; rates are clamped non-negative (a `NaN` rate from
+   an unvalidated feed contributes nothing). The implementation sums the
+   products and divides once.
 
 API shape (as of Phase 003): `CalculateCost` takes an options struct
-(`PricingUsage{Input, CachedInput, Output int64; Peak bool}`) rather than two
+(`PricingUsage{Input, CachedInput, CacheWriteInput, CacheWrite1hInput, Output int64; Peak bool}`) rather than two
 scalars, so every caller must state the window and cached-token count
 explicitly (AGENTS.md §11).
 

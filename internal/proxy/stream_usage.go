@@ -81,6 +81,7 @@ func (p *Proxy) makeUsageCallback(ctx context.Context, gw *gateway.NenyaGateway,
 		acc.Input += int64(prompt)
 		acc.Cached += int64(cacheHit)
 		acc.CacheWrite += int64(cacheCreation)
+		acc.advanceCacheWrite1h(u.CacheCreation1hTokens)
 		acc.Completion += int64(completion)
 		acc.Reasoning += int64(u.ReasoningTokens)
 		// GenAI-semconv usage attributes on the request trace (NENYA-182/187):
@@ -183,10 +184,29 @@ type streamCostAccumulator struct {
 	Input      int64
 	Cached     int64
 	CacheWrite int64
-	Completion int64
-	Reasoning  int64
-	LastCost   map[string]float64
-	LastCached map[string]int64
+	// CacheWrite1h is the request's 1h-TTL write DELTA sum (the 1h subset
+	// of CacheWrite, disjoint from the 5m remainder — priced separately at
+	// the 1h rate, 47a3eff0).
+	CacheWrite1h int64
+	Completion   int64
+	Reasoning    int64
+	LastCost     map[string]float64
+	LastCached   map[string]int64
+	// lastCacheWrite1hState is the high-water of the per-chunk 1h state
+	// (UsageData carries the cumulative breakdown, not deltas).
+	lastCacheWrite1hState int
+}
+
+// advanceCacheWrite1h folds the per-chunk 1h-TTL write state into the
+// request's 1h delta accumulator via high-water: the UsageData TTL fields
+// are cumulative per response (like Model), so a later chunk may restate
+// or grow the breakdown but never lowers the billed maximum.
+func (acc *streamCostAccumulator) advanceCacheWrite1h(state int) {
+	if acc.lastCacheWrite1hState >= state {
+		return
+	}
+	acc.CacheWrite1h += int64(state - acc.lastCacheWrite1hState)
+	acc.lastCacheWrite1hState = state
 }
 
 // recordStreamCost prices the per-request cumulative usage under costModel
@@ -202,7 +222,9 @@ func recordStreamCost(gw *gateway.NenyaGateway, target routing.UpstreamTarget, c
 		acc.LastCached = make(map[string]int64)
 	}
 	now := time.Now()
-	u := pricingUsage(gw, target, clampInt64ToInt(acc.Input), clampInt64ToInt(acc.Cached), clampInt64ToInt(acc.CacheWrite), clampInt64ToInt(acc.Completion), now)
+	u := pricingUsage(gw, target, clampInt64ToInt(acc.Input), clampInt64ToInt(acc.Cached),
+		clampInt64ToInt(acc.CacheWrite)-clampInt64ToInt(acc.CacheWrite1h), clampInt64ToInt(acc.CacheWrite1h),
+		clampInt64ToInt(acc.Completion), now)
 	total := pricing.CalculateCost(u)
 	cost := total - acc.LastCost[costModel]
 	acc.LastCost[costModel] = total

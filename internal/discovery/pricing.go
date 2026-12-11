@@ -44,7 +44,8 @@ type PricingEntry struct {
 func (p PricingEntry) IsZero() bool {
 	return p.InputCostPer1M == 0 && p.OutputCostPer1M == 0 &&
 		p.PeakInputCostPer1M == 0 && p.PeakOutputCostPer1M == 0 &&
-		p.CachedInputCostPer1M == 0 && p.CacheWriteCostPer1M == 0
+		p.CachedInputCostPer1M == 0 && p.CacheWriteCostPer1M == 0 &&
+		p.CacheWrite1hCostPer1M == 0
 }
 
 // HasPeak reports whether the entry declares a peak-window rate.

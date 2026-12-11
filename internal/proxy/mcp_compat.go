@@ -134,8 +134,8 @@ func (a proxyHost) RecordChatUsageTotals(gw *gateway.NenyaGateway, model string,
 	recordChatUsageTotals(gw, model, totals)
 }
 
-func (a proxyHost) RecordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, servedModel string, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens int) {
-	recordCostAndBilling(ctx, gw, target, servedModel, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens)
+func (a proxyHost) RecordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, servedModel string, inputTokens, cachedInputTokens, cacheWriteTokens, cacheWrite1hTokens, outputTokens int) {
+	recordCostAndBilling(ctx, gw, target, servedModel, inputTokens, cachedInputTokens, cacheWriteTokens, cacheWrite1hTokens, outputTokens)
 }
 
 func (a proxyHost) RecordNonStreamingMetrics(gw *gateway.NenyaGateway, target routing.UpstreamTarget, agentName string, outputTokens, cacheHitTokens, cacheMissTokens, cacheCreationTokens, reasoningTokens int) {

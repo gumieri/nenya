@@ -200,4 +200,7 @@ func mergeAttachedPeak(dst *PricingEntry, existing *PricingEntry) {
 	if dst.CacheWriteCostPer1M == 0 {
 		dst.CacheWriteCostPer1M = existing.CacheWriteCostPer1M
 	}
+	if dst.CacheWrite1hCostPer1M == 0 {
+		dst.CacheWrite1hCostPer1M = existing.CacheWrite1hCostPer1M
+	}
 }

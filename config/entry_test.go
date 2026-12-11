@@ -824,3 +824,15 @@ func TestPricingOverride_HasStandardRate(t *testing.T) {
 		})
 	}
 }
+
+func TestPricingOverride_IsZero1hOnly(t *testing.T) {
+	// A 1h-only override must survive the IsZero gate (47a3eff0): before
+	// the extension it silently vanished through pricingEntryFromOverride.
+	p := PricingOverride{CacheWrite1hCostPer1M: 6.0}
+	if p.IsZero() {
+		t.Fatal("a 1h-only override must not be zero")
+	}
+	if !(PricingOverride{}.IsZero()) {
+		t.Fatal("the empty override must stay zero")
+	}
+}

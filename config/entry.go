@@ -129,6 +129,11 @@ type PricingOverride struct {
 	// DeepSeek bills writes at the miss price. 0 = the standard input
 	// rate (the documented fallback).
 	CacheWriteCostPer1M float64 `json:"cache_write_cost_per_1m,omitempty"`
+	// CacheWrite1hCostPer1M prices the 1h-TTL subset of the cache writes
+	// (47a3eff0; Anthropic's published 1h tier is 2x base input = 1.6x the
+	// 5m rate). 0 = derived per the card (1.6x a declared 5m write rate,
+	// else 2x input).
+	CacheWrite1hCostPer1M float64 `json:"cache_write_1h_cost_per_1m,omitempty"`
 }
 
 // IsZero reports whether no rate is configured. A peak-only or cached-only
@@ -136,7 +141,8 @@ type PricingOverride struct {
 func (p PricingOverride) IsZero() bool {
 	return p.InputCostPer1M == 0 && p.OutputCostPer1M == 0 &&
 		p.PeakInputCostPer1M == 0 && p.PeakOutputCostPer1M == 0 &&
-		p.CachedInputCostPer1M == 0 && p.CacheWriteCostPer1M == 0
+		p.CachedInputCostPer1M == 0 && p.CacheWriteCostPer1M == 0 &&
+		p.CacheWrite1hCostPer1M == 0
 }
 
 // HasPeak reports whether the entry declares a peak-window rate.
