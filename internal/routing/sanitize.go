@@ -261,8 +261,11 @@ func sanitizeToolSchemas(payload map[string]interface{}) {
 			fn["parameters"] = jsonschema.Sanitize(fn["parameters"])
 			continue
 		}
-		// An Anthropic-shaped declaration (a client that already speaks the
-		// Messages API) carries the schema at input_schema.
+		// An Anthropic-shaped declaration (input_schema) survives
+		// admission only on the NENYA-171 landmark-miss subset — the
+		// mainline path converts native Anthropic bodies (tools included)
+		// to OpenAI shape first, so this branch is the rare residue, not
+		// the Messages-API mainline.
 		if _, ok := tool["input_schema"]; ok {
 			tool["input_schema"] = jsonschema.Sanitize(tool["input_schema"])
 		}

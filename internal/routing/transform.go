@@ -954,8 +954,12 @@ func TransformRequestForUpstream(deps TransformDeps, params TransformParams, pay
 	// The tool-schema dialect pass joins the same target-aware stage
 	// (4a01f289): the neutral sanitize already ran (SanitizePayload at
 	// the top of this pass), so the strict rewrite sees an inlined,
-	// budget-capped tree.
-	normalizeToolSchemas(deps, payload, resolveToolSchemaCompatRules(&deps.Config.Governance), modelName)
+	// budget-capped tree. The rewrite mutates nested maps IN PLACE and
+	// the corrective lineage re-marshals the SHARED payload without a
+	// clone — so the pass snapshots the tools and the snapshot restores
+	// them next to the cap snapshot below (the same discipline as
+	// snapshotTokenCaps, NENYA-179 review).
+	toolSnap := normalizeToolSchemas(deps, payload, resolveToolSchemaCompatRules(&deps.Config.Governance), modelName)
 
 	inputBudget := resolveTransformInputBudget(deps, finalModel, maxContext, util.EffectiveOutputTokens(payload, effectiveMaxOutput))
 	historyTrimmed := false
@@ -993,6 +997,7 @@ func TransformRequestForUpstream(deps TransformDeps, params TransformParams, pay
 	newBody, err := json.Marshal(payload)
 	restoreOriginalModel(sharedPayload, origModel)
 	capSnapshot.restore(sharedPayload)
+	toolSnap.restore(sharedPayload)
 
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to marshal transformed request: %v", err)

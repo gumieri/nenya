@@ -18,7 +18,11 @@ func TestSanitizeStrict_ObjectExpansion(t *testing.T) {
 			},
 		},
 	}
-	got := SanitizeStrict(schema).(map[string]any)
+	raw, changed := SanitizeStrict(schema)
+	if !changed {
+		t.Fatal("an expanding rewrite must report changed")
+	}
+	got := raw.(map[string]any)
 	if got["additionalProperties"] != false {
 		t.Fatalf("root additionalProperties = %v, want false", got["additionalProperties"])
 	}
@@ -41,25 +45,66 @@ func TestSanitizeStrict_PreservesFalseAndLeavesNonObjects(t *testing.T) {
 		"additionalProperties": false,
 		"required":             []any{"x"},
 	}
-	got := SanitizeStrict(schema).(map[string]any)
+	raw, changed := SanitizeStrict(schema)
+	if changed {
+		t.Fatal("an already-strict schema must be a no-op (changed = false)")
+	}
+	got := raw.(map[string]any)
 	if got["additionalProperties"] != false || len(got["required"].([]any)) != 1 {
 		t.Fatalf("a declared-false contract must survive untouched: %+v", got)
 	}
 	nonObject := map[string]any{"type": "string", "minLength": 2.0}
-	got = SanitizeStrict(nonObject).(map[string]any)
-	if _, has := got["required"]; has {
+	raw2, changed2 := SanitizeStrict(nonObject)
+	if changed2 {
+		t.Fatal("a non-object schema must be a no-op")
+	}
+	got2 := raw2.(map[string]any)
+	if _, has := got2["required"]; has {
 		t.Fatal("a non-object schema must not gain required")
 	}
-	if _, has := got["additionalProperties"]; has {
+	if _, has := got2["additionalProperties"]; has {
 		t.Fatal("a non-object schema must not gain additionalProperties")
 	}
 }
 
 func TestSanitizeStrict_DropsUnevaluated(t *testing.T) {
 	schema := map[string]any{"type": "object", "unevaluatedProperties": true}
-	got := SanitizeStrict(schema).(map[string]any)
+	raw, changed := SanitizeStrict(schema)
+	if !changed {
+		t.Fatal("dropping unevaluatedProperties must report changed")
+	}
+	got := raw.(map[string]any)
 	if _, has := got["unevaluatedProperties"]; has {
 		t.Fatal("unevaluatedProperties is not a strict-mode keyword and must drop")
+	}
+}
+
+func TestSanitizeStrict_TupleItemsWalked(t *testing.T) {
+	// The neutral sanitize emits pre-2020 tuple items as a list of
+	// subschema maps — each object entry must gain the contract.
+	schema := map[string]any{
+		"type":  "array",
+		"items": []any{map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "string"}}}},
+	}
+	raw, changed := SanitizeStrict(schema)
+	if !changed {
+		t.Fatal("a tuple-items rewrite must report changed")
+	}
+	entry := raw.(map[string]any)["items"].([]any)[0].(map[string]any)
+	if entry["additionalProperties"] != false {
+		t.Fatal("an object inside tuple items must gain the contract")
+	}
+}
+
+func TestSanitizeStrict_StaleRequiredDropped(t *testing.T) {
+	schema := map[string]any{"type": "object", "required": []any{"ghost"}}
+	raw, changed := SanitizeStrict(schema)
+	if !changed {
+		t.Fatal("dropping a stale required must report changed")
+	}
+	got := raw.(map[string]any)
+	if _, has := got["required"]; has {
+		t.Fatal("a required naming unknown properties is invalid strict form once there are no properties to name")
 	}
 }
 
@@ -72,9 +117,10 @@ func TestSanitizeStrict_Idempotent(t *testing.T) {
 			},
 		}
 	}
-	a := SanitizeStrict(mk())
+	a, _ := SanitizeStrict(mk())
 	s1, _ := json.Marshal(a)
-	s2, _ := json.Marshal(SanitizeStrict(a))
+	a2, _ := SanitizeStrict(a)
+	s2, _ := json.Marshal(a2)
 	if string(s1) != string(s2) {
 		t.Fatalf("not idempotent:\n%s\n%s", s1, s2)
 	}
