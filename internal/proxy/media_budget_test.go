@@ -16,6 +16,7 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
+	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/testutil"
 )
 
@@ -41,15 +42,15 @@ func junkPngDataURI() string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("this is not an image at all"))
 }
 
-// sequencedMediaUpstream 400s the FIRST dispatch with a provider
-// media-limit phrase and streams success afterward, capturing bodies.
+// sequencedMediaUpstream 400s (or 413s) the FIRST dispatch with a
+// provider error body and streams success afterward, capturing bodies.
 type sequencedMediaUpstream struct {
 	mu     sync.Mutex
 	bodies []string
 	srv    *httptest.Server
 }
 
-func newSequencedMediaUpstream(t *testing.T, failBody string) *sequencedMediaUpstream {
+func newSequencedMediaUpstream(t *testing.T, failStatus int, failBody string) *sequencedMediaUpstream {
 	t.Helper()
 	s := &sequencedMediaUpstream{}
 	var dispatches atomic.Int64
@@ -57,7 +58,7 @@ func newSequencedMediaUpstream(t *testing.T, failBody string) *sequencedMediaUps
 		raw, _ := io.ReadAll(r.Body)
 		if dispatches.Add(1) == 1 {
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(failStatus)
 			_, _ = w.Write([]byte(failBody))
 			return
 		}
@@ -77,14 +78,17 @@ func (s *sequencedMediaUpstream) captured() []string {
 }
 
 // newMediaProxy builds a gateway wired for the media-ladder pins: the
-// recovery knob explicit, retry headroom in the agent budget.
-func newMediaProxy(t *testing.T, upstreamURL string) *Proxy {
+// recovery knob configurable, retry headroom in the agent budget.
+func newMediaProxy(t *testing.T, upstreamURL string, recoverMedia bool) *Proxy {
 	t.Helper()
 	cfg := testutil.MinimalConfig()
 	cfg.Server.MaxBodyBytes = 10 << 20
 	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
 	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
-	cfg.Governance.AutoRecoverMediaLimits = config.PtrTo(true)
+	cfg.Governance.AutoRecoverMediaLimits = config.PtrTo(recoverMedia)
+	// The param-reject safety net is opt-in: the decline-fall-through pin
+	// needs it armed for a declined ladder to strip-and-retry.
+	cfg.Governance.AutoRetryOnParamReject = config.PtrTo(true)
 	cfg.Providers = map[string]config.ProviderConfig{
 		"test-provider-0": {URL: upstreamURL + "/v1/chat/completions", AuthStyle: "none"},
 	}
@@ -119,7 +123,7 @@ func mediaTwoImageRequest(t *testing.T, p *Proxy) *httptest.ResponseRecorder {
 		map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": pngDataURI(64, 64)}},
 		map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": pngDataURI(32, 32)}},
 	}
-	payload := map[string]any{"model": "test-agent", "messages": []interface{}{map[string]interface{}{"role": "user", "content": content}}}
+	payload := map[string]any{"model": "test-agent", "reasoning_effort": "high", "messages": []interface{}{map[string]interface{}{"role": "user", "content": content}}}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -138,12 +142,19 @@ func mediaTwoImageRequest(t *testing.T, p *Proxy) *httptest.ResponseRecorder {
 // error, the newest media retained.
 func TestMediaLimitLadder(t *testing.T) {
 	failBody := `{"error":{"message":"image exceeds the maximum allowed size of 5 MB"}}`
-	up := newSequencedMediaUpstream(t, failBody)
-	p := newMediaProxy(t, up.srv.URL)
+	up := newSequencedMediaUpstream(t, http.StatusBadRequest, failBody)
+	p := newMediaProxy(t, up.srv.URL, true)
 
 	rec := mediaTwoImageRequest(t, p)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 after the ladder dropped the oldest media: %s", rec.Code, rec.Body.String())
+	}
+	// [L1] the recovery counter counts CUTS: a successful ladder run
+	// recorded exactly this recovery.
+	var buf strings.Builder
+	p.Gateway().Metrics.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), "nenya_media_budget_recoveries_total") {
+		t.Fatalf("the recovery metric is missing after a cut:\n%s", buf.String())
 	}
 	bodies := up.captured()
 	if len(bodies) < 1 {
@@ -170,7 +181,7 @@ func TestMediaLimitLadder(t *testing.T) {
 // (the upstream never sees it).
 func TestMediaMagicByteRejection(t *testing.T) {
 	up := newCapturingChatUpstream(t)
-	p := newMediaProxy(t, up.srv.URL)
+	p := newMediaProxy(t, up.srv.URL, true)
 
 	content := []interface{}{
 		map[string]interface{}{"type": "text", "text": "what is this"},
@@ -195,5 +206,93 @@ func TestMediaMagicByteRejection(t *testing.T) {
 	}
 	if body, _ := up.snapshot(); strings.Contains(body, "not an image") {
 		t.Fatalf("the malformed image was dispatched upstream:\n%s", body)
+	}
+}
+
+// TestMediaLimitLadder413 pins the round-1 [H]+[M4] fixes: a BARE 413
+// "payload too large" (no image phrase — the new generic family) on a
+// single-target chain must ladder-cut and SAME-TARGET retry — the
+// same-target sweep's 413 exclusion ("the same oversized payload can only
+// fail again") is voided when a corrective transform changed the payload.
+// Pre-fix this exact shape 503'd with a good corrective payload in hand.
+func TestMediaLimitLadder413(t *testing.T) {
+	failBody := `{"error":{"message":"payload too large: request entity too large"}}`
+	up := newSequencedMediaUpstream(t, http.StatusRequestEntityTooLarge, failBody)
+	p := newMediaProxy(t, up.srv.URL, true)
+
+	rec := mediaTwoImageRequest(t, p)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (a cut payload must same-target retry past the 413 exclusion): %s", rec.Code, rec.Body.String())
+	}
+	if bodies := up.captured(); len(bodies) < 1 {
+		t.Fatalf("upstream saw no retried dispatch")
+	}
+}
+
+// TestParamStripAfterMediaDecline pins the round-1 [M3] fall-through: when
+// the ladder declines (knob off), a media-worded 400 that ALSO names a
+// strippable parameter falls through to the param-reject safety net — the
+// strip retry fires, no recovery metric is recorded (declines are not
+// recoveries), and the client does not see a terminal error.
+func TestParamStripAfterMediaDecline(t *testing.T) {
+	failBody := `{"error":{"message":"image exceeds limits; rejected parameter: reasoning_effort"}}`
+	up := newSequencedMediaUpstream(t, http.StatusBadRequest, failBody)
+	p := newMediaProxy(t, up.srv.URL, false) // knob OFF: the ladder must decline
+
+	rec := mediaTwoImageRequest(t, p)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (a declined ladder must fall through to the param-reject net): %s", rec.Code, rec.Body.String())
+	}
+	var buf strings.Builder
+	p.Gateway().Metrics.WritePrometheus(&buf)
+	if strings.Contains(buf.String(), "nenya_media_budget_recoveries_total{") {
+		t.Fatalf("a declined ladder must not count as a recovery:\n%s", buf.String())
+	}
+}
+
+// TestEmptyImageURLRejected pins the round-1 [L2] symmetry fix: an OpenAI
+// image_url part with an EMPTY/absent url is the same malformed-empty
+// class as an Anthropic base64 block with no data — rejected at admission,
+// deterministically.
+func TestEmptyImageURLRejected(t *testing.T) {
+	up := newCapturingChatUpstream(t)
+	p := newMediaProxy(t, up.srv.URL, true)
+
+	content := []interface{}{
+		map[string]interface{}{"type": "text", "text": "what is this"},
+		map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{}},
+	}
+	payload := map[string]any{"model": "test-agent", "messages": []interface{}{map[string]interface{}{"role": "user", "content": content}}}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (an empty inlined image payload must reject symmetrically): %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestStickyAllowsMediaFailover pins the round-1 [M2] fix: a corrective
+// media cut sets failReasonMedia, and the sticky-provider gate treats it
+// like the summarized reason — the cut payload may be served by a sibling.
+func TestStickyAllowsMediaFailover(t *testing.T) {
+	target := routing.UpstreamTarget{Cooling: false}
+	strict := &retryLoop{opts: forwardOptions{Agent: config.AgentConfig{StickyProvider: "strict"}}}
+	lenient := &retryLoop{opts: forwardOptions{Agent: config.AgentConfig{StickyProvider: "lenient"}}}
+
+	if !strict.stickyAllowsFailover(failReasonMedia, target) {
+		t.Fatalf("strict must allow failover on a media cut (like summarized)")
+	}
+	if !lenient.stickyAllowsFailover(failReasonMedia, target) {
+		t.Fatalf("lenient must allow failover on a media cut")
+	}
+	if strict.stickyAllowsFailover(failReason4xx, target) {
+		t.Fatalf("strict must still reject plain-4xx failover")
 	}
 }

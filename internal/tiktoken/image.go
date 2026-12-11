@@ -135,8 +135,10 @@ func AreaTokens(width, height int) int {
 // splitDataURL splits a `data:<mime>;base64,<payload>` URL into its encoded
 // payload and declared media type. A bare base64 string is returned as-is with
 // an empty media type; a non-data URL (http/https) is returned as an opaque
-// payload that then fails to decode (and so costs the default), and a data URL
-// without a base64 payload returns an empty payload.
+// payload that fails to decode — the estimator costs it the default, and
+// ValidImagePayload pre-checks the http(s) schemes so the opaque path no
+// longer reaches it. A data URL without a base64 payload returns an empty
+// payload (the estimator costs the default; validation rejects it).
 func splitDataURL(value string) (encoded, mediaType string) {
 	// RFC 2397 schemes are case-insensitive.
 	if len(value) < 5 || !strings.EqualFold(value[:5], "data:") {

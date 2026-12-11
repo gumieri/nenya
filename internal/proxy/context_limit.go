@@ -228,7 +228,7 @@ func (rl *retryLoop) handleContextLimitError(i int, target routing.UpstreamTarge
 			// The history is now engine-produced: auto cache anchoring must
 			// stand down (NENYA-185 review).
 			rl.opts.WindowCompacted = true
-			rl.summarizedPayload = summarizedPayload
+			rl.setCorrective("summary", summarizedPayload)
 			rl.gw.Metrics.RecordSummarizationRetry(rl.opts.AgentName, target.Provider, target.Model)
 			rl.ctxLogger.Info("context limit summarization succeeded, retrying with summarized payload")
 			rl.lastFailReason = failReasonSummarized

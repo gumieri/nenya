@@ -25,57 +25,55 @@ import (
 const mediaBudgetLadderSteps = 4
 
 // handleMediaLimitError recovers a provider media-limit rejection by
-// dropping the oldest inline media and retrying the same target — the
-// media sibling of handleContextLimitError. Falls through to a structured
-// client error when the knob is off, the ladder is exhausted, or the
-// payload carries no inline media to drop.
-func (rl *retryLoop) handleMediaLimitError(i int, target routing.UpstreamTarget, action upstreamAction) retrySignal {
-	rl.gw.Metrics.RecordMediaBudgetRecovery(rl.opts.AgentName, target.Provider, target.Model)
+// dropping the oldest inline media and re-dispatching immediately — the
+// media sibling of handleContextLimitError (same target on the final
+// attempt; otherwise the sweep advances to the next one). DECLINE paths —
+// the knob off, the ladder exhausted, nothing inlined to drop — return
+// retrySignalContinue WITHOUT writing a response, so the cascade continues
+// to the param-reject net, the request-scoped rules, and the normal
+// upstream handling (round 1: a decline used to terminate the request,
+// burning the safety nets and counting as a "recovery").
+func (rl *retryLoop) handleMediaLimitError(target routing.UpstreamTarget, action upstreamAction) retrySignal {
 	rl.ctxLogger.Warn("media limit error from upstream",
 		"status", action.Resp.StatusCode,
 		"provider", target.Provider,
 		"model", target.Model)
 
-	switch {
-	case !rl.gw.Config.Governance.MediaBudgetRecoveryEnabled():
+	if !rl.gw.Config.Governance.MediaBudgetRecoveryEnabled() {
 		rl.ctxLogger.Info("auto_recover_media_limits disabled")
-	case rl.mediaDrops >= mediaBudgetLadderSteps:
-		rl.ctxLogger.Warn("media budget ladder exhausted", "steps", rl.mediaDrops)
-	default:
-		if recovered := rl.cutOldestMediaForRetry(); recovered {
-			// The corrective retry re-dispatches and consumes a fresh
-			// probe; release this attempt's slot so it does not leak.
-			rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-			rl.waited = true // corrective retry: Run must not add backoff
-			return retrySignalRetry
-		}
-		rl.ctxLogger.Info("media limit error but nothing to drop")
+		return retrySignalContinue
 	}
-
-	gwErr := ParseProviderError(target.Provider, action.Resp.StatusCode, action.Body, nil)
+	if rl.mediaDrops >= mediaBudgetLadderSteps {
+		rl.ctxLogger.Warn("media budget ladder exhausted", "steps", rl.mediaDrops)
+		return retrySignalContinue
+	}
+	if !rl.cutOldestMediaForRetry() {
+		rl.ctxLogger.Info("media limit error but nothing to drop")
+		return retrySignalContinue
+	}
+	// A cut re-enters the loop with a changed payload; the corrective
+	// lineage may be served by a sibling target (sticky gate, round 1).
+	rl.lastFailReason = failReasonMedia
+	rl.gw.Metrics.RecordMediaBudgetRecovery(rl.opts.AgentName, target.Provider, target.Model)
+	// The corrective retry re-dispatches and consumes a fresh probe;
+	// release this attempt's slot so it does not leak.
 	rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-	rl.writeUpstreamErrorToClient(action.Resp.StatusCode, gwErr)
-	return retrySignalDone
+	rl.waited = true // corrective retry: Run must not add backoff
+	return retrySignalRetry
 }
 
 // cutOldestMediaForRetry applies one ladder step: drop half the remaining
-// inline media (minimum one), oldest first, from the current payload
-// lineage (the prior cut, or the pristine original on the first step).
-// Returns false when there is nothing to cut.
+// inline media (minimum one), oldest first, from the CURRENT lineage (the
+// most recent corrective transform, or the pristine original on the first
+// step) — recency decides, never a stale base. Returns false when there is
+// nothing to cut.
 func (rl *retryLoop) cutOldestMediaForRetry() bool {
-	// Cut the CURRENT lineage: a prior media cut, a prior summarization,
-	// or the pristine original — never re-cut from a stale base.
 	var working map[string]interface{}
-	switch {
-	case rl.mediaPayload != nil:
-		working = rl.mediaPayload
-	case rl.summarized && rl.summarizedPayload != nil:
-		working = rl.summarizedPayload
-	default:
-		if err := json.Unmarshal(rl.originalPayload, &working); err != nil {
-			rl.ctxLogger.Warn("media ladder could not parse the payload", "err", err)
-			return false
-		}
+	if rl.corrective != nil {
+		working = rl.corrective
+	} else if err := json.Unmarshal(rl.originalPayload, &working); err != nil {
+		rl.ctxLogger.Warn("media ladder could not parse the payload", "err", err)
+		return false
 	}
 	remaining := pipeline.CountInlineMedia(working)
 	if remaining == 0 {
@@ -83,13 +81,16 @@ func (rl *retryLoop) cutOldestMediaForRetry() bool {
 	}
 	halve := (remaining + 1) / 2
 	dropped := pipeline.DropOldestInlineMedia(working, halve)
+	if dropped == 0 {
+		return false
+	}
 	rl.mediaDrops++
-	rl.mediaPayload = working
+	rl.setCorrective("media", working)
 	rl.ctxLogger.Info("media budget ladder cut",
 		"dropped", dropped,
 		"remaining_media", remaining-dropped,
 		"step", rl.mediaDrops)
-	return dropped > 0
+	return true
 }
 
 // validateInlineImages rejects inlined images whose MAGIC BYTES contradict
@@ -136,11 +137,21 @@ func inlineImageFault(part map[string]interface{}) string {
 	typ, _ := part["type"].(string)
 	switch typ {
 	case "image_url":
-		if raw := openAIImageURL(part["image_url"]); strings.HasPrefix(strings.ToLower(raw), "data:") {
+		raw := openAIImageURL(part["image_url"])
+		if strings.HasPrefix(strings.ToLower(raw), "data:") {
 			if !tiktoken.ValidImagePayload("", raw) {
 				return "data payload matches no known image container"
 			}
+			return ""
 		}
+		if raw == "" {
+			// Symmetry with the Anthropic shape (round 1): an inlined
+			// image part carrying NO payload is the same malformed-empty
+			// class as a base64 block without data — rejected, not
+			// silently forwarded to the provider's own rejection.
+			return "empty image url payload"
+		}
+		return "" // remote URL: the provider fetches it
 	case "image":
 		source, _ := part["source"].(map[string]interface{})
 		sourceType, _ := source["type"].(string)

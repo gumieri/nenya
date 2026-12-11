@@ -190,6 +190,14 @@ func IsMediaLimitError(status int, body string) bool {
 		"image is too large",
 		"could not process image",
 		"could not process this image",
+		// The generic payload-too-large family (round 1): a bare 413 is
+		// THE payload-too-large status — the ladder cuts whatever inline
+		// media exists and declines when there is none, so the phrase
+		// alone is a safe ladder trigger.
+		"payload too large",
+		"request entity too large",
+		"body too large",
+		"request too large",
 	}
 	for _, p := range patterns {
 		if strings.Contains(lower, p) {

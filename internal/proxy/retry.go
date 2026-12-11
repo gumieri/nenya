@@ -139,20 +139,28 @@ type bufferedEgressOpts struct {
 // retryLoop encapsulates the state and logic for retrying upstream requests.
 // Maintains attempt counter, quota exhaustion flag, and request context across retries.
 type retryLoop struct {
-	p                 *Proxy
-	gw                *gateway.NenyaGateway
-	w                 http.ResponseWriter
-	r                 *http.Request
-	opts              forwardOptions
-	ctxLogger         *slog.Logger
-	originalPayload   []byte
-	stream            bool
-	summarized        bool
-	summarizedPayload map[string]interface{}
-	// Media-budget ladder state (4b16e663): corrective cuts applied and
-	// the current cut lineage for re-dispatch.
+	p               *Proxy
+	gw              *gateway.NenyaGateway
+	w               http.ResponseWriter
+	r               *http.Request
+	opts            forwardOptions
+	ctxLogger       *slog.Logger
+	originalPayload []byte
+	stream          bool
+	// corrective is the most recent corrective-transform lineage for
+	// re-dispatch (4b16e663 round 1): the media-budget cut, the summarized
+	// payload, or the param-strip — RECENCY decides, so a later transform
+	// never re-dispatches a stale earlier one (the type-ordered fields this
+	// replaced let a post-media summarization be shadowed by the stale cut).
+	corrective     map[string]interface{}
+	correctiveKind string // "media" | "summary" | "param-strip"
+	// summarized latches the summarization retry (one attempt) and the
+	// param-strip's shared gate; the lineages those produced live in
+	// corrective.
+	summarized bool
+	// mediaDrops counts the ladder's corrective cuts for this request (the
+	// step cap lives in media_budget.go).
 	mediaDrops     int
-	mediaPayload   map[string]interface{}
 	attempt        int
 	quotaExhausted bool
 	// telemetry carries the once-per-request telemetry gates shared with
@@ -526,17 +534,20 @@ func (rl *retryLoop) clientCanceledDuringErrorHandling(action upstreamAction, co
 	return false
 }
 
+// setCorrective installs the most recent corrective-transform lineage
+// (4b16e663): recency decides — a later transform always supersedes an
+// earlier one regardless of kind.
+func (rl *retryLoop) setCorrective(kind string, payload map[string]interface{}) {
+	rl.corrective = payload
+	rl.correctiveKind = kind
+}
+
 // correctivePayload returns the most recent corrective-transform lineage
-// for re-dispatch — the media-budget cut (4b16e663) over the summarized
-// base — or nil when the loop re-dispatches from the pristine original.
+// for re-dispatch — the media-budget cut, the summarized payload, or the
+// param-strip in recency order — or nil when the loop re-dispatches from
+// the pristine original.
 func (rl *retryLoop) correctivePayload() map[string]interface{} {
-	if rl.mediaPayload != nil {
-		return rl.mediaPayload
-	}
-	if rl.summarized && rl.summarizedPayload != nil {
-		return rl.summarizedPayload
-	}
-	return nil
+	return rl.corrective
 }
 
 // paramRejectCorrectiveRetry runs the NENYA-32 safety net: a 400 naming a
@@ -590,12 +601,16 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 	}
 
 	// Media-budget recovery ladder (4b16e663): a provider media-count /
-	// payload-too-large rejection drops the oldest inline media and retries
-	// the same target immediately. Context-length handling keeps precedence
-	// (an overflow naming media is still an overflow), the param-reject
-	// safety net runs only for payloads the ladder declines to cut.
+	// payload-too-large rejection drops the oldest inline media and
+	// re-dispatches immediately. Context-length handling keeps precedence
+	// (an overflow naming media is still an overflow — an operator rule
+	// cannot disable it, same as the summarization retry). A DECLINED
+	// ladder falls through: the param-reject net, the request-scoped rules
+	// (NENYA-42), and normal upstream handling all still see the error.
 	if util.IsMediaLimitError(action.Resp.StatusCode, string(action.Body)) {
-		return rl.handleMediaLimitError(i, target, action)
+		if signal := rl.handleMediaLimitError(target, action); signal != retrySignalContinue {
+			return signal
+		}
 	}
 
 	// Param-reject safety net (NENYA-32): a 400 that names a parameter the
@@ -632,6 +647,14 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 		rl.writeUpstreamErrorToClient(action.Resp.StatusCode, gwErr)
 		return retrySignalDone
 	}
+	return rl.pacingAfterUpstreamError(target, action, signal, retryDelay)
+}
+
+// pacingAfterUpstreamError applies the post-handling pacing: max_retries
+// enforcement, the concurrency-limited fixed pacing, then generic
+// exponential backoff (unless the handler already paced). Returns the loop
+// signal for the sweep.
+func (rl *retryLoop) pacingAfterUpstreamError(target routing.UpstreamTarget, action upstreamAction, signal retrySignal, retryDelay time.Duration) retrySignal {
 	// max_retries bounds the retry budget. handleActionError increments
 	// attempt only for upstream error actions, and Run's top-of-loop check
 	// (attempt > Max) lets same-target/local repeats consume the remainder;
@@ -748,12 +771,12 @@ func (rl *retryLoop) maybeStripAndRetryParamReject(i int, target routing.Upstrea
 	rl.gw.Metrics.RecordParamRejectRetry(rl.opts.AgentName, target.Provider, target.Model)
 	rl.paramRejectRetried = true
 
-	// Re-enter the loop with the stripped payload in the summarized slot:
-	// both flags matter — the slot holds the corrective payload and the
-	// summarized flag is what the payload-selection gate checks. No
-	// further param retries can occur (paramRejectRetried latches).
+	// Re-enter the loop with the stripped payload in the corrective slot:
+	// recency decides (4b16e663) — a later cut or summary supersedes this.
+	// The summarized flag stays the shared one-attempt gate. No further
+	// param retries can occur (paramRejectRetried latches).
 	rl.summarized = true
-	rl.summarizedPayload = payload
+	rl.setCorrective("param-strip", payload)
 	rl.lastFailReason = failReasonSummarized
 	rl.ctxLogger.Info("upstream rejected known parameter, stripping and retrying once",
 		"provider", target.Provider, "model", target.Model, "params", strings.Join(strippable, ","))
@@ -790,6 +813,12 @@ const (
 	// failReasonSummarized: a context-limit summarization retry is
 	// queued; both sticky modes allow the sweep to continue for it.
 	failReasonSummarized
+	// failReasonMedia: a media-budget ladder cut is queued (4b16e663) —
+	// the corrective payload may be served by a sibling, so both sticky
+	// modes allow the sweep to continue for it (the media sibling of the
+	// summarized reason; round 1: inheriting failReason4xx dead-ended a
+	// good cut under strict sticky).
+	failReasonMedia
 	// failReason5xx: an explicit server-side (>=500) upstream status.
 	failReason5xx
 	// failReason4xx: an upstream 4xx-class error (retryable by config).
@@ -861,10 +890,12 @@ func (rl *retryLoop) writeBudgetDenial(reason string) {
 func (rl *retryLoop) stickyAllowsFailover(reason failReason, target routing.UpstreamTarget) bool {
 	switch rl.opts.Agent.StickyProvider {
 	case "strict":
-		return reason == failReasonSummarized
+		// failReasonMedia (4b16e663): a corrective ladder cut may be
+		// served by a sibling, same contract as summarized retries.
+		return reason == failReasonSummarized || reason == failReasonMedia
 	case "lenient":
 		switch reason {
-		case failReasonSummarized, failReason5xx, failReasonPolicy:
+		case failReasonSummarized, failReasonMedia, failReason5xx, failReasonPolicy:
 			// failReasonPolicy (NENYA-191): the refusing target is NOT
 			// benched — Cooling is false by design — and a sibling target
 			// may serve the same request, so the sticky gate allows it.
@@ -927,7 +958,14 @@ func (rl *retryLoop) Run() bool {
 		var payloadToUse map[string]interface{}
 		if cp := rl.correctivePayload(); cp != nil {
 			// The most recent corrective-transform lineage (media cut over
-			// summarized base).
+			// summarized base). NOTE (round 1, pre-existing hazard): the
+			// lineage is dispatched WITHOUT a clone — per-target transforms
+			// (sanitize, cache injection, TrimPayload, the vision gate)
+			// persist into this shared map, so a later ladder step cuts a
+			// transform-polluted lineage and a failover re-dispatches
+			// prior-target state. "Stable cuts" holds strictly on the
+			// pristine lineage; the param-strip site clones for exactly
+			// this reason.
 			payloadToUse = cp
 		} else {
 			if !rl.copyPayload(workingPayload, i) {
@@ -997,11 +1035,16 @@ func (rl *retryLoop) retrySameTarget(target routing.UpstreamTarget) {
 // attempt. This keeps the retry budget from being spent early — e.g. a 429 that
 // benches the current pair while duplicate same-pair entries remain later.
 // A 413 is excluded: re-sending the same oversized payload can only fail again,
-// so it is failover-only.
+// so it is failover-only — UNLESS a corrective transform has changed the
+// payload since the failure (the media-budget ladder's cut, 4b16e663): the
+// exclusion's rationale is voided by the new body, so the corrective retry
+// may repeat the target. A summarized/param-strip lineage qualifies too.
 // Named "consume" because a true result spends a slot, not a pure predicate.
 func (rl *retryLoop) consumeSameTargetRetry(i int, status int, retryable bool) bool {
-	if !retryable || status == http.StatusRequestEntityTooLarge ||
-		i != len(rl.opts.Targets)-1 || rl.sameTargetRetries >= rl.maxSameTargetRetries() {
+	if !retryable || i != len(rl.opts.Targets)-1 || rl.sameTargetRetries >= rl.maxSameTargetRetries() {
+		return false
+	}
+	if status == http.StatusRequestEntityTooLarge && rl.correctivePayload() == nil {
 		return false
 	}
 	rl.sameTargetRetries++
