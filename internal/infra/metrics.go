@@ -1990,8 +1990,10 @@ func (m *Metrics) RecordRefusalHealthSkip(provider, model, class string) {
 
 // RecordIdentityDisclosure records one identity-in-prompt hygiene
 // detection (aff26600): a session-identity string disclosed in prompt
-// content was seen on an output surface. `action` is the closed set
-// log | strip. Nil-safe.
+// content was seen on an output surface or carried by an engine summary.
+// `action` is the closed set log | strip | summary (streams coerce a
+// strip configuration to the safe log action; the label reflects the
+// EFFECTIVE action). Nil-safe.
 func (m *Metrics) RecordIdentityDisclosure(action string) {
 	if m == nil {
 		return

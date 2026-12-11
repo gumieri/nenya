@@ -111,7 +111,7 @@ func inspectIdentityTexts(responseMap map[string]interface{}, markers []string, 
 // bufferedIdentityScan screens the response surfaces for the request's
 // cataloged identity markers (aff26600). strip action rewrites the
 // surfaces in place; log action counts only.
-func (p *Proxy) bufferedIdentityScan(gw *gateway.NenyaGateway, responseMap map[string]interface{}, markers []string, action string) {
+func (p *Proxy) bufferedIdentityScan(gw *gateway.NenyaGateway, responseMap map[string]interface{}, markers []string, action, agentName, model string) {
 	if len(markers) == 0 {
 		return
 	}
@@ -121,7 +121,7 @@ func (p *Proxy) bufferedIdentityScan(gw *gateway.NenyaGateway, responseMap map[s
 	}
 	gw.Metrics.RecordIdentityDisclosure(action)
 	gw.Logger.Warn("identity disclosure detected in buffered output",
-		"agent", "chat", "channel", "buffered", "action", action)
+		"agent", agentName, "model", model, "channel", "buffered", "action", action)
 }
 
 // responseExfilHits is the aggregated outcome of inspecting every text

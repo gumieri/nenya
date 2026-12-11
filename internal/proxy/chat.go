@@ -1618,7 +1618,7 @@ func (p *Proxy) applyBufferedEgressPolicies(gw *gateway.NenyaGateway, w http.Res
 	// Identity hygiene (aff26600): strip or count the cataloged markers
 	// on every text surface; strip rewrites the surfaces in place (the
 	// established NENYA-346 re-encode mechanics).
-	p.bufferedIdentityScan(gw, responseMap, egress.IdentityMarkers, egress.IdentityAction)
+	p.bufferedIdentityScan(gw, responseMap, egress.IdentityMarkers, egress.IdentityAction, agentName, target.Model)
 	if terminal {
 		return true
 	}

@@ -39,15 +39,18 @@ const (
 // the scan budget above.
 var (
 	// ses_-prefixed session tokens (the session-id format the coding
-	// clients emit, e.g. opencode's ses_ ids).
-	identitySesToken = regexp.MustCompile(`ses_[0-9a-zA-Z]{10,}`)
+	// clients emit, e.g. opencode's ses_ ids) — word-anchored so a word
+	// ENDING in ses_ (phrases_generator2) is not a marker.
+	identitySesToken = regexp.MustCompile(`\bses_[0-9a-zA-Z]{10,}`)
 	// labeled ids: session/conversation/thread/trace id := value.
 	identityLabeledID = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?id["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_-]{7,63})`)
 	// W3C traceparent: 00-<trace-id>-<span-id>; the trace id is the
 	// correlation key (version-hex prefix retained for uniqueness).
 	identityTraceparent = regexp.MustCompile(`(?i)traceparent["']?\s*[:=]\s*["']?[0-9]{2}-([0-9a-f]{16,32})-[0-9a-f]{16}`)
-	// canonical UUID on a line mentioning an identity kind.
-	identityUUIDLine = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?id?\b.{0,80}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
+	// canonical UUID on a line mentioning an identity KIND WITH ITS id
+	// suffix (bare "trace" alone would fingerprint every request trace
+	// UUID).
+	identityUUIDLine = regexp.MustCompile(`(?i)\b(?:session|conversation|thread|trace)[-_ ]?id\b.{0,80}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 )
 
 // CollectIdentityMarkers walks the payload's message contents and returns
@@ -90,9 +93,7 @@ func CollectIdentityMarkers(cfg *config.IdentityScreenConfig, payload map[string
 		for _, m := range identitySesToken.FindAllString(text, 4) {
 			add(m)
 		}
-		for _, m := range identityLabeledID.FindAllStringSubmatch(text, 4) {
-			add(m[1])
-		}
+		scanLabeledIDs(text, add)
 		for _, m := range identityTraceparent.FindAllStringSubmatch(text, 2) {
 			add(m[1])
 		}
@@ -102,6 +103,49 @@ func CollectIdentityMarkers(cfg *config.IdentityScreenConfig, payload map[string
 	}
 	walkIdentityPromptText(messages, scan)
 	return markers
+}
+
+// scanLabeledIDs extracts labeled identity values (aff26600 round 1):
+// the capture extends over the full value run — the pattern caps at 64
+// chars, and stripping only a captured prefix would leave the tail
+// dangling after the placeholder (a partial correlation-key leak) — and
+// word-shaped values are filtered (identityValuePlausible).
+func scanLabeledIDs(text string, add func(string)) {
+	for _, loc := range identityLabeledID.FindAllStringSubmatchIndex(text, 4) {
+		if len(loc) < 4 || loc[2] < 0 {
+			continue
+		}
+		end := loc[3]
+		for end < len(text) && isIdentityValueByte(text[end]) {
+			end++
+		}
+		v := text[loc[2]:end]
+		if identityValuePlausible(v) {
+			add(v)
+		}
+	}
+}
+
+// isIdentityValueByte reports whether b continues an identity value run
+// (the labeled-id value class).
+func isIdentityValueByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_'
+}
+
+// identityValuePlausible filters labeled-id captures that are plainly
+// words (round 1 [M]): "session id: password" must not make "password" a
+// strip key. A value is plausible when it carries a digit, is long enough
+// to be an opaque id (16+), or uses separator shape.
+func identityValuePlausible(v string) bool {
+	if len(v) >= 16 {
+		return true
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] >= '0' && v[i] <= '9' {
+			return true
+		}
+	}
+	return strings.ContainsAny(v, "-_")
 }
 
 // walkIdentityPromptText visits each message's text — string content or

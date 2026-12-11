@@ -801,7 +801,7 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 	// Identity-in-prompt hygiene (aff26600): arm the guard with the
 	// request's cataloged markers even when the ExfilGuard URL policy is
 	// disabled — the identity screen is independent of it.
-	if gw.Config.Governance.IdentityScreen.EffectiveEnabled() {
+	if gw.Config.Governance.IdentityScreen.EffectiveEnabled() && len(o.identityMarkers) > 0 {
 		if guard == nil {
 			guard = stream.NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionLog}, gw.Metrics)
 			guard.DisableURLPolicy()
