@@ -291,7 +291,9 @@ func alwaysFailingUpstream(t *testing.T, status int, body string) *httptest.Serv
 }
 
 // newTwoTargetMediaProxy builds a two-target gateway for the sweep pins.
-func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool) *Proxy {
+// maxRetries bounds the corrective budget (1 forces Break-before-Done so
+// the exhaustion relay is exercised).
+func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool, maxRetries int) *Proxy {
 	t.Helper()
 	cfg := testutil.MinimalConfig()
 	cfg.Server.MaxBodyBytes = 10 << 20
@@ -306,7 +308,7 @@ func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool) 
 	cfg.Agents = map[string]config.AgentConfig{
 		"test-agent": {
 			Strategy:   "fallback",
-			MaxRetries: 4,
+			MaxRetries: maxRetries,
 			Models: []config.AgentModel{
 				{Provider: "test-provider-0", Model: "gpt-4o"},
 				{Provider: "test-provider-1", Model: "gpt-4o"},
@@ -335,7 +337,9 @@ func TestMediaDeclineRelaysUpstream413(t *testing.T) {
 	failBody := `{"error":{"message":"payload too large: request entity too large"}}`
 	s1 := alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody)
 	s2 := alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody)
-	p := newTwoTargetMediaProxy(t, s1.URL, s2.URL, false) // knob OFF: the ladder must decline
+	// maxRetries=1: the sweep Breaks after the second decline and reports
+	// via Exhausted — exercising the RELAY, not the last-target Done write.
+	p := newTwoTargetMediaProxy(t, s1.URL, s2.URL, false, 1) // knob OFF: the ladder must decline
 
 	rec := mediaTwoImageRequest(t, p)
 	if rec.Code != http.StatusRequestEntityTooLarge {
