@@ -564,6 +564,12 @@ func TestStickyLenientEmptyBodyFailsOver(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (lenient sticky must allow an empty-body failover to the sibling): %s", rec.Code, rec.Body.String())
 	}
+	// The client must see the SIBLING's stream markers — an empty 200
+	// relayed as a handled completion would satisfy the status and
+	// dispatch-count assertions without any failover (the vacuity shape).
+	if body := rec.Body.String(); !strings.Contains(body, "[DONE]") {
+		t.Fatalf("the sibling's stream markers are missing (the empty 200 may have been relayed):\n%s", body)
+	}
 	if got := upA.dispatches(); got != 1 {
 		t.Fatalf("target A saw %d dispatches, want 1", got)
 	}
@@ -616,6 +622,9 @@ func TestHeadErrorRefusalReleasesHalfOpenProbe(t *testing.T) {
 	res := p.failoverEarlyHeadError(gw, newAction(), refusalTarget, time.Second, nil, "failover", "Your plan does not include access to this model")
 	if !res.Empty {
 		t.Fatal("the head-error failover must return an empty failover result")
+	}
+	if res.FailoverReason != streamFailoverRefusal {
+		t.Fatalf("failover reason = %v, want streamFailoverRefusal", res.FailoverReason)
 	}
 	if !gw.AgentState.CB.Allow(refusalTarget.CoolKey) {
 		t.Fatal("a head-error refusal must release the half-open probe slot (a skipped release wedges the probe budget)")

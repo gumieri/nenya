@@ -412,8 +412,9 @@ func (p *Proxy) failoverEarlyHeadError(gw *gateway.NenyaGateway, action upstream
 		gw.Metrics.RecordEarlyStreamError(target.Model, target.Provider, "refusal_failover")
 		// Release the probe slot the dispatch consumed — a refusal records
 		// no circuit outcome by design, and a skipped release would wedge a
-		// half-open circuit's probe budget (an embedded refusal fires on
-		// every dispatch; round 4).
+		// half-open circuit's probe budget: each refusal-while-half-open
+		// would permanently consume one of the probe slots and the circuit
+		// could never close (round 4).
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 		gw.Logger.Warn("upstream refusal at stream head, falling back without charging health",
 			"model", target.Model, "provider", target.Provider, "class", class)

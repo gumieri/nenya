@@ -385,6 +385,12 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 				"model", target.Model, "provider", target.Provider)
 			return actionOutcome{retryable: true}
 		}
+		// d266cf78 (follow-up issue): a charged empty stream keeps
+		// failReasonStream, whose lenient case gates on build-time
+		// target.Cooling — false for a target charged during THIS sweep — so
+		// lenient sticky blocks an empty-stream sweep despite a healthy
+		// sibling (the non-stream branch below was fixed to failReason5xx in
+		// b0e0151; this site is the remaining latent shape).
 		rl.lastFailReason = failReasonStream
 		rl.ctxLogger.Warn("empty stream from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
