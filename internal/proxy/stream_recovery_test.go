@@ -716,3 +716,104 @@ func TestStreamResponse_ContinuationCrossTarget(t *testing.T) {
 	}
 	assertInflightGaugeZero(t, P.Gateway())
 }
+
+// newThreeProviderContinuationProxy builds the full-dispatch harness with
+// a THREE-target fallback chain and room for two hops (345cedc3 round-2):
+// the loop-level hop-2 threading (the resolver invoked with the SWAPPED
+// target) only binds when the chain has a candidate after the first
+// cross-target resume.
+func newThreeProviderContinuationProxy(t *testing.T, urlA, urlB, urlC string) *Proxy {
+	t.Helper()
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(60)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	cfg.Bouncer.Enabled = config.PtrTo(false)
+	cfg.Governance.StreamContinuation = &config.StreamContinuationConfig{
+		Enabled:       config.PtrTo(true),
+		MaxAttempts:   3,
+		SameModelOnly: config.PtrTo(false),
+	}
+	cfg.Providers = map[string]config.ProviderConfig{
+		"prov-a": {URL: urlA + "/v1/chat/completions", AuthStyle: "none"},
+		"prov-b": {URL: urlB + "/v1/chat/completions", AuthStyle: "none"},
+		"prov-c": {URL: urlC + "/v1/chat/completions", AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {
+			Strategy: "fallback",
+			Models: []config.AgentModel{
+				{Provider: "prov-a", Model: "model-a"},
+				{Provider: "prov-b", Model: "model-b"},
+				{Provider: "prov-c", Model: "model-c"},
+			},
+		},
+	}
+	secrets := &config.SecretsConfig{
+		ClientToken: "test-token",
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.Default())
+	p := &Proxy{}
+	p.StoreGateway(gw)
+	return p
+}
+
+// TestStreamResponse_ContinuationCrossTargetMultiHop pins the loop-level
+// hop-2 threading (345cedc3 round-2): a cut on A resumes on B, a second
+// cut on B resumes on C — the resolver must be invoked with the SWAPPED
+// target (anchoring to the original would re-offer B and never reach C),
+// and the final outcome credits the LAST resolved target.
+func TestStreamResponse_ContinuationCrossTargetMultiHop(t *testing.T) {
+	var callsA, callsB, callsC atomic.Int32
+	upstreamA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsA.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"alpha \"}}]}\n\n")
+	}))
+	defer upstreamA.Close()
+	upstreamB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsB.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"beta \"}}]}\n\n")
+	}))
+	defer upstreamB.Close()
+	upstreamC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsC.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"gamma\"}}]}\n\n")
+		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
+	}))
+	defer upstreamC.Close()
+
+	P := newThreeProviderContinuationProxy(t, upstreamA.URL, upstreamB.URL, upstreamC.URL)
+	body := `{"model":"test-agent","messages":[{"role":"user","content":"hi"}]}`
+	req := testutil.NewTestRequest(t, http.MethodPost, "/v1/chat/completions", body)
+	rec := httptest.NewRecorder()
+
+	P.ServeHTTP(rec, req)
+
+	testutil.AssertResponseStatusCode(t, rec, http.StatusOK)
+	respBody := rec.Body.String()
+	for _, frag := range []string{"alpha ", "beta ", "gamma"} {
+		if !strings.Contains(respBody, frag) {
+			t.Errorf("expected the three-hop spliced answer fragment %q, got: %s", frag, respBody)
+		}
+	}
+	if got := callsA.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 call on target A, got %d", got)
+	}
+	if got := callsB.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 call on target B (the hop-2 resolver must not re-offer it), got %d", got)
+	}
+	if got := callsC.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 call on target C, got %d", got)
+	}
+	// the final outcome credits the LAST resolved target
+	var prom bytes.Buffer
+	P.Gateway().Metrics.WritePrometheus(&prom)
+	if !strings.Contains(prom.String(), `nenya_cb_successes_total{key="test-agent:prov-c:model-c"} 1`) {
+		t.Fatalf("expected the breaker success on the final resolved target, got: %s", prom.String())
+	}
+	assertInflightGaugeZero(t, P.Gateway())
+}
