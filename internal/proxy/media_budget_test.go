@@ -302,8 +302,13 @@ func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool, 
 	cfg.Governance.AutoRecoverMediaLimits = config.PtrTo(recoverMedia)
 	cfg.Governance.AutoRetryOnParamReject = config.PtrTo(true)
 	cfg.Providers = map[string]config.ProviderConfig{
-		"test-provider-0": {URL: url1 + "/v1/chat/completions", AuthStyle: "none"},
-		"test-provider-1": {URL: url2 + "/v1/chat/completions", AuthStyle: "none"},
+		"test-provider-0": {URL: url1 + "/v1/chat/completions", AuthStyle: "none",
+			// A non-matching phrase list forces the 413 NON-retryable, so
+			// the sweep exercises the mediaDeclined relay branch (not the
+			// retryable-classification snapshot).
+			RetryablePhrases: []string{"zzz-no-match"}},
+		"test-provider-1": {URL: url2 + "/v1/chat/completions", AuthStyle: "none",
+			RetryablePhrases: []string{"zzz-no-match"}},
 	}
 	cfg.Agents = map[string]config.AgentConfig{
 		"test-agent": {
