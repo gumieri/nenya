@@ -218,6 +218,7 @@ func TestClassifyUpstreamRefusal(t *testing.T) {
 		{"401 credential", 401, `invalid api key provided`, util.RefusalCredential},
 		{"429 usage cap", 429, `your workspace has reached its monthly usage limit`, util.RefusalUsageCap},
 		{"429 genuine rate limit vetoed", 429, `rate limit exceeded, tokens per minute`, ""},
+		{"429 compound usage-limit + transient wording vetoed", 429, `usage limit reached, rate limit exceeded, try again in 5s`, ""},
 		{"403 without refusal wording", 403, `forbidden`, ""},
 		{"200 never a refusal", 200, `anything`, ""},
 	}
