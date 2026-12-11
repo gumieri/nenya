@@ -223,7 +223,7 @@ func recordStreamCost(gw *gateway.NenyaGateway, target routing.UpstreamTarget, c
 	}
 	now := time.Now()
 	u := pricingUsage(gw, target, clampInt64ToInt(acc.Input), clampInt64ToInt(acc.Cached),
-		clampInt64ToInt(acc.CacheWrite)-clampInt64ToInt(acc.CacheWrite1h), clampInt64ToInt(acc.CacheWrite1h),
+		clampInt64ToInt(acc.CacheWrite-acc.CacheWrite1h), clampInt64ToInt(acc.CacheWrite1h),
 		clampInt64ToInt(acc.Completion), now)
 	total := pricing.CalculateCost(u)
 	cost := total - acc.LastCost[costModel]

@@ -98,7 +98,9 @@ func RecordMCPIterationUsage(h Host, ctx context.Context, gw *gateway.NenyaGatew
 		return
 	}
 	totals, ok := buf.UsageTotals()
-	if !ok || totals.Total <= 0 {
+	if !ok || (totals.Total <= 0 && totals.CacheCreation5m <= 0 && totals.CacheCreation1h <= 0) {
+		// A TTL-only shape (no total) still claims usage (47a3eff0
+		// round 1) — same boundary as the buffered/streaming gates.
 		return
 	}
 	buf.UsageClaimed = true

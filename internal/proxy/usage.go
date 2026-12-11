@@ -117,7 +117,7 @@ func recordNonStreamingUsage(ctx context.Context, gw *gateway.NenyaGateway, targ
 	}
 	recordNonStreamingStats(gw, target.Model, outputTokens, cacheHitTokens, cacheMissTokens, cacheCreationTokens, reasoningTokens)
 	recordNonStreamingMetrics(gw, target, agentName, outputTokens, cacheHitTokens, cacheMissTokens, cacheCreationTokens, reasoningTokens)
-	recordCostAndBilling(ctx, gw, target, servedModel, inputTokens, cacheHitTokens, cacheCreationTokens, totals.CacheCreation1h, outputTokens)
+	recordCostAndBilling(ctx, gw, target, servedModel, inputTokens, cacheHitTokens, totals.CacheCreation, totals.CacheCreation1h, outputTokens)
 }
 
 // pricingUsage builds the cost-model usage for a completed request. The
@@ -232,7 +232,9 @@ func recordCostAndBilling(ctx context.Context, gw *gateway.NenyaGateway, target 
 	// Report the substitution even when the usage object is empty: the
 	// response model is a property of the dispatch, not of its usage.
 	reportModelSubstitution(gw, target, servedModel)
-	if inputTokens <= 0 && outputTokens <= 0 && cachedInputTokens <= 0 && cacheWriteTokens <= 0 {
+	if inputTokens <= 0 && outputTokens <= 0 && cachedInputTokens <= 0 && cacheWriteTokens <= 0 && cacheWrite1hTokens <= 0 {
+		// A 1h-only shape (pathological: no flat write, no input) must
+		// still claim the billing request, not vanish (47a3eff0 round 1).
 		return
 	}
 	cost := 0.0

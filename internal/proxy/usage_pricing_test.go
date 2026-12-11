@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/billing"
 	"github.com/nenya/internal/discovery"
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
@@ -220,5 +221,27 @@ func TestRecordCostAndBilling_1hSplitPriced(t *testing.T) {
 	recordCostAndBilling(context.Background(), gw, target, "", 1_000_000, 0, 500_000, 100_000, 0)
 	if got := gw.CostTracker.GetCostMicroUSD("m1"); got != 3_600_000 {
 		t.Fatalf("1h-split cost = %d microUSD, want 3600000", got)
+	}
+}
+
+// TestRecordCostAndBilling_1hOnlyClaimsBillingRequest pins the guard
+// extension (47a3eff0 round 1): a pathological 1h-only shape (zero input,
+// output, cached reads, and flat write; a lone 1h subset) must still claim
+// the billing request — the pre-fix guard dropped it entirely.
+func TestRecordCostAndBilling_1hOnlyClaimsBillingRequest(t *testing.T) {
+	pricing := &discovery.PricingEntry{InputCostPer1M: 3.0, CacheWriteCostPer1M: 3.75, CacheWrite1hCostPer1M: 6.0}
+	catalog := discovery.NewModelCatalog()
+	catalog.Add(discovery.DiscoveredModel{ID: "m1", Provider: "p1", Pricing: pricing})
+	tracker := billing.NewBillingTracker(nil, nil)
+	gw := &gateway.NenyaGateway{
+		Providers:      map[string]*config.Provider{"p1": {Name: "p1"}},
+		ModelCatalog:   catalog,
+		CostTracker:    infra.NewCostTracker(),
+		BillingTracker: tracker,
+	}
+	target := routing.UpstreamTarget{Provider: "p1", Model: "m1"}
+	recordCostAndBilling(context.Background(), gw, target, "", 0, 0, 0, 100, 0)
+	if tracker.TotalRequests.Load() != 1 {
+		t.Fatalf("billing requests = %d, want 1 (the 1h-only shape must claim)", tracker.TotalRequests.Load())
 	}
 }

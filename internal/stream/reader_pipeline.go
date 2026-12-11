@@ -704,7 +704,10 @@ func (r *SSETransformingReader) extractUsageFromMap(chunk map[string]interface{}
 	completion, prompt, total := totals.Completion, totals.Prompt, totals.Total
 	cacheHit, cacheMiss, cacheCreation := totals.CacheHit, totals.CacheMiss, totals.CacheCreation
 	reasoning := totals.Reasoning
-	if allUsageFieldsZero(completion, prompt, total, cacheHit, cacheMiss, cacheCreation, reasoning) {
+	if allUsageFieldsZero(completion, prompt, total, cacheHit, cacheMiss, cacheCreation, reasoning) &&
+		totals.CacheCreation5m == 0 && totals.CacheCreation1h == 0 {
+		// A TTL-state-only restatement chunk still emits (47a3eff0 round
+		// 1): the per-TTL breakdown is state the accumulator needs.
 		return
 	}
 	dCompletion, lastCompletion := advanceHighWater(completion, r.lastCompletionTokens)
@@ -722,7 +725,8 @@ func (r *SSETransformingReader) extractUsageFromMap(chunk map[string]interface{}
 		dTotal = dPrompt + dCompletion
 		lastTotal = r.lastTotalTokens
 	}
-	if allDeltasZero(dCompletion, dPrompt, dTotal, dCacheHit, dCacheMiss, dCacheCreation, dReasoning) {
+	if allDeltasZero(dCompletion, dPrompt, dTotal, dCacheHit, dCacheMiss, dCacheCreation, dReasoning) &&
+		totals.CacheCreation5m == 0 && totals.CacheCreation1h == 0 {
 		return
 	}
 	r.lastCompletionTokens = lastCompletion

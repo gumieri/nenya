@@ -1,6 +1,9 @@
 package stream
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Gateway Hardening II (work item 9cc28690, agent-router evidence): an
 // Anthropic-relaying aggregator spells the cache dimensions INSIDE
@@ -143,5 +146,30 @@ func TestTTLMapYieldsDetailsWrite(t *testing.T) {
 	}
 	if got.Prompt != 100 {
 		t.Fatalf("Prompt = %d, want 100", got.Prompt)
+	}
+}
+
+// TestExtractUsage_TTLStateOnlyChunkEmits pins the reader gate extension
+// (47a3eff0 round 1): a chunk whose usage object carries ONLY the per-TTL
+// breakdown (every scalar dimension zero) must still emit — the callback
+// needs the state for the accumulator's high-water.
+func TestExtractUsage_TTLStateOnlyChunkEmits(t *testing.T) {
+	r := NewSSETransformingReader(strings.NewReader(""), nil, nil)
+	var got UsageData
+	fired := false
+	r.SetOnUsage(func(u UsageData) {
+		fired = true
+		got = u
+	})
+	r.extractUsageFromMap(map[string]interface{}{
+		"usage": map[string]interface{}{
+			"cache_creation": map[string]interface{}{"ephemeral_1h_input_tokens": 10.0},
+		},
+	})
+	if !fired {
+		t.Fatal("a TTL-state-only chunk was suppressed (the gate must emit it)")
+	}
+	if got.CacheCreation1hTokens != 10 {
+		t.Fatalf("1h state = %d, want 10", got.CacheCreation1hTokens)
 	}
 }
