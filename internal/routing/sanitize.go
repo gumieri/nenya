@@ -177,7 +177,7 @@ func SanitizePayload(deps TransformDeps, payload map[string]interface{}, modelNa
 
 // normalizeEmptyAssistantContent drops an empty content field on
 // assistant tool-call turns (43d05726, peer-mined from CLIProxyAPI
-// v8.1): strict executors reject content:""/null beside tool_calls,
+// v8.1): strict executors reject content:""/[]/null beside tool_calls,
 // while the OpenAI wire spec makes content optional there — omission is
 // universally legal, so tolerant targets accept it too. A bare empty
 // assistant message (no tool_calls) is NOT touched: content is its only
@@ -207,23 +207,39 @@ func normalizeEmptyAssistantContent(deps TransformDeps, payload map[string]inter
 		if !ok || len(calls) == 0 {
 			continue
 		}
-		if _, exists := msg["content"]; !exists {
-			continue
-		}
-		switch c := msg["content"].(type) {
-		case string:
-			if c == "" {
-				delete(msg, "content")
-				dropped++
-			}
-		case nil:
-			delete(msg, "content")
+		if dropEmptyAssistantContent(msg) {
 			dropped++
 		}
 	}
 	if dropped > 0 {
 		deps.log().Debug("dropped empty assistant content on tool-call turns", "count", dropped, "model", modelName)
 	}
+}
+
+// dropEmptyAssistantContent is the per-message decision of
+// normalizeEmptyAssistantContent: drop msg's content field when it is an
+// empty string, an empty array, or null (the strict-target rejections),
+// reporting whether a drop happened. Absent content never drops.
+func dropEmptyAssistantContent(msg map[string]interface{}) bool {
+	if _, exists := msg["content"]; !exists {
+		return false
+	}
+	switch c := msg["content"].(type) {
+	case string:
+		if c == "" {
+			delete(msg, "content")
+			return true
+		}
+	case []interface{}:
+		if len(c) == 0 {
+			delete(msg, "content")
+			return true
+		}
+	case nil:
+		delete(msg, "content")
+		return true
+	}
+	return false
 }
 
 // sanitizeToolSchemas normalizes every tool declaration in the payload

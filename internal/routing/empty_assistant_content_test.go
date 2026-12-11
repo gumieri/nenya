@@ -39,6 +39,10 @@ func TestSanitizePayloadDropsEmptyAssistantContent(t *testing.T) {
 			// Tool-call turn with null content: same treatment.
 			map[string]interface{}{"role": "assistant", "content": nil, "tool_calls": []interface{}{call("b")}},
 			map[string]interface{}{"role": "tool", "tool_call_id": "call_b", "content": "rainy"},
+			// The empty-ARRAY spelling beside tool_calls (round 1 [L]):
+			// legal OpenAI shape, same strict-target rejection — same drop.
+			map[string]interface{}{"role": "assistant", "content": []interface{}{}, "tool_calls": []interface{}{call("c")}},
+			map[string]interface{}{"role": "tool", "tool_call_id": "call_c", "content": "windy"},
 			// A real answer: content must survive untouched.
 			map[string]interface{}{"role": "assistant", "content": "Sunny and rainy."},
 			map[string]interface{}{"role": "user", "content": "thanks"},
@@ -74,7 +78,7 @@ func TestSanitizePayloadDropsEmptyAssistantContent(t *testing.T) {
 		}
 	}
 	// The real answer must be verbatim (no collateral rewrites).
-	last := messages[5].(map[string]interface{})
+	last := messages[7].(map[string]interface{})
 	if c, _ := last["content"].(string); c != "Sunny and rainy." {
 		t.Errorf("the answered assistant turn was rewritten: %q", c)
 	}
@@ -97,9 +101,9 @@ func TestNormalizeEmptyAssistantContentOnToolTurns(t *testing.T) {
 			},
 		}
 	}
-	msg := func(content interface{}, calls bool) map[string]interface{} {
+	msg := func(content interface{}, hasContent bool, calls bool) map[string]interface{} {
 		m := map[string]interface{}{"role": "assistant"}
-		if content != "ABSENT" {
+		if hasContent {
 			m["content"] = content
 		}
 		if calls {
@@ -108,13 +112,15 @@ func TestNormalizeEmptyAssistantContentOnToolTurns(t *testing.T) {
 		return m
 	}
 	payload := map[string]interface{}{"messages": []interface{}{
-		msg("", true),               // 0: "" + tool_calls → dropped
-		msg(nil, true),              // 1: nil + tool_calls → dropped
-		msg("thinking aloud", true), // 2: real content → kept
-		msg("", false),              // 3: bare "" → kept
-		msg(nil, false),             // 4: bare nil → kept
-		msg("ABSENT", true),         // 5: absent content → untouched (no count, no panic)
+		msg("", true, true),                                   // 0: "" + tool_calls → dropped
+		msg(nil, true, true),                                  // 1: nil + tool_calls → dropped
+		msg("thinking aloud", true, true),                     // 2: real content → kept
+		msg("", true, false),                                  // 3: bare "" → kept
+		msg(nil, true, false),                                 // 4: bare nil → kept
+		msg(nil, false, true),                                 // 5: absent content → untouched (no count, no panic)
 		map[string]interface{}{"role": "user", "content": ""}, // 6: non-assistant → untouched
+		msg([]interface{}{}, true, true),                      // 7: [] + tool_calls → dropped (round 1 [L])
+		msg([]interface{}{}, true, false),                     // 8: bare [] → kept
 	}}
 	normalizeEmptyAssistantContent(deps, payload, "gpt-4o")
 
@@ -153,5 +159,13 @@ func TestNormalizeEmptyAssistantContentOnToolTurns(t *testing.T) {
 	}
 	if _, has := msgs[5].(map[string]interface{})["tool_calls"]; !has {
 		t.Error("message 5: absent-content tool-call turn lost its tool_calls")
+	}
+	// The empty-array spellings (round 1 [L]): dropped beside tool_calls,
+	// kept on the bare assistant (the array is its only field).
+	if c, has := msgs[7].(map[string]interface{})["content"]; has {
+		t.Errorf("message 7: empty-array content beside tool_calls was not dropped: %v", c)
+	}
+	if _, has := msgs[8].(map[string]interface{})["content"]; !has {
+		t.Error("message 8: a bare empty-array assistant lost its content (it is the message's only field)")
 	}
 }
