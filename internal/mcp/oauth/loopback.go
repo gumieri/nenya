@@ -1,0 +1,164 @@
+package oauth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+)
+
+// LoopbackRedirect binds the loopback callback listener for the
+// authorization-code flow (RFC 8252 §7): exactly one request — the
+// authorization server's redirect — is served, and its code + state
+// are delivered through a channel for validation.
+type LoopbackRedirect struct {
+	ln          net.Listener
+	redirectURI string
+	srv         *http.Server
+	ch          chan loopbackResult
+	closeOnce   sync.Once
+}
+
+// loopbackResult carries the redirect's query outcome to AwaitCode.
+type loopbackResult struct {
+	code  string
+	state string
+	err   error
+}
+
+// NewState generates the anti-CSRF state parameter: 32 random bytes,
+// hex — 64 chars, unique per flow.
+func NewState() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating state: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// StartLoopbackRedirect binds the configured loopback redirect. A
+// redirect with NO port (or port 0) binds an EPHEMERAL port (RFC 8252
+// §7.3 port-variance) and the returned RedirectURI carries the bound
+// port; a FIXED port must bind successfully (the configured
+// redirect_uri must match what the authorization server registered).
+// Only loopback hosts are allowed — the redirect is the channel a
+// BROWSER completes, and a non-loopback host would publish the code
+// carrier.
+func StartLoopbackRedirect(redirectURI string) (*LoopbackRedirect, error) {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return nil, fmt.Errorf("parsing redirect URI: %w", err)
+	}
+	if u.Scheme != "http" {
+		return nil, fmt.Errorf("the loopback redirect must be http, got %q", u.Scheme)
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return nil, fmt.Errorf("the redirect host must be loopback (127.0.0.1/localhost/::1), got %q", host)
+	}
+	port := u.Port()
+	ephemeral := port == "" || port == "0"
+	listenPort := port
+	if ephemeral {
+		listenPort = "0"
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, listenPort))
+	if err != nil {
+		return nil, fmt.Errorf("binding the loopback listener: %w", err)
+	}
+	final := redirectURI
+	if ephemeral {
+		u.Host = net.JoinHostPort(host, fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
+		final = u.String()
+	}
+	l := &LoopbackRedirect{
+		ln:          ln,
+		redirectURI: final,
+		ch:          make(chan loopbackResult, 1),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", l.handle)
+	l.srv = &http.Server{
+		Handler:      mux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	}
+	go func() {
+		// Serve returns ErrServerClosed on Close — expected at teardown.
+		_ = l.srv.Serve(l.ln)
+	}()
+	return l, nil
+}
+
+// handle serves the single redirect request. The state is validated by
+// AwaitCode (the caller holds the expected value); the handler only
+// relays the query outcome so the browser gets its confirmation page
+// immediately.
+func (l *LoopbackRedirect) handle(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	res := loopbackResult{code: q.Get("code"), state: q.Get("state")}
+	if e := q.Get("error"); e != "" {
+		msg := e
+		if desc := q.Get("error_description"); desc != "" {
+			msg = e + ": " + desc
+		}
+		res.err = fmt.Errorf("authorization server error: %s", msg)
+	} else if res.code == "" {
+		res.err = errors.New("the redirect carried no code")
+	}
+	select {
+	case l.ch <- res:
+	default:
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("<html><body><p>Authorization received — you can close this window.</p></body></html>"))
+}
+
+// AwaitCode waits for the redirect and validates the anti-CSRF state
+// (constant-time). Bounded by ctx and the timeout; the listener closes
+// on return either way — one redirect per flow.
+func (l *LoopbackRedirect) AwaitCode(ctx context.Context, expectedState string, timeout time.Duration) (string, error) {
+	defer l.Close()
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+	select {
+	case res := <-l.ch:
+		if res.err != nil {
+			return "", res.err
+		}
+		if subtle.ConstantTimeCompare([]byte(res.state), []byte(expectedState)) != 1 {
+			return "", errors.New("the redirect state does not match (possible CSRF)")
+		}
+		return res.code, nil
+	case <-timeoutCh:
+		return "", errors.New("timed out waiting for the authorization redirect")
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// Close shuts the listener down (idempotent).
+func (l *LoopbackRedirect) Close() {
+	l.closeOnce.Do(func() {
+		_ = l.srv.Close()
+	})
+}
+
+// RedirectURI returns the (port-resolved) redirect URI the
+// authorization request must carry.
+func (l *LoopbackRedirect) RedirectURI() string {
+	return l.redirectURI
+}

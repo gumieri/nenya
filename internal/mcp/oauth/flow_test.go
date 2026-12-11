@@ -1,0 +1,232 @@
+package oauth
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestAuthorizeURL(t *testing.T) {
+	m := &ServerMetadata{AuthorizationEndpoint: "https://auth.example.com/authorize?tenant=acme"}
+	u, err := AuthorizeURL(m, "client-1", "http://127.0.0.1:9925/cb", "verifier-value", "state-value", []string{"mcp.read", "mcp.write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, perr := url.Parse(u)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if parsed.Scheme != "https" || parsed.Host != "auth.example.com" || parsed.Path != "/authorize" {
+		t.Fatalf("authorize URL = %s", u)
+	}
+	q := parsed.Query()
+	if q.Get("response_type") != "code" {
+		t.Errorf("response_type = %q", q.Get("response_type"))
+	}
+	if q.Get("client_id") != "client-1" {
+		t.Errorf("client_id = %q", q.Get("client_id"))
+	}
+	if q.Get("redirect_uri") != "http://127.0.0.1:9925/cb" {
+		t.Errorf("redirect_uri = %q", q.Get("redirect_uri"))
+	}
+	if q.Get("code_challenge_method") != "S256" {
+		t.Errorf("code_challenge_method = %q, want S256 (a plain challenge is a downgrade)", q.Get("code_challenge_method"))
+	}
+	if q.Get("code_challenge") != ChallengeS256("verifier-value") {
+		t.Errorf("code_challenge mismatch")
+	}
+	if q.Get("state") != "state-value" {
+		t.Errorf("state = %q", q.Get("state"))
+	}
+	if q.Get("scope") != "mcp.read mcp.write" {
+		t.Errorf("scope = %q", q.Get("scope"))
+	}
+	if q.Get("tenant") != "acme" {
+		t.Errorf("existing endpoint query params must survive")
+	}
+	// The PKCE VERIFIER never travels — only its S256 challenge.
+	if strings.Contains(u, "verifier-value") {
+		t.Fatal("the PKCE verifier must never appear in the authorize URL")
+	}
+	// Validation errors.
+	if _, err := AuthorizeURL(&ServerMetadata{}, "c", "r", "v", "s", nil); err == nil {
+		t.Error("a missing authorization endpoint must fail")
+	}
+	if _, err := AuthorizeURL(m, "", "r", "v", "s", nil); err == nil {
+		t.Error("a missing client_id must fail")
+	}
+	if _, err := AuthorizeURL(m, "c", "", "v", "s", nil); err == nil {
+		t.Error("a missing redirect_uri must fail")
+	}
+	if _, err := AuthorizeURL(m, "c", "r", "", "s", nil); err == nil {
+		t.Error("a missing verifier must fail")
+	}
+	if _, err := AuthorizeURL(m, "c", "r", "v", "", nil); err == nil {
+		t.Error("a missing state must fail")
+	}
+}
+
+func TestExchangeCode(t *testing.T) {
+	var gotForm url.Values
+	var gotAuth string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotForm = r.Form
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"at-1","token_type":"bearer","refresh_token":"rt-1","expires_in":3600}`)
+	}))
+	defer up.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	m := &ServerMetadata{TokenEndpoint: up.URL}
+
+	toks, err := ExchangeCode(context.Background(), client, m, "client-1", "secret-1", "http://127.0.0.1:1/cb", "the-verifier", "the-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toks.AccessToken != "at-1" || toks.RefreshToken != "rt-1" {
+		t.Fatalf("tokens = %+v", toks)
+	}
+	if !toks.ExpiresAt.After(time.Now()) {
+		t.Fatalf("expires_in must fold into the absolute ExpiresAt: %v", toks.ExpiresAt)
+	}
+	if gotForm.Get("grant_type") != "authorization_code" {
+		t.Errorf("grant_type = %q", gotForm.Get("grant_type"))
+	}
+	if gotForm.Get("code") != "the-code" || gotForm.Get("code_verifier") != "the-verifier" {
+		t.Errorf("code/verifier = %q/%q", gotForm.Get("code"), gotForm.Get("code_verifier"))
+	}
+	if gotForm.Get("redirect_uri") != "http://127.0.0.1:1/cb" {
+		t.Errorf("redirect_uri = %q", gotForm.Get("redirect_uri"))
+	}
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("client-1:secret-1"))
+	if gotAuth != wantAuth {
+		t.Errorf("Authorization = %q, want %q (RFC 6749 §2.3.1 basic)", gotAuth, wantAuth)
+	}
+}
+
+// TestExchangeCode_DefinitiveRejectionNoRetry pins the retry split: a
+// token-endpoint ERROR OBJECT is definitive (a rejected code is not
+// transient) — exactly one call, and the rune-safe rejection message
+// surfaces.
+func TestExchangeCode_DefinitiveRejectionNoRetry(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, `{"error":"invalid_grant","error_description":"bad code"}`)
+	}))
+	defer up.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	m := &ServerMetadata{TokenEndpoint: up.URL}
+	_, err := ExchangeCode(context.Background(), client, m, "c", "", "http://127.0.0.1:1/cb", "v", "k")
+	if err == nil || !strings.Contains(err.Error(), "invalid_grant: bad code") {
+		t.Fatalf("err = %v, want the rune-safe rejection message", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("a definitive rejection must not retry, calls = %d", got)
+	}
+}
+
+// TestExchangeCode_RetriesTransient5xx pins the other retry arm: a 5xx
+// without a JSON error object is transport-grade and retries once to
+// success.
+func TestExchangeCode_RetriesTransient5xx(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"at-2"}`)
+	}))
+	defer up.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	m := &ServerMetadata{TokenEndpoint: up.URL}
+	toks, err := ExchangeCode(context.Background(), client, m, "c", "", "http://127.0.0.1:1/cb", "v", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toks.AccessToken != "at-2" {
+		t.Fatalf("access_token = %q", toks.AccessToken)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("a transient 5xx must retry, calls = %d", got)
+	}
+}
+
+func TestRefreshTokens(t *testing.T) {
+	var gotForm url.Values
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotForm = r.Form
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"at-3"}`)
+	}))
+	defer up.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	m := &ServerMetadata{TokenEndpoint: up.URL}
+	toks, err := RefreshTokens(context.Background(), client, m, "client-1", "", "rt-stored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toks.AccessToken != "at-3" {
+		t.Fatalf("access_token = %q", toks.AccessToken)
+	}
+	if gotForm.Get("grant_type") != "refresh_token" || gotForm.Get("refresh_token") != "rt-stored" {
+		t.Errorf("grant/refresh = %q/%q", gotForm.Get("grant_type"), gotForm.Get("refresh_token"))
+	}
+}
+
+func TestParseTokenResponse_RejectsErrorObject(t *testing.T) {
+	if _, err := ParseTokenResponse([]byte(`{"error":"server_error","error_description":"boom"}`)); err == nil || !strings.Contains(err.Error(), "server_error: boom") {
+		t.Fatalf("err = %v, want the rune-safe error-object message", err)
+	}
+	if _, err := ParseTokenResponse([]byte(`{"token_type":"bearer"}`)); err == nil || !strings.Contains(err.Error(), "no access_token") {
+		t.Fatalf("err = %v, want the missing access_token failure", err)
+	}
+}
+
+func TestResourceWellKnownURLs(t *testing.T) {
+	urls, err := ResourceWellKnownURLs("https://mcp.example.com/mcp/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"https://mcp.example.com/.well-known/oauth-protected-resource/mcp/v1",
+		"https://mcp.example.com/.well-known/oauth-protected-resource",
+	}
+	if len(urls) != len(want) {
+		t.Fatalf("urls = %v, want %v (RFC 9728 §5: path-inserted then root)", urls, want)
+	}
+	for i := range want {
+		if urls[i] != want[i] {
+			t.Errorf("urls[%d] = %s, want %s", i, urls[i], want[i])
+		}
+	}
+	if _, err := ResourceWellKnownURLs("ftp://x"); err == nil {
+		t.Error("a non-http scheme must fail")
+	}
+}
+
+func TestParseResourceMetadata(t *testing.T) {
+	m, err := ParseResourceMetadata([]byte(`{"resource":"https://mcp.example.com","authorization_servers":["https://auth.example.com"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Resource != "https://mcp.example.com" || len(m.AuthorizationServers) != 1 {
+		t.Fatalf("metadata = %+v", m)
+	}
+	if _, err := ParseResourceMetadata([]byte(`{"authorization_servers":["x"]}`)); err == nil {
+		t.Fatal("a metadata document without resource must fail (RFC 9728 §3.3 REQUIRED)")
+	}
+}
