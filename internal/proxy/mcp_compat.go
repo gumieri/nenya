@@ -64,11 +64,6 @@ const streamFailoverPolicyRefusal = mcpproxy.StreamFailoverPolicyRefusal
 
 const streamFailoverRefusal = mcpproxy.StreamFailoverRefusal
 
-// Buffered sweep step constants (moved with the subsystem).
-const (
-	bufferedStepRetry = mcpproxy.BufferedStepRetry
-)
-
 // Constructor aliases for the moved buffered-core types.
 var (
 	newSSEAccumulator       = mcpproxy.NewSSEAccumulator

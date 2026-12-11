@@ -1329,7 +1329,8 @@ func bufferedErrorTail(h Host, ctx context.Context, gw *gateway.NenyaGateway, ta
 	if signal == retrySignalRetry {
 		return bufferedOutcome{Step: BufferedStepRetry, Status: status, Waited: true}
 	}
-	return bufferedOutcome{Step: BufferedStepNext, Status: status, Waited: true}
+	// Waited is read only on BufferedStepRetry — dead data on a Next advance.
+	return bufferedOutcome{Step: BufferedStepNext, Status: status}
 }
 
 func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway, idx int, targets []routing.UpstreamTarget, target routing.UpstreamTarget, cooldownDuration time.Duration, agentName string, action UpstreamAction, attempt, localRetries, maxRetries int, canary pipeline.CanarResult, stemMap map[string]string) (*BufferedSSE, BufferedOutcome) {
