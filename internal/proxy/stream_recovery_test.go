@@ -571,23 +571,33 @@ func TestResolveCrossTargetContinuation(t *testing.T) {
 		{Provider: "p", Model: "m1"},
 		{Provider: "p", Model: "m2", Format: "anthropic"},
 		{Provider: "p", Model: "m3", Format: routing.FormatOpenAIResponses},
-		{Provider: "p", Model: "m4"},
+		{Provider: "p", Model: "m4", Format: "gemini"},
 		{Provider: "p", Model: "m5"},
 	}
-	c, ok := resolveCrossTargetContinuation(targets, 0)
-	if !ok || c.Model != "m4" {
-		t.Fatalf("candidate = %+v ok=%v, want m4 (anthropic and responses formats skipped)", c, ok)
+	// hop 1 from m1: anthropic and responses candidates skipped; the
+	// gemini candidate is eligible (fresh per-attempt transformer).
+	c, ci, ok := resolveCrossTargetContinuation(targets, 0, targets[0])
+	if !ok || c.Model != "m4" || ci != 3 {
+		t.Fatalf("candidate = %+v@%d ok=%v, want m4@3 (anthropic and responses skipped, gemini eligible)", c, ci, ok)
+	}
+	// hop 2 (multi-hop A→B→C): the CURRENT target is skipped even though
+	// the scan re-starts after the original index — anchoring to idx
+	// alone would re-offer the current target and record a same-target
+	// resume as cross-target (round-1 M).
+	c, ci, ok = resolveCrossTargetContinuation(targets, 0, targets[3])
+	if !ok || c.Model != "m5" || ci != 4 {
+		t.Fatalf("candidate = %+v@%d ok=%v, want m5@4 (the current target skipped)", c, ci, ok)
 	}
 	// candidates are resolved strictly AFTER the current index
-	c, ok = resolveCrossTargetContinuation(targets, 3)
-	if !ok || c.Model != "m5" {
-		t.Fatalf("candidate = %+v ok=%v, want m5 (strictly after idx)", c, ok)
+	c, ci, ok = resolveCrossTargetContinuation(targets, 3, targets[3])
+	if !ok || c.Model != "m5" || ci != 4 {
+		t.Fatalf("candidate = %+v@%d ok=%v, want m5@4 (strictly after idx)", c, ci, ok)
 	}
 	// no eligible candidate: fall back to the same target
-	if _, ok = resolveCrossTargetContinuation(targets[:2], 0); ok {
+	if _, _, ok = resolveCrossTargetContinuation(targets[:2], 0, targets[0]); ok {
 		t.Fatal("an anthropic-only tail must fall back (ok=false)")
 	}
-	if _, ok = resolveCrossTargetContinuation(targets, 4); ok {
+	if _, _, ok = resolveCrossTargetContinuation(targets, 4, targets[4]); ok {
 		t.Fatal("the last index has no candidates (ok=false)")
 	}
 }

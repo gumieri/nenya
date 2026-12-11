@@ -34,8 +34,9 @@ type streamResponseOpts struct {
 	cooldown        time.Duration
 	payload         map[string]any
 
-	// Routing context used to re-dispatch the same target for continuation
-	// attempts.
+	// Routing context for continuation attempts: the full failover list
+	// and the current target's index — the cross-target resolution
+	// (345cedc3) walks the list after idx.
 	targets    []routing.UpstreamTarget
 	idx        int
 	tokenCount int
@@ -102,8 +103,7 @@ func (p *Proxy) newStreamContinuation(gw *gateway.NenyaGateway, opts streamRespo
 	if maxAttempts < 2 {
 		return nil
 	}
-	if opts.sourceFormat == "anthropic" || opts.target.Format == "anthropic" ||
-		opts.target.Format == routing.FormatOpenAIResponses {
+	if opts.sourceFormat == "anthropic" || !continuationFormatEligible(opts.target.Format) {
 		// Stand-down conditions: Anthropic-shaped streams (message_stop
 		// protocol closes the message), and the NENYA-337 Responses
 		// transformer (stateful item-id → positional tool-call mapping — a
@@ -126,23 +126,37 @@ func (p *Proxy) newStreamContinuation(gw *gateway.NenyaGateway, opts streamRespo
 	}
 }
 
+// continuationFormatEligible reports whether a target's wire format keeps
+// the transformer carry-over a continuation re-dispatch needs: an
+// anthropic-format stream closes with the message_stop protocol and a
+// Responses-format stream maps tool calls by stateful item-id — both
+// break when the resume starts into a fresh transformer. Gemini and the
+// canonical OpenAI chat formats transform per attempt (state confined to
+// the transformer instance) and are eligible. Shared by the entry
+// stand-down and the candidate resolver so a future format constant moves
+// both in lockstep.
+func continuationFormatEligible(format string) bool {
+	return format != "anthropic" && format != routing.FormatOpenAIResponses
+}
+
 // resolveCrossTargetContinuation returns the first ELIGIBLE continuation
-// target after idx in the failover list: a target whose wire format keeps
-// the transformer carry-over intact (OpenAI chat — an anthropic-format
-// candidate would resume into the message_stop protocol and a
-// Responses-format candidate into the stateful item-id mapping, the same
-// stand-downs newStreamContinuation applies to the original target).
+// target after idx in the failover list, skipping the CURRENT target: a
+// multi-hop resume (A→B→C) re-invokes the resolver after the swap, and
+// anchoring to the original index alone would re-offer the current target
+// — a same-target resume recorded as cross-target. Eligibility is the
+// transformer carry-over (continuationFormatEligible). Returns the
+// candidate's INDEX so the dispatch log labels the resolved position;
 // ok=false means no eligible candidate exists and the continuation falls
 // back to the same target.
-func resolveCrossTargetContinuation(targets []routing.UpstreamTarget, idx int) (routing.UpstreamTarget, bool) {
+func resolveCrossTargetContinuation(targets []routing.UpstreamTarget, idx int, current routing.UpstreamTarget) (routing.UpstreamTarget, int, bool) {
 	for i := idx + 1; i < len(targets); i++ {
 		c := targets[i]
-		if c.Format == "anthropic" || c.Format == routing.FormatOpenAIResponses {
+		if c == current || !continuationFormatEligible(c.Format) {
 			continue
 		}
-		return c, true
+		return c, i, true
 	}
-	return routing.UpstreamTarget{}, false
+	return routing.UpstreamTarget{}, 0, false
 }
 
 // finishStreamAttempt releases the resources of a single stream attempt before
@@ -283,9 +297,11 @@ func isStreamCut(cont *streamContinuation, transformingReader *stream.SSETransfo
 }
 
 // tryContinueStream attempts to resume a cut stream by rebuilding the partial
-// assistant message from the captured output and re-dispatching the same
-// target. On success the new action is returned with streamContinueOK; on any
-// give-up path the gateway_error terminator is written to the client and
+// assistant message from the captured output and re-dispatching the resolved
+// continuation target (the same target under same_model_only, or the next
+// eligible failover candidate — 345cedc3). On success the new action and the
+// resolved target are returned with streamContinueOK; on any give-up path the
+// gateway_error terminator is written to the client and
 // streamContinueGaveUp is returned.
 func (p *Proxy) tryContinueStream(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, opts streamResponseOpts, target routing.UpstreamTarget, payload map[string]any, cooldownDuration time.Duration, action upstreamAction, cont *streamContinuation, stallR *stallReader, buf *[]byte) (streamContinueStatus, upstreamAction, routing.UpstreamTarget) {
 	msg, giveUpReason := p.buildContinuationMessage(r.Context(), gw, cont)
@@ -302,10 +318,12 @@ func (p *Proxy) tryContinueStream(gw *gateway.NenyaGateway, w http.ResponseWrite
 	// dispatches the next eligible failover candidate; the same target
 	// remains the fallback when no candidate exists.
 	contTarget := target
+	contIdx := opts.idx
 	contReason := "recovered"
 	if cont.crossTarget {
-		if candidate, ok := resolveCrossTargetContinuation(opts.targets, opts.idx); ok {
+		if candidate, candIdx, ok := resolveCrossTargetContinuation(opts.targets, opts.idx, target); ok {
 			contTarget = candidate
+			contIdx = candIdx
 			contReason = "recovered_cross_target"
 		}
 	}
@@ -317,7 +335,7 @@ func (p *Proxy) tryContinueStream(gw *gateway.NenyaGateway, w http.ResponseWrite
 	// keeps per-attempt audit semantics (the chat loop's first attempt
 	// already audited this payload).
 	newAction := p.prepareAndSend(gw, r, dispatchParams{
-		Idx:             opts.idx,
+		Idx:             contIdx,
 		Targets:         opts.targets,
 		Target:          contTarget,
 		Payload:         payload,

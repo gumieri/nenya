@@ -2019,9 +2019,10 @@ func (g *GovernanceConfig) StreamContinuationIncludeReasoning() bool {
 
 // StreamContinuationSameModelOnly reports whether continuation is restricted
 // to the same target/model. Defaults to true when the section is absent or the
-// field is unset. Continuation currently only re-dispatches the same target
-// (cross-model fallback resume is unsupported), so an explicit false opts out
-// entirely.
+// field is unset. An explicit false opts INTO cross-target continuation
+// (345cedc3): the resume dispatches the next eligible failover candidate
+// (skipping wire formats that break the transformer carry-over) and falls
+// back to the same target when none exists.
 func (g *GovernanceConfig) StreamContinuationSameModelOnly() bool {
 	return g.StreamContinuation == nil ||
 		g.StreamContinuation.SameModelOnly == nil ||

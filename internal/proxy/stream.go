@@ -494,8 +494,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 
 	// Transparent stream continuation: when the upstream stream is cut
 	// mid-generation (content seen, no finish_reason, no [DONE]), re-dispatch
-	// the same target with the partial assistant message appended so the client
-	// sees the stream keep flowing instead of a gateway_error.
+	// the resolved continuation target (the same target under
+	// same_model_only, or the next eligible failover candidate — 345cedc3)
+	// with the partial assistant message appended so the client sees the
+	// stream keep flowing instead of a gateway_error.
 	cont := p.newStreamContinuation(gw, opts)
 	if cont != nil {
 		contTee := &continuationTee{dst: dst, capture: cont.capture}
