@@ -1901,6 +1901,15 @@ func (p *Proxy) embeddedProviderFailure(gw *gateway.NenyaGateway, target routing
 	if !isErr {
 		return streamResult{}, false
 	}
+	// Refusal taxonomy (f58d9c89): a plan/subscription/policy refusal
+	// embedded in an HTTP-200 body is a credential/plan diagnosis — no
+	// health charge; fail over without benching the target.
+	if class := util.ClassifyRefusalText(details.Message); class != "" {
+		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		gw.Logger.Warn("provider refusal embedded in HTTP-200 body, trying next target without charging health",
+			"model", target.Model, "provider", target.Provider, "class", class)
+		return streamResult{Empty: true}, true
+	}
 	gw.AgentState.RecordFailure(target, cooldownDuration)
 	gw.Logger.Warn("provider error embedded in HTTP-200 body, trying next target",
 		"model", target.Model, "provider", target.Provider, "error_message", details.Message)

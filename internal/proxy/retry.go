@@ -652,6 +652,32 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 		return retrySignalDone
 	}
 
+	// Refusal taxonomy (f58d9c89): a credential/plan diagnosis outranks
+	// status-class retryability — an operator classifying 403/429
+	// retryable must not make a plan refusal charge provider health
+	// (NENYA-42: the account or plan is the verdict, not provider
+	// illness). No cooldown, no circuit outcome; the sweep advances (a
+	// sibling provider may serve) and the last refusal surfaces verbatim.
+	// Sits after the operator rules (they win) and before
+	// handleUpstreamError's status-class cascade (the refusal beats
+	// retryability).
+	if class := util.ClassifyUpstreamRefusal(action.Resp.StatusCode, string(action.Body)); class != "" {
+		rl.gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
+		rl.lastFailReason = failReasonRefusal
+		rl.ctxLogger.Warn("upstream refusal diagnosed, continuing without charging health",
+			"class", class, "status", action.Resp.StatusCode, "body", redactForLog(string(action.Body), rl.gw))
+		rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		if i+1 < len(rl.opts.Targets) {
+			return retrySignalContinue
+		}
+		logErrorRetryable(rl.ctxLogger, action.Body, rl.gw, "refusal diagnosed, no more targets")
+		// The last refusal surfaces verbatim (the tail's Done write, which
+		// this early return bypasses).
+		gwErr := ParseProviderError(target.Provider, action.Resp.StatusCode, action.Body, nil)
+		rl.writeUpstreamErrorToClient(action.Resp.StatusCode, gwErr)
+		return retrySignalDone
+	}
+
 	signal, retryDelay := rl.handleUpstreamError(i, target, action)
 	rl.rememberUpstream4xx(target, action, signal)
 	if signal == retrySignalDone {
@@ -856,6 +882,11 @@ const (
 	// sticky_provider allows the failover to a sibling target (strict still
 	// stops: its contract is summarized-retries only).
 	failReasonPolicy
+	// failReasonRefusal: a diagnosed credential/plan refusal (f58d9c89) —
+	// the account or plan is the verdict, not provider illness. Same
+	// sticky treatment as failReasonPolicy: lenient allows the failover to
+	// a differently-credentialed sibling; strict stops.
+	failReasonRefusal
 )
 
 // reserveKeyBudget charges a request's token estimate against the
@@ -918,7 +949,7 @@ func (rl *retryLoop) stickyAllowsFailover(reason failReason, target routing.Upst
 		return reason == failReasonSummarized || reason == failReasonMedia
 	case "lenient":
 		switch reason {
-		case failReasonSummarized, failReasonMedia, failReason5xx, failReasonPolicy:
+		case failReasonSummarized, failReasonMedia, failReason5xx, failReasonPolicy, failReasonRefusal:
 			// failReasonPolicy (NENYA-191): the refusing target is NOT
 			// benched — Cooling is false by design — and a sibling target
 			// may serve the same request, so the sticky gate allows it.
@@ -1687,24 +1718,6 @@ func (p *Proxy) handleUpstreamError(gw *gateway.NenyaGateway,
 		// exhaust the probe budget and wedge the circuit.
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 		return retrySignalRetry, concurrencyRetryDelay(), false
-	}
-
-	// Refusal taxonomy (f58d9c89): a credential/plan diagnosis outranks
-	// status-class retryability — an operator classifying 403/429
-	// retryable must not make a plan refusal charge provider health
-	// (NENYA-42: the account or plan is the verdict, not provider
-	// illness). No cooldown, no circuit outcome; the sweep advances (a
-	// sibling provider may serve) and the last refusal surfaces verbatim.
-	if class := util.ClassifyUpstreamRefusal(action.Resp.StatusCode, string(errorBody)); class != "" {
-		gw.Metrics.RecordRefusalHealthSkip(target.Provider, target.Model, class)
-		ctxLogger.Warn("upstream refusal diagnosed, continuing without charging health",
-			"class", class, "status", action.Resp.StatusCode)
-		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-		if idx+1 < len(targets) {
-			return retrySignalContinue, 0, false
-		}
-		logErrorRetryable(ctxLogger, errorBody, gw, "refusal diagnosed, no more targets")
-		return retrySignalDone, 0, false
 	}
 
 	if p.isRetryableStatus(gw, target.Provider, action.Resp.StatusCode) {

@@ -3,6 +3,7 @@
 // refusal is the account's or plan's verdict — not provider illness — so
 // it never charges cooldown or circuit-breaker health (the NENYA-42
 // principle applied to refusals).
+
 package util
 
 import (
@@ -33,6 +34,7 @@ var (
 		"subscription", "plan does not include", "upgrade your plan",
 		"not entitled", "does not have access", "terms of service",
 		"tos violation", "insufficient credits", "billing",
+		"insufficient balance", "insufficient quota",
 	}
 	policyPhrases = []string{
 		"content policy", "safety system", "policy violation",
@@ -88,6 +90,30 @@ func ClassifyUpstreamRefusal(status int, body string) string {
 			return RefusalUsageCap
 		}
 		return RefusalNone
+	}
+	return RefusalNone
+}
+
+// ClassifyRefusalText diagnoses refusal wording from body text ALONE — for
+// sites that have no HTTP status (errors embedded in HTTP-200 bodies,
+// SSE head-error events). Phrase-only: the same subscription/policy/
+// credential/usage-cap groups as ClassifyUpstreamRefusal, without status
+// gates or the transient-rate-limit veto (a 200-embedded refusal is a
+// diagnosis regardless of incidental wording; ambiguous bodies charge as
+// before).
+func ClassifyRefusalText(text string) string {
+	lower := strings.ToLower(text)
+	if containsAnyPhrase(lower, subscriptionPhrases) {
+		return RefusalSubscription
+	}
+	if containsAnyPhrase(lower, policyPhrases) {
+		return RefusalPolicy
+	}
+	if containsAnyPhrase(lower, credentialPhrases) {
+		return RefusalCredential
+	}
+	if containsAnyPhrase(lower, usageCapPhrases) {
+		return RefusalUsageCap
 	}
 	return RefusalNone
 }
