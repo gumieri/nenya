@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -293,7 +294,7 @@ func alwaysFailingUpstream(t *testing.T, status int, body string) *httptest.Serv
 // newTwoTargetMediaProxy builds a two-target gateway for the sweep pins.
 // maxRetries bounds the corrective budget (1 forces Break-before-Done so
 // the exhaustion relay is exercised).
-func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool, maxRetries int) *Proxy {
+func newMediaSweepProxy(t *testing.T, urls []string, recoverMedia bool, maxRetries int) *Proxy {
 	t.Helper()
 	cfg := testutil.MinimalConfig()
 	cfg.Server.MaxBodyBytes = 10 << 20
@@ -301,23 +302,23 @@ func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool, 
 	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
 	cfg.Governance.AutoRecoverMediaLimits = config.PtrTo(recoverMedia)
 	cfg.Governance.AutoRetryOnParamReject = config.PtrTo(true)
-	cfg.Providers = map[string]config.ProviderConfig{
-		"test-provider-0": {URL: url1 + "/v1/chat/completions", AuthStyle: "none",
+	providers := make(map[string]config.ProviderConfig, len(urls))
+	models := make([]config.AgentModel, 0, len(urls))
+	for i, u := range urls {
+		name := fmt.Sprintf("test-provider-%d", i)
+		providers[name] = config.ProviderConfig{URL: u + "/v1/chat/completions", AuthStyle: "none",
 			// A non-matching phrase list forces the 413 NON-retryable, so
 			// the sweep exercises the mediaDeclined relay branch (not the
 			// retryable-classification snapshot).
-			RetryablePhrases: []string{"zzz-no-match"}},
-		"test-provider-1": {URL: url2 + "/v1/chat/completions", AuthStyle: "none",
-			RetryablePhrases: []string{"zzz-no-match"}},
+			RetryablePhrases: []string{"zzz-no-match"}}
+		models = append(models, config.AgentModel{Provider: name, Model: "gpt-4o"})
 	}
+	cfg.Providers = providers
 	cfg.Agents = map[string]config.AgentConfig{
 		"test-agent": {
 			Strategy:   "fallback",
 			MaxRetries: maxRetries,
-			Models: []config.AgentModel{
-				{Provider: "test-provider-0", Model: "gpt-4o"},
-				{Provider: "test-provider-1", Model: "gpt-4o"},
-			},
+			Models:     models,
 		},
 	}
 	secrets := &config.SecretsConfig{
@@ -340,11 +341,14 @@ func newTwoTargetMediaProxy(t *testing.T, url1, url2 string, recoverMedia bool, 
 // scoped to non-media declines.
 func TestMediaDeclineRelaysUpstream413(t *testing.T) {
 	failBody := `{"error":{"message":"payload too large: request entity too large"}}`
-	s1 := alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody)
-	s2 := alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody)
-	// maxRetries=1: the sweep Breaks after the second decline and reports
-	// via Exhausted — exercising the RELAY, not the last-target Done write.
-	p := newTwoTargetMediaProxy(t, s1.URL, s2.URL, false, 1) // knob OFF: the ladder must decline
+	urls := make([]string, 0, 3)
+	for range 3 {
+		urls = append(urls, alwaysFailingUpstream(t, http.StatusRequestEntityTooLarge, failBody).URL)
+	}
+	// Three failing targets, maxRetries=1: the attempt budget Breaks the
+	// sweep BEFORE the last target's Done write, so Exhausted — and its
+	// mediaDeclined relay — is what produces the client response.
+	p := newMediaSweepProxy(t, urls, false, 1) // knob OFF: the ladder must decline
 
 	rec := mediaTwoImageRequest(t, p)
 	if rec.Code != http.StatusRequestEntityTooLarge {
