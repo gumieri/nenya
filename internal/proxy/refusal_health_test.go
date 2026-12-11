@@ -511,11 +511,12 @@ func TestHeadErrorRefusalSkipsHealthCharge(t *testing.T) {
 }
 
 // TestStickyLenientEmptyBodyFailsOver pins the round-4 [L] fix: a generic
-// empty non-streaming 200 charges the target (Cooling=true) AND sets
-// failReasonStream — so lenient sticky's Cooling relief applies and the
-// sweep reaches the sibling. Pre-fix the branch set no fail reason and
-// lenient blocked on failReasonNone (a generic 503 despite a healthy
-// sibling).
+// empty non-streaming 200 charges the target and maps to failReason5xx —
+// lenient sticky allows it unconditionally, so the sweep reaches the
+// sibling. Pre-fix the branch set no fail reason and lenient blocked on
+// failReasonNone (a generic 503 despite a healthy sibling); failReasonStream
+// was also wrong — its lenient case gates on target.Cooling, which only the
+// 429 pair-marking sets, so a CB charge alone stays blocked.
 func TestStickyLenientEmptyBodyFailsOver(t *testing.T) {
 	upA, urlA := newCountingRefusalUpstream(t, http.StatusOK, "")
 

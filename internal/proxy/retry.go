@@ -439,10 +439,12 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 				"model", target.Model, "provider", target.Provider)
 			return actionOutcome{retryable: true}
 		}
-		// Round 4: the charged target has Cooling=true, and without a fail
-		// reason lenient sticky would block the sweep on failReasonNone —
-		// the same blocked-sweep shape the refusal sites fixed.
-		rl.lastFailReason = failReasonStream
+		// Round 4: the charged target is a provider-fault outcome — map to
+		// failReason5xx (lenient allows it unconditionally). failReasonStream
+		// would gate on target.Cooling, which only markRateLimitedPair sets:
+		// a CB charge alone leaves Cooling=false and the sweep stays blocked
+		// (observed: reason=6, sticky blocks, exhausted 503).
+		rl.lastFailReason = failReason5xx
 		rl.ctxLogger.Warn("empty non-streaming response from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
 		return actionOutcome{retryable: true}
