@@ -500,7 +500,9 @@ func (m *Metrics) RecordTokens(direction, model, agent, provider string, count i
 // outcome is closed {success, refused_source, exchange_failed,
 // retryable_failure, request_scoped_drop}. Exchange faults are
 // identity-level and never touch provider health/cooldown/breaker state.
-// Nil-safe.
+// Metrics count ATTEMPTS, not effects (review round 2, MINOR-4): a
+// detached dropEntry/retryRefresh no-op still records the attempt's
+// outcome. Nil-safe.
 func (m *Metrics) RecordExchange(operation, outcome string) {
 	if m == nil {
 		return

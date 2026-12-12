@@ -202,11 +202,15 @@ type NenyaGateway struct {
 	// serving its own view until drained), and Close stops it.
 	exchangeReg *exchangeRegistry
 	// exchangeClient is the client this gateway's registry exchanges with
-	// (fleet transport clone + 30s timeout, or the injected override);
-	// carried through Reload so the new gateway's registry reuses it.
-	exchangeClient     *http.Client
-	LocalEngineManager *local.EngineManager
-	InterceptorChain   *pipeline.InterceptorChain
+	// (fleet transport clone + 30s timeout rebuilt PER GATEWAY in
+	// production so network-policy changes reach new STS calls — m4).
+	exchangeClient *http.Client
+	// exchangeClientOverride is the test-injected client carried across
+	// reloads (httptest certs are unknown to the fleet transport); nil in
+	// production (review round 2, MINOR-1).
+	exchangeClientOverride *http.Client
+	LocalEngineManager     *local.EngineManager
+	InterceptorChain       *pipeline.InterceptorChain
 	// MCPSecurityChain is the deterministic security subset of
 	// InterceptorChain (redact/entropy/injection tier-1): re-run by the MCP
 	// multi-turn loop on tool results appended mid-conversation, which never
@@ -305,10 +309,14 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	// gateway, so network-policy changes apply to new STS calls
 	// (review round 1, m4). Tests inject a trusted client via the
 	// override (httptest certs are unknown to the fleet transport).
-	if exchangeClientOverride == nil {
-		exchangeClientOverride = &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
+	// Keep the ORIGINAL param untouched (review round 2, MINOR-1): prod
+	// passes nil and must store nil so Reload rebuilds the client per
+	// gateway; tests pass the injected client so it is carried.
+	exchangeClient := exchangeClientOverride
+	if exchangeClient == nil {
+		exchangeClient = &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
 	}
-	exchangeReg := buildExchangeRegistry(ctx, exchangeClientOverride, secrets, sm, providerKeyTokens, logger, metrics)
+	exchangeReg := buildExchangeRegistry(ctx, exchangeClient, secrets, sm, providerKeyTokens, logger, metrics)
 	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers, exchangeReg)
 
 	// Discovery fetches keep the fetcher's tight timeouts (5s dial/TLS,
@@ -325,6 +333,14 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	discoveryTransport.ResponseHeaderTimeout = 10 * time.Second
 	discoveryTransport.IdleConnTimeout = 10 * time.Second
 	discoveryClient := &http.Client{Transport: discoveryTransport}
+	// Bounded seed wait (review round 2, MAJOR-1): discovery runs
+	// synchronously right after the registry build — without this, an
+	// async seed that loses the race leaves exchange-configured providers
+	// silently undiscovered until the next SIGHUP. Bounded (5s cap, only
+	// when exchange keys are configured; terminal failures settle
+	// immediately); stragglers surface as visible injectAuth refusals via
+	// the discovery gate.
+	exchangeReg.waitForSeeds(5 * time.Second)
 	mergedCatalog, healthRegistry := performModelDiscovery(ctx, &cfg, providers, discoveryDeps{
 		discoveryClient:    discoveryClient,
 		ollamaClient:       ollamaClient,
@@ -343,7 +359,8 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
 		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
 	gw.exchangeReg = exchangeReg
-	gw.exchangeClient = exchangeClientOverride
+	gw.exchangeClient = exchangeClient
+	gw.exchangeClientOverride = exchangeClientOverride
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -418,10 +435,15 @@ type exchangeRegistry struct {
 	mu             sync.Mutex
 	entries        map[string]*exchangedCredential
 	configuredKeys map[string]bool // names the fresh document declares exchanged
-	ctx            context.Context
-	cancel         context.CancelFunc
-	client         *http.Client
-	logger         *slog.Logger
+	// seedSettled marks configured keys whose initial seed terminated —
+	// landed OR failed terminally (review round 2, MAJOR-1): the bounded
+	// pre-discovery wait must not burn its cap on a permanently failing
+	// seed.
+	seedSettled map[string]bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	client      *http.Client
+	logger      *slog.Logger
 	// metrics reports exchange operations/outcomes (review round 1 m5);
 	// nil = no reporting. *infra.Metrics implements exchangeMetrics.
 	metrics exchangeMetrics
@@ -443,10 +465,49 @@ func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.
 	return &exchangeRegistry{
 		entries:        make(map[string]*exchangedCredential),
 		configuredKeys: make(map[string]bool),
+		seedSettled:    make(map[string]bool),
 		ctx:            regCtx,
 		cancel:         cancel,
 		client:         client,
 		logger:         logger,
+	}
+}
+
+// pendingSeeds reports how many configured exchange keys have not yet
+// settled their initial seed — an entry present, or the seed failed
+// terminally (review round 2, MAJOR-1).
+func (r *exchangeRegistry) pendingSeeds() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := 0
+	for name := range r.configuredKeys {
+		if _, settled := r.seedSettled[name]; settled {
+			continue
+		}
+		if _, ok := r.entries[name]; !ok {
+			pending++
+		}
+	}
+	return pending
+}
+
+// waitForSeeds blocks, bounded by timeout, until every configured exchange
+// key has settled its initial seed. Called by the gateway before
+// synchronous discovery so exchanged providers are not silently
+// undiscovered (review round 2, MAJOR-1). No-op on a nil registry.
+func (r *exchangeRegistry) waitForSeeds(timeout time.Duration) {
+	if r == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for r.pendingSeeds() > 0 {
+		if time.Now().After(deadline) || r.ctx.Err() != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -496,7 +557,7 @@ func (r *exchangeRegistry) exchangeTokenFor(name string) ([]byte, bool, bool) {
 }
 
 // owned reports whether name still maps to ec — called with r.mu held. A
-// refresh that raced a reconcile replacement (or teardown) must not mutate,
+// refresh that raced a teardown (dropEntry or stopAll) must not mutate,
 // delete, or re-arm against an entry that is no longer its own.
 func (r *exchangeRegistry) owned(name string, ec *exchangedCredential) bool {
 	return r.entries[name] == ec
@@ -538,6 +599,9 @@ func (r *exchangeRegistry) stopAll() {
 func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error {
 	subject, ok := ec.subjectCredential()
 	if !ok || len(subject) == 0 {
+		if r.metrics != nil {
+			r.metrics.RecordExchange("initial_exchange", "exchange_failed")
+		}
 		return fmt.Errorf("no subject credential available for exchange")
 	}
 	tok, expiresIn, err := r.exchange(ec.cfg, subject)
@@ -548,6 +612,16 @@ func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error 
 		return err
 	}
 	r.mu.Lock()
+	if r.ctx.Err() != nil {
+		// The registry stopped while this exchange was in flight (review
+		// round 2, NIT-2): never insert a live token into a torn-down
+		// registry.
+		r.mu.Unlock()
+		for i := range tok {
+			tok[i] = 0
+		}
+		return fmt.Errorf("registry stopped before the seed landed")
+	}
 	r.configuredKeys[name] = true
 	ec.current = tok
 	ec.expiresAt = time.Now().Add(expiresIn)
@@ -756,22 +830,41 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 	if r.ctx.Err() != nil {
 		return
 	}
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached (dropped or torn down) before this refresh started:
+		// never exchange for a credential that is no longer ours.
+		r.mu.Unlock()
+		return
+	}
 	subject, ok := ec.subjectCredential()
 	if !ok || len(subject) == 0 {
+		r.mu.Unlock()
 		r.logger.Warn("exchanged token refresh has no subject credential; retrying", "key", name)
+		if r.metrics != nil {
+			r.metrics.RecordExchange("refresh", "retryable_failure")
+		}
 		r.retryRefresh(name, ec)
 		return
 	}
-	tok, expiresIn, err := r.exchange(ec.cfg, subject)
+	// Snapshot the subject under the lock (review round 2, MINOR-3):
+	// stopAll's wipe is serialized against this read, so a concurrent
+	// Close can never race the subject bytes into the exchange form.
+	subjectSnapshot := append([]byte(nil), subject...)
+	r.mu.Unlock()
+	tok, expiresIn, err := r.exchange(ec.cfg, subjectSnapshot)
+	for i := range subjectSnapshot {
+		subjectSnapshot[i] = 0
+	}
 	if err != nil {
 		r.handleRefreshFailure(name, ec, err)
 		return
 	}
 	r.mu.Lock()
 	if !r.owned(name, ec) {
-		// The entry was replaced (reconcile) while this refresh was in
-		// flight: discard the fetched token — the live entry manages its
-		// own lifecycle.
+		// The entry was detached (dropped or torn down) while this
+		// refresh was in flight: discard the fetched token — the live
+		// entry manages its own lifecycle.
 		r.mu.Unlock()
 		for i := range tok {
 			tok[i] = 0
@@ -880,10 +973,16 @@ func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *co
 			if metrics != nil {
 				metrics.RecordExchange("initial_exchange", "refused_source")
 			}
+			reg.mu.Lock()
+			reg.seedSettled[name] = true
+			reg.mu.Unlock()
 			continue
 		}
 		go func(name string, ec *exchangedCredential) {
 			if err := reg.register(name, ec); err != nil {
+				reg.mu.Lock()
+				reg.seedSettled[name] = true
+				reg.mu.Unlock()
 				reg.logger.Warn("initial token exchange failed, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
 			}
 		}(name, ec)
@@ -2084,7 +2183,7 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// inside newGateway (per-gateway ownership — review round 1, B1/M1/M2);
 	// this gateway keeps serving its own view until it drains and closes,
 	// and its Close stops only its own registry.
-	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeClient)
+	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeClientOverride)
 
 	newGW.Stats = g.Stats
 	newGW.Metrics = g.Metrics

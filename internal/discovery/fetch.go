@@ -173,7 +173,12 @@ func (df *DiscoveryFetcher) FetchAll(ctx context.Context, providers map[string]*
 				hasKey = len(keyBytes) > 0
 			}
 		}
-		if !hasKey && p.AuthStyle != config.AuthStyleNone {
+		// Exchange-configured keys are ATTEMPTED even when the token has
+		// not seeded yet (review round 2, MAJOR-1): the seed may land
+		// mid-run, and an absent token surfaces as a visible injectAuth
+		// refusal — never a silent skip of a configured provider.
+		exchangeKey := df.exchangeConfigured != nil && df.exchangeConfigured(name)
+		if !hasKey && !exchangeKey && p.AuthStyle != config.AuthStyleNone {
 			logger.Debug("skipping model discovery: no API key", "provider", name)
 			continue
 		}

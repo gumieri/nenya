@@ -1384,11 +1384,141 @@ func TestRefreshDetachedEntryNoInterference(t *testing.T) {
 	muB.Lock()
 	b := hitsB
 	muB.Unlock()
-	if a != 2 {
-		t.Fatalf("the detached credential must not keep hitting its endpoint, got %d hits", a)
+	if a != 1 {
+		t.Fatalf("the detached credential must not touch its endpoint after detach (owned-at-start), got %d hits", a)
 	}
 	if b != 1 {
 		t.Fatalf("the live entry's endpoint must be untouched by the detached refresh, got %d hits", b)
+	}
+}
+
+// ---- round-2 slice 8 pins ----
+
+// TestWaitForSeedsBoundedAndTerminal (review round 2, MAJOR-1 companion):
+// pendingSeeds counts configured-but-unseeded keys; waitForSeeds returns
+// as soon as the outstanding seeds settle — landed OR failed terminally —
+// and is bounded by its timeout (a permanently failing seed must not burn
+// the full cap).
+func TestWaitForSeedsBoundedAndTerminal(t *testing.T) {
+	reg := newExchangeRegistry(context.Background(), nil, exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["a"] = true
+	reg.configuredKeys["b"] = true
+	reg.mu.Unlock()
+	if got := reg.pendingSeeds(); got != 2 {
+		t.Fatalf("two configured-unseeded keys must be pending, got %d", got)
+	}
+	// a settles terminally (source refused — never seeds), b lands after a
+	// short delay.
+	reg.mu.Lock()
+	reg.seedSettled["a"] = true
+	reg.mu.Unlock()
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		reg.mu.Lock()
+		reg.entries["b"] = &exchangedCredential{}
+		reg.mu.Unlock()
+	}()
+	start := time.Now()
+	reg.waitForSeeds(3 * time.Second)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("waitForSeeds must return when outstanding seeds settle, took %v", elapsed)
+	}
+	if got := reg.pendingSeeds(); got != 0 {
+		t.Fatalf("all seeds settled, pending = %d", got)
+	}
+}
+
+// TestReloadRebuildsProdExchangeClient (review round 2, MINOR-1 / m4): a
+// gateway built WITHOUT a test override rebuilds its exchange client on
+// every reload (network-policy changes reach new STS calls); the test
+// override is carried so httptest seeds keep working.
+func TestReloadRebuildsProdExchangeClient(t *testing.T) {
+	ctx := context.Background()
+	secrets := &config.SecretsConfig{ClientToken: "client-token-0123456789"}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets, nil)
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets)
+	t.Cleanup(gw2.Close)
+	if gw1.exchangeClient == nil || gw2.exchangeClient == nil {
+		t.Fatalf("both gateways must own an exchange client")
+	}
+	if gw1.exchangeClient == gw2.exchangeClient {
+		t.Fatalf("prod reloads must REBUILD the exchange client (m4: network-policy changes must reach new STS calls)")
+	}
+	if gw1.exchangeClientOverride != nil || gw2.exchangeClientOverride != nil {
+		t.Fatalf("prod gateways must not carry a test override")
+	}
+}
+
+// TestExchangeTokenForRefusesConfiguredButAbsent (review round 2, MINOR-2 —
+// restored coverage): the fail-closed seam — a key the document declares
+// exchanged but whose seed is absent (in flight, dropped, refused)
+// REFUSES: the static-table subject is never a fallback. The three call
+// sites (buildKeyProvider, GetProviderAPIKey, GetProviderAPIKeyForModel)
+// share this one guarded path. Disclosed: the behavior is already correct
+// (verified by the round-2 reviewer); this restores the regression guard
+// deleted with the slice-3 pins, so there is no RED — the deletion was
+// the regression.
+func TestExchangeTokenForRefusesConfiguredButAbsent(t *testing.T) {
+	reg := newExchangeRegistry(context.Background(), nil, exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true // configured per the fresh document...
+	reg.mu.Unlock()                  // ...but no entry: seed absent
+	tok, found, configured := reg.exchangeTokenFor("sts")
+	if !configured {
+		t.Fatalf("the key is configured; the tri-state must say so")
+	}
+	if found {
+		t.Fatalf("a configured-but-absent key must not serve a token, got %q", tok)
+	}
+	if _, found2, configured2 := reg.exchangeTokenFor("plain"); configured2 || found2 {
+		t.Fatalf("an unconfigured key must not claim exchange state, got configured=%v found=%v", configured2, found2)
+	}
+	// End-to-end through the key-provider seam: the subject sitting in the
+	// static table must NOT leak when the exchange key is configured but
+	// its seed is absent.
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer", APIKey: "subject-cred"}}
+	kp := buildKeyProvider(nil, nil, providers, reg)
+	if k, ok := kp("sts"); ok {
+		t.Fatalf("the key provider must refuse a configured-but-absent exchange key, served %q", k)
+	}
+}
+
+// TestRefreshSubjectSnapshotRaceStress (review round 2, MINOR-3): refresh
+// must take the subject under the registry lock so stopAll's wipe can
+// never race the subject bytes into the exchange form. Run under -race;
+// the pre-fix window (subjectCredential read unguarded vs wipe under mu)
+// is disclosed in the slice-8 record with whatever this observed.
+func TestRefreshSubjectSnapshotRaceStress(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"access_token","expires_in":3600}`))
+		}))
+		reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+		reg.mu.Lock()
+		reg.configuredKeys["sts"] = true
+		reg.mu.Unlock()
+		ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}
+		if err := reg.register("sts", ec); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+		reg.mu.Lock()
+		ec.expiresAt = time.Now().Add(time.Millisecond)
+		reg.mu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reg.refresh("sts", ec)
+		}()
+		time.Sleep(200 * time.Microsecond)
+		reg.stopAll()
+		srv.Close()
+		<-done
 	}
 }
 

@@ -554,3 +554,47 @@ func TestInjectAuthStaticFallbackPreserved(t *testing.T) {
 		t.Fatalf("the static fallback key must be injected, got Authorization %q want %q", got, want)
 	}
 }
+
+// ---- round-2 slice 8 pins ----
+
+// TestFetchAllAttemptsExchangeConfiguredProvider (review round 2, MAJOR-1):
+// an exchange-configured provider must be ATTEMPTED even when the key
+// provider misses at gate time — the seed can land mid-run, and an absent
+// token must surface as a visible injectAuth refusal, never a silent skip.
+// RED history: the gate consulted only keyProvider and skipped the
+// provider entirely (zero model-endpoint hits, permanently undiscovered).
+func TestFetchAllAttemptsExchangeConfiguredProvider(t *testing.T) {
+	var hits atomic.Int32
+	var gotAuth atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"object": "list",
+			"data":   []interface{}{map[string]string{"id": "m-exchanged-1"}},
+		})
+	}))
+	defer srv.Close()
+	var calls atomic.Int32
+	kp := func(string) ([]byte, bool) {
+		if calls.Add(1) >= 2 {
+			// "Seed lands" after the gate's t0 consult.
+			return []byte("exchanged-token"), true
+		}
+		return nil, false
+	}
+	df := NewDiscoveryFetcher(1, srv.Client()).
+		WithKeyProvider(kp).
+		WithExchangeConfigured(func(string) bool { return true })
+	_ = df.FetchAll(context.Background(), map[string]*config.Provider{
+		"sts": {Name: "sts", URL: srv.URL + "/v1/chat/completions", AuthStyle: "bearer"},
+	}, slog.Default())
+	time.Sleep(200 * time.Millisecond)
+	if hits.Load() != 1 {
+		t.Fatalf("the exchange-configured provider must be attempted, got %d model-endpoint hits", hits.Load())
+	}
+	if got, _ := gotAuth.Load().(string); got != "Bearer exchanged-token" {
+		t.Fatalf("the seeded token must authenticate discovery, got Authorization %q", got)
+	}
+}
