@@ -987,6 +987,8 @@ func ResolveProviders(cfg *Config, secrets *SecretsConfig) map[string]*Provider 
 			ApiFormat:                    pc.ApiFormat,
 			TimeoutSeconds:               pc.TimeoutSeconds,
 			IdleConnTimeoutSeconds:       pc.IdleConnTimeoutSeconds,
+			H2PingTimeoutSeconds:         pc.H2PingTimeoutSeconds,
+			MaxIdleConnsPerHost:          pc.MaxIdleConnsPerHost,
 			ResponseHeaderTimeoutSeconds: pc.ResponseHeaderTimeoutSeconds,
 			StreamIdleTimeoutSeconds:     pc.StreamIdleTimeoutSeconds,
 			RetryableStatusCodes:         pc.RetryableStatusCodes,

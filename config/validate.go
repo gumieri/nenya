@@ -1451,15 +1451,38 @@ func validateProviderOptionFields(name string, provider *ProviderConfig) []strin
 	return errors
 }
 
+// validateProviderTransportKnobs checks the transport-level timeout and
+// pool-floor knobs for one provider (754306f6 added the H2 liveness windows
+// and the pool floor): negatives would poison the transport's duration
+// arithmetic, and values beyond the caps would defeat the bounded-estimate
+// doctrine.
+func validateProviderTransportKnobs(name string, provider *Provider) []string {
+	var errors []string
+	if provider.ResponseHeaderTimeoutSeconds < 0 {
+		errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds must be non-negative (set to 0 to fall back to timeout_seconds or the 30s default), got %d", name, provider.ResponseHeaderTimeoutSeconds))
+	}
+	if provider.ResponseHeaderTimeoutSeconds > MaxTimeoutSeconds {
+		errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds exceeds maximum allowed value (%d seconds / 24 hours), got %d", name, MaxTimeoutSeconds, provider.ResponseHeaderTimeoutSeconds))
+	}
+	if provider.H2PingTimeoutSeconds < 0 {
+		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds must be non-negative (0 = Go default), got %d", name, provider.H2PingTimeoutSeconds))
+	}
+	if provider.H2PingTimeoutSeconds > MaxTimeoutSeconds {
+		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds exceeds maximum allowed value (%d seconds / 24 hours), got %d", name, MaxTimeoutSeconds, provider.H2PingTimeoutSeconds))
+	}
+	if provider.MaxIdleConnsPerHost < 0 {
+		errors = append(errors, fmt.Sprintf("providers[%q].max_idle_conns_per_host must be non-negative (0 = fleet default 10), got %d", name, provider.MaxIdleConnsPerHost))
+	}
+	if provider.MaxIdleConnsPerHost > 1000 {
+		errors = append(errors, fmt.Sprintf("providers[%q].max_idle_conns_per_host exceeds maximum allowed value (1000), got %d", name, provider.MaxIdleConnsPerHost))
+	}
+	return errors
+}
+
 func validateProviders(ctx context.Context, providers map[string]*Provider, network *NetworkConfig, logger *slog.Logger) []string {
 	errors := []string{}
 	for name, provider := range providers {
-		if provider.ResponseHeaderTimeoutSeconds < 0 {
-			errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds must be non-negative (set to 0 to fall back to timeout_seconds or the 30s default), got %d", name, provider.ResponseHeaderTimeoutSeconds))
-		}
-		if provider.ResponseHeaderTimeoutSeconds > MaxTimeoutSeconds {
-			errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds exceeds maximum allowed value (%d seconds / 24 hours), got %d", name, MaxTimeoutSeconds, provider.ResponseHeaderTimeoutSeconds))
-		}
+		errors = append(errors, validateProviderTransportKnobs(name, provider)...)
 		if _, err := CompileNonChatModels(provider.NonChatModels); err != nil {
 			errors = append(errors, fmt.Sprintf("providers[%q]: %v", name, err))
 		}

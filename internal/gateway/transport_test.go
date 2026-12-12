@@ -135,3 +135,44 @@ func TestBuildProviderClientsInvalidPolicy(t *testing.T) {
 		t.Error("unrelated timeout-differentiated provider must keep its dedicated client")
 	}
 }
+
+// TestBuildProviderClientsH2LivenessAndPoolFloor pins the explicit H2
+// liveness config + idle-connection pool floor (issue 754306f6): an
+// H2-only override must yield a dedicated client (the differentiation
+// condition must treat the new knobs as overrides) whose transport carries
+// the HTTP2Config, and the pool floor must land on the clone. RED
+// behavioral: the knobs were ignored pre-fix (H2-only providers produced
+// no dedicated client; the floor stayed at the base's value).
+func TestBuildProviderClientsH2LivenessAndPoolFloor(t *testing.T) {
+	base := newUpstreamTransport(time.Second)
+	providers := map[string]*config.Provider{
+		"h2-only": {Name: "h2-only", H2PingTimeoutSeconds: 30},
+		"floor":   {Name: "floor", MaxIdleConnsPerHost: 64},
+	}
+	clients := buildProviderClients(base, providers, networkPolicy{}, nil, slog.Default())
+	h2, ok := clients["h2-only"]
+	if !ok {
+		t.Fatal("H2-only override must yield a dedicated client")
+	}
+	tr, ok := h2.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", h2.Transport)
+	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != 30*time.Second {
+		t.Fatalf("dedicated transport missing H2 liveness config: %+v", tr.HTTP2)
+	}
+	floor, ok := clients["floor"]
+	if !ok {
+		t.Fatal("pool-floor override must yield a dedicated client")
+	}
+	ftr, ok := floor.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", floor.Transport)
+	}
+	if ftr.MaxIdleConnsPerHost != 64 {
+		t.Fatalf("pool floor not applied on the clone: %d, want 64", ftr.MaxIdleConnsPerHost)
+	}
+	if base.MaxIdleConnsPerHost != config.DefaultMaxIdleConnsPerHost {
+		t.Fatalf("base transport floor drifted: %d, want %d", base.MaxIdleConnsPerHost, config.DefaultMaxIdleConnsPerHost)
+	}
+}

@@ -139,10 +139,22 @@ func loadProviderPool(path string, loadedPools map[string]*x509.CertPool, logger
 	return pool, true
 }
 
+// providerUsesFleetDefaults reports whether the provider's transport knobs
+// all match the fleet defaults, so the provider can share the base
+// transport's connection pool instead of getting a dedicated clone
+// (754306f6 added the H2 liveness window and the pool floor to the check).
+func providerUsesFleetDefaults(headerTimeout, idleTimeout, h2Ping time.Duration, poolFloor int) bool {
+	return headerTimeout == config.DefaultResponseHeaderTimeoutSeconds*time.Second &&
+		idleTimeout == config.DefaultIdleConnTimeoutSeconds*time.Second &&
+		h2Ping == 0 &&
+		poolFloor == config.DefaultMaxIdleConnsPerHost
+}
+
 // buildProviderClients clones the base upstream transport for every provider
-// whose effective response-header timeout, idle-connection timeout, or
-// network policy (NENYA-137: CA bundle / egress proxy) differs from the
-// fleet defaults, yielding one dedicated client per provider name. Providers
+// whose effective response-header timeout, idle-connection timeout, HTTP/2
+// liveness window, idle-connection pool floor, or network policy (NENYA-137:
+// CA bundle / egress proxy) differs from the fleet defaults, yielding one
+// dedicated client per provider name. Providers
 // sharing all defaults reuse the base transport's connection pool via the
 // shared client. A provider whose CA bundle cannot load loses its dedicated
 // client (falls back to the base transport's policy) with a logged error —
@@ -162,11 +174,12 @@ func buildProviderClients(baseTransport *http.Transport, providers map[string]*c
 		}
 		headerTimeout := provider.EffectiveResponseHeaderTimeout()
 		idleTimeout := provider.EffectiveIdleConnTimeout()
+		h2Ping := provider.EffectiveH2PingTimeout()
+		poolFloor := provider.EffectiveMaxIdleConnsPerHost()
 		policy := providerEffectivePolicy(name, provider, network)
 		hasExplicitOverrides := provider.CABundle != "" || provider.ProxyURL != ""
 		if !hasExplicitOverrides &&
-			headerTimeout == config.DefaultResponseHeaderTimeoutSeconds*time.Second &&
-			idleTimeout == config.DefaultIdleConnTimeoutSeconds*time.Second &&
+			providerUsesFleetDefaults(headerTimeout, idleTimeout, h2Ping, poolFloor) &&
 			policy.caBundlePath == global.caBundlePath && policy.proxyURL == global.proxyURL {
 			continue
 		}
@@ -182,6 +195,14 @@ func buildProviderClients(baseTransport *http.Transport, providers map[string]*c
 		transport := baseTransport.Clone()
 		transport.ResponseHeaderTimeout = headerTimeout
 		transport.IdleConnTimeout = idleTimeout
+		transport.MaxIdleConnsPerHost = poolFloor
+		if h2Ping > 0 {
+			// Explicit H2 liveness (754306f6): when no frame arrives within
+			// the window the transport health-checks the connection with a
+			// ping, dropping half-open H2 connections before a request
+			// fails on them. Unset keeps the Go default (checks off).
+			transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: h2Ping}
+		}
 		policy.apply(transport)
 		clients[name] = &http.Client{Transport: transport}
 	}

@@ -716,6 +716,21 @@ type ProviderConfig struct {
 	// 90s (conservative below all known horizons); for google providers
 	// 210 (30s buffer below the 240s cutoff) is a good explicit choice.
 	IdleConnTimeoutSeconds int `json:"idle_conn_timeout_seconds,omitempty"`
+	// H2PingTimeoutSeconds is the HTTP/2 liveness health-check window for
+	// this provider's dedicated transport (http.HTTP2Config.SendPingTimeout):
+	// when no frame arrives within the window the transport sends a ping,
+	// detecting half-open H2 connections before a request fails on them.
+	// 0 = Go default (health checks off — current behavior). Capped at
+	// 86400 (24 hours) by validation. Disclosed scope correction (754306f6
+	// slice 1): this toolchain's HTTP2Config exposes a single
+	// SendPingTimeout window (no separate read-idle field), so the
+	// authored two-knob design collapsed to one.
+	H2PingTimeoutSeconds int `json:"h2_ping_timeout_seconds,omitempty"`
+	// MaxIdleConnsPerHost is the idle-connection pool floor for this
+	// provider's dedicated transport (http.Transport.MaxIdleConnsPerHost).
+	// Go's default of 2 churns connections under bursty fan-out; the
+	// fleet floor is 10. 0 = fleet default. Capped at 1000 by validation.
+	MaxIdleConnsPerHost int `json:"max_idle_conns_per_host,omitempty"`
 	// StreamIdleTimeoutSeconds is the stall detection timeout for SSE streams.
 	// When 0, uses the global governance default. When > 0, overrides the global
 	// default. Capped at 86400 (24 hours) by validation.
@@ -906,10 +921,15 @@ type Provider struct {
 	// (90s, conservative below every known horizon). For google providers a
 	// value of 210 (30s buffer below the 240s cutoff) is recommended.
 	IdleConnTimeoutSeconds int
-	RetryableStatusCodes   []int
-	MaxRetryAttempts       int
-	RetryablePhrases       []string
-	RequestScopedErrors    []RequestScopedErrorRule
+	// H2PingTimeoutSeconds / MaxIdleConnsPerHost mirror ProviderConfig
+	// (754306f6): 0 = Go default (H2 health checks off) / fleet default
+	// (pool floor 10). See the Effective* resolvers below.
+	H2PingTimeoutSeconds int
+	MaxIdleConnsPerHost  int
+	RetryableStatusCodes []int
+	MaxRetryAttempts     int
+	RetryablePhrases     []string
+	RequestScopedErrors  []RequestScopedErrorRule
 	// CABundle is the path to a PEM bundle appended to the system roots for
 	// this provider's TLS connections (NENYA-137). Resolved from
 	// ProviderConfig.CABundle with the network-level global as fallback.
@@ -985,6 +1005,39 @@ const DefaultReasoningHeaderWaitSeconds = 600
 // it sits below every known provider horizon (Google Frontend ~240s),
 // so pooled connections are recycled before upstreams can RST them.
 const DefaultIdleConnTimeoutSeconds = 90
+
+// DefaultMaxIdleConnsPerHost is the fleet-level idle-connection pool floor
+// per host (754306f6), matching newUpstreamTransport's explicit value. Go's
+// default of 2 churns connections under bursty fan-out; 10 is the floor
+// every provider transport gets unless a provider raises it explicitly.
+const DefaultMaxIdleConnsPerHost = 10
+
+// EffectiveH2PingTimeout resolves the provider's HTTP/2 liveness
+// health-check window (http.HTTP2Config.SendPingTimeout): the configured
+// seconds when positive, else 0 — the Go default, i.e. health checks off
+// (current behavior preserved for unconfigured providers).
+func (p *Provider) EffectiveH2PingTimeout() time.Duration {
+	if p == nil {
+		return 0
+	}
+	if p.H2PingTimeoutSeconds > 0 {
+		return time.Duration(p.H2PingTimeoutSeconds) * time.Second
+	}
+	return 0
+}
+
+// EffectiveMaxIdleConnsPerHost resolves the provider's idle-connection
+// pool floor: the configured value when positive, else
+// DefaultMaxIdleConnsPerHost (10).
+func (p *Provider) EffectiveMaxIdleConnsPerHost() int {
+	if p == nil {
+		return DefaultMaxIdleConnsPerHost
+	}
+	if p.MaxIdleConnsPerHost > 0 {
+		return p.MaxIdleConnsPerHost
+	}
+	return DefaultMaxIdleConnsPerHost
+}
 
 // EffectiveResponseHeaderTimeout resolves the transport-level
 // time-to-first-byte bound for dispatches to this provider:

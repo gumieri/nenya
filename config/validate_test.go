@@ -1560,3 +1560,66 @@ func TestValidateKeyLimitsRejectsNegativeIdentityOutputCeilings(t *testing.T) {
 		t.Fatalf("zero/positive ceilings must pass, got: %v", errs)
 	}
 }
+
+// TestValidateProvidersRejectsBadH2AndPoolFloorKnobs pins the H2 liveness +
+// pool-floor knobs' load rejection (issue 754306f6 slice 1, RED-first):
+// negative H2 windows or pool floors would poison the transport's duration
+// arithmetic, and uncapped values would defeat the bounded-estimate
+// doctrine — all three refuse the load exactly like
+// response_header_timeout_seconds does. RED behavioral: the checks do not
+// exist pre-fix.
+func TestValidateProvidersRejectsBadH2AndPoolFloorKnobs(t *testing.T) {
+	negatives := map[string]*Provider{
+		"neg": {
+			H2PingTimeoutSeconds: -5,
+			MaxIdleConnsPerHost:  -7,
+		},
+	}
+	errs := validateProviders(context.Background(), negatives, nil, testLogger())
+	for _, want := range []string{
+		`providers["neg"].h2_ping_timeout_seconds must be non-negative`,
+		`providers["neg"].max_idle_conns_per_host must be non-negative`,
+	} {
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("negative knob not rejected (want %q): %v", want, errs)
+		}
+	}
+
+	overflow := map[string]*Provider{
+		"big": {
+			H2PingTimeoutSeconds: 86401,
+			MaxIdleConnsPerHost:  1001,
+		},
+	}
+	errs = validateProviders(context.Background(), overflow, nil, testLogger())
+	for _, want := range []string{
+		`h2_ping_timeout_seconds exceeds maximum`,
+		`max_idle_conns_per_host exceeds maximum`,
+	} {
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("overflowing knob not rejected (want %q): %v", want, errs)
+		}
+	}
+
+	fine := map[string]*Provider{
+		"ok": {
+			H2PingTimeoutSeconds: 30,
+			MaxIdleConnsPerHost:  64,
+		},
+	}
+	if errs := validateProviders(context.Background(), fine, nil, testLogger()); len(errs) != 0 {
+		t.Fatalf("zero/positive knobs must pass, got: %v", errs)
+	}
+}
