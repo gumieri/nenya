@@ -1856,9 +1856,15 @@ func (p *Proxy) recordRetryable4xx(gw *gateway.NenyaGateway, ctxLogger *slog.Log
 	// An opaque body is a heuristic: count the request without contributing
 	// to the failure threshold, so a client provoking an ambiguous body
 	// cannot bench a healthy provider. Pattern and phrase matches are
-	// deliberate signals and record normally.
+	// deliberate signals and record normally. This is the one terminal
+	// write that bypasses the AgentState wrapper's NENYA-195 stand-down
+	// (a direct CB call), so the BYOK gate is applied here explicitly
+	// (5db600d1 / AUD-14): a caller-funded opaque 4xx writes no shared
+	// bookkeeping.
 	if reason == retryable4xxOpaque {
-		gw.AgentState.CB.RecordOpaqueFailure(target.CoolKey)
+		if !target.BYOK {
+			gw.AgentState.CB.RecordOpaqueFailure(target.CoolKey)
+		}
 	} else {
 		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, string(errorBody))
 	}
