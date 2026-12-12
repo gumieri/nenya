@@ -953,3 +953,197 @@ func TestMCPUnavailableMarkSemantics(t *testing.T) {
 		t.Fatal("ClearMCPUnavailable must re-enable the server")
 	}
 }
+
+// ---- exchanged-credential runtime pins (issue d2e00e40, slice 2) ----
+
+func exchangeTestLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// TestExchangedKeyServesExchangedToken (P2): the injected credential for an
+// exchanged key is the short-lived token returned by the token endpoint —
+// never the subject credential, and the exchange authenticates with the
+// subject, not the table key.
+func TestExchangedKeyServesExchangedToken(t *testing.T) {
+	var mu sync.Mutex
+	var gotSubject string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		gotSubject = r.PostFormValue("subject_token")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"exchanged-token-A","token_type":"access_token","expires_in":300}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	tok, ok := reg.lookup("sts")
+	if !ok || string(tok) != "exchanged-token-A" {
+		t.Fatalf("registry must serve the exchanged token, got ok=%v tok=%q", ok, tok)
+	}
+	// The key provider must serve the EXCHANGED token even when the static
+	// table still holds the subject credential.
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer"}}
+	kp := buildKeyProvider(nil, nil, providers, reg)
+	k, ok := kp("sts")
+	if !ok || string(k) != "exchanged-token-A" {
+		t.Fatalf("key provider must serve the exchanged token, not the subject, got ok=%v k=%q", ok, k)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotSubject != "subject-cred" {
+		t.Fatalf("exchange must authenticate with the subject credential, got subject_token=%q", gotSubject)
+	}
+}
+
+// TestExchangedKeyNoRegistryServesTable (P2 control): without a registry the
+// key provider keeps the legacy behavior — table credential or fail-closed.
+// The registry only ever SHADOWS an existing key; it never invents one.
+func TestExchangedKeyNoRegistryServesTable(t *testing.T) {
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer", APIKey: "subject-cred"}}
+	kp := buildKeyProvider(nil, nil, providers, nil)
+	k, ok := kp("sts")
+	if !ok || string(k) != "subject-cred" {
+		t.Fatalf("legacy table behavior must be preserved without a registry, got ok=%v k=%q", ok, k)
+	}
+	kp2 := buildKeyProvider(nil, nil, map[string]*config.Provider{"sts": {AuthStyle: "bearer"}}, nil)
+	if k, ok := kp2("sts"); ok {
+		t.Fatalf("no key anywhere must stay fail-closed, got %q", k)
+	}
+}
+
+// TestExchangedRegisterFailClosed: a failing or malformed token endpoint
+// must make register return an error and leave the key ABSENT (lookup
+// false) — dispatch then refuses instead of falling back (GHSA-vjv9).
+func TestExchangedRegisterFailClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code int
+	}{
+		{"http-400", `{"error":"invalid_request"}`, http.StatusBadRequest},
+		{"malformed-json", `{"access_token":`, http.StatusOK},
+		{"missing-expires-in", `{"access_token":"x","token_type":"access_token"}`, http.StatusOK},
+		{"zero-expires-in", `{"access_token":"x","expires_in":0}`, http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+			if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}); err == nil {
+				t.Fatalf("register must fail closed on a %s token endpoint", tc.name)
+			}
+			if tok, ok := reg.lookup("sts"); ok {
+				t.Fatalf("a failed exchange must leave the key absent, got %q", tok)
+			}
+		})
+	}
+}
+
+// TestExchangedKeyPreRotationRefresh (P3): the refresh timer re-exchanges
+// with the subject credential before expiry and the registry serves the NEW
+// token afterward.
+func TestExchangedKeyPreRotationRefresh(t *testing.T) {
+	var mu sync.Mutex
+	served := 0
+	refreshed := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		served++
+		n := served
+		mu.Unlock()
+		if n == 2 {
+			close(refreshed)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"exchanged-token-A","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"exchanged-token-B","token_type":"access_token","expires_in":2}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	// expires_in 2s, pre-rotation 1s → the refresh exchange fires after ~1s.
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "exchanged-token-A" {
+		t.Fatalf("registry must serve the initial token, got ok=%v tok=%q", ok, tok)
+	}
+	select {
+	case <-refreshed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("pre-rotation refresh never fired")
+	}
+	// The handler closes `refreshed` when the refresh REQUEST arrives; the
+	// registry's token swap lands after the response is processed — poll
+	// briefly for the swap instead of racing it.
+	deadline := time.Now().Add(10 * time.Second)
+	var tok []byte
+	var ok bool
+	for {
+		tok, ok = reg.lookup("sts")
+		if ok && string(tok) == "exchanged-token-B" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("registry never served the refreshed token (ok=%v tok=%q)", ok, tok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestBuildExchangeRegistryTableSubject pins the table-subject path
+// end-to-end: the subject credential stays in SecureMem (provider_keys
+// entry), the registry is built from the secrets document, and the served
+// token is the exchanged one — the subject reaches only the token endpoint.
+func TestBuildExchangeRegistryTableSubject(t *testing.T) {
+	var mu sync.Mutex
+	var gotSubject string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		gotSubject = r.PostFormValue("subject_token")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"exchanged-token-A","token_type":"access_token","expires_in":300}`))
+	}))
+	defer srv.Close()
+	logger := exchangeTestLogger()
+	sm, _ := initSecureMem(&config.SecretsConfig{ClientToken: "client-token-0123456789"}, logger, nil, nil)
+	if sm == nil {
+		t.Fatalf("secure memory unavailable; the table-subject pin needs it")
+	}
+	defer sm.Destroy()
+	secrets := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srv.URL},
+		},
+	}
+	providerKeyTokens := initProviderKeyTokens(sm, secrets, logger, nil)
+	reg := buildExchangeRegistry(context.Background(), srv.Client(), secrets, sm, providerKeyTokens, logger)
+	if reg == nil {
+		t.Fatalf("registry must build for an exchanged-key config")
+	}
+	defer reg.stopAll()
+	tok, ok := reg.lookup("sts")
+	if !ok || string(tok) != "exchanged-token-A" {
+		t.Fatalf("registry must serve the exchanged token, got ok=%v tok=%q", ok, tok)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotSubject != "subject-cred" {
+		t.Fatalf("exchange must authenticate with the SecureMem subject credential, got subject_token=%q", gotSubject)
+	}
+}

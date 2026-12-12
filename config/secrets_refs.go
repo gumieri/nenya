@@ -141,6 +141,42 @@ func ResolveSecretValueReferences(secrets *SecretsConfig, configRoot string, tim
 	return errors.Join(errs...)
 }
 
+// ResolveExchangeSubjectReferences resolves the explicit env:/file: subject
+// credentials declared on provider_key_exchange entries (issue d2e00e40)
+// into ProviderKeyExchangeSubjects. Called at load and on every SIGHUP
+// beside the provider-key resolution, and fail-closed the same way: a
+// non-reference subject or an unresolvable reference refuses the whole
+// load. Entries without an explicit Subject are skipped (their subject
+// lives in the provider_keys entry, resolved by the NENYA-166 pass).
+func ResolveExchangeSubjectReferences(secrets *SecretsConfig, configRoot string, timeout time.Duration) error {
+	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	var errs []error
+	for name, xc := range secrets.ProviderKeyExchange {
+		if xc.Subject == "" {
+			continue
+		}
+		if !IsSecretReference(xc.Subject) {
+			errs = append(errs, fmt.Errorf("provider_key_exchange.%s: subject must be an env:/file: reference, got an inline value", name))
+			continue
+		}
+		resolved, err := resolveSecretReference(xc.Subject, configRoot, timeout)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("provider_key_exchange.%s: %w", name, err))
+			continue
+		}
+		if secrets.ProviderKeyExchangeSubjects == nil {
+			secrets.ProviderKeyExchangeSubjects = make(map[string]string)
+		}
+		secrets.ProviderKeyExchangeSubjects[name] = resolved
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return errors.Join(errs...)
+}
+
 // resolveSecretReference resolves one reference to its concrete credential.
 func resolveSecretReference(value, configRoot string, timeout time.Duration) (string, error) {
 	switch {

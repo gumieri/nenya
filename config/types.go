@@ -2084,7 +2084,14 @@ type SecretsConfig struct {
 	// token is what the gateway injects. Refresh runs on a pre-rotation
 	// timer owned by the exchange registry, carried across reloads.
 	ProviderKeyExchange map[string]ProviderKeyExchangeConfig `json:"provider_key_exchange,omitempty"`
-	ApiKeys             map[string]ApiKey                    `json:"api_keys,omitempty"`
+	// ProviderKeyExchangeSubjects holds the RESOLVED explicit subject
+	// credentials for provider_key_exchange entries (issue d2e00e40).
+	// Populated by ResolveExchangeSubjectReferences at load and on every
+	// SIGHUP from the env:/file: references in
+	// ProviderKeyExchange[name].Subject — never user-authored (json:"-"),
+	// never logged, never injected as a provider key.
+	ProviderKeyExchangeSubjects map[string]string `json:"-"`
+	ApiKeys                     map[string]ApiKey `json:"api_keys,omitempty"`
 	// SecretValues is the literal-value redaction list (NENYA-350 /
 	// Module B Phase 040): values declared here are redacted VERBATIM
 	// from every redacted surface (request content, tool-call arguments,

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -186,14 +188,17 @@ type NenyaGateway struct {
 	// CacheState observes per-(model, provider) cache warmth at the usage
 	// sites, so reorder decisions and /statsz can account for cache warmth
 	// (NENYA-190).
-	CacheState         *infra.CacheStateTracker
-	CostTracker        *infra.CostTracker
-	BillingTracker     *billing.BillingTracker
-	QuotaFetcher       *billing.QuotaFetcher
-	AccountManager     *auth.AccountManager
-	SecureMem          *security.SecureMem
-	ClientTokenRef     security.SecureToken
-	ProviderKeyTokens  map[string]security.SecureToken
+	CacheState        *infra.CacheStateTracker
+	CostTracker       *infra.CostTracker
+	BillingTracker    *billing.BillingTracker
+	QuotaFetcher      *billing.QuotaFetcher
+	AccountManager    *auth.AccountManager
+	SecureMem         *security.SecureMem
+	ClientTokenRef    security.SecureToken
+	ProviderKeyTokens map[string]security.SecureToken
+	// exchangeReg owns exchanged/short-lived credentials (issue d2e00e40);
+	// carried across reloads, stopped only at process shutdown (Close).
+	exchangeReg        *exchangeRegistry
 	LocalEngineManager *local.EngineManager
 	InterceptorChain   *pipeline.InterceptorChain
 	// MCPSecurityChain is the deterministic security subset of
@@ -214,7 +219,7 @@ type NenyaGateway struct {
 // metrics, MCP clients, and starts dynamic model discovery plus the
 // service-lifetime quota poller.
 func New(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger) *NenyaGateway {
-	return newGateway(ctx, cfg, secrets, logger, true, nil)
+	return newGateway(ctx, cfg, secrets, logger, true, nil, nil)
 }
 
 // newGateway is New with control over the quota poller start (AUD-08 /
@@ -224,7 +229,7 @@ func New(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, 
 // orphaned fresh tracker while the live one loses its poller the moment
 // the old gateway drains (polled quota exhaustion goes dead). Reload
 // starts the poller itself, after the carry.
-func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger, startQuota bool, carriedMetrics *infra.Metrics) *NenyaGateway {
+func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger, startQuota bool, carriedMetrics *infra.Metrics, carriedExchange *exchangeRegistry) *NenyaGateway {
 	cfg = mergeBuiltInProviders(cfg)
 	// The fleet network policy is resolved (and its CA bundle read) once
 	// per start and threaded to every transport construction site.
@@ -280,7 +285,19 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 
 	sealSecureMem(sm, logger, metrics)
 
-	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers)
+	// Exchanged/short-lived credentials (issue d2e00e40): one registry,
+	// carried across reloads by passing the live instance back into
+	// newGateway (the #2723 trap — a per-rebuild registry would kill every
+	// refresh timer and re-exchange from zero). nil on first boot builds
+	// and registers one; a key whose exchange fails stays ABSENT and the
+	// key provider falls through to the fail-closed refusal (GHSA-vjv9 —
+	// never an ambient fallback). The exchange client keeps the fleet
+	// transport policy with a tight, non-default 30s timeout.
+	if carriedExchange == nil {
+		exchangeClient := &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
+		carriedExchange = buildExchangeRegistry(ctx, exchangeClient, secrets, sm, providerKeyTokens, logger)
+	}
+	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers, carriedExchange)
 
 	// Discovery fetches keep the fetcher's tight timeouts (5s dial/TLS,
 	// 10s response header) instead of the dispatch defaults: a stalled
@@ -348,8 +365,282 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 // cannot be stored securely (e.g., SecureMem not available), the gateway continues
 // with reduced security rather than failing entirely. Operators should ensure
 // secure_memory_required=true in production to enforce secure storage.
-func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider) func(providerName string) ([]byte, bool) {
+// exchangedCredential is one exchanged provider key's runtime state (issue
+// d2e00e40): the exchange spec, the short-lived token (rotation buffer —
+// wiped on rotate, NEVER in SecureMem which seals read-only at boot), the
+// expiry, and the pre-rotation refresh timer.
+type exchangedCredential struct {
+	cfg           config.ProviderKeyExchangeConfig
+	sm            *security.SecureMem  // table-subject keys: subject lives in SecureMem
+	subjectRef    security.SecureToken // SecureMem ref for table-subject keys
+	subjectStatic []byte               // explicit-subject keys: the load-resolved env:/file: value
+	current       []byte               // the short-lived exchanged token
+	expiresAt     time.Time
+	timer         *time.Timer
+}
+
+// subjectCredential resolves the subject credential for one exchange: the
+// SecureMem-resident provider_keys entry for table-subject keys, or the
+// load-resolved explicit reference for explicit-subject keys. It is read
+// per exchange call and never copied into the registry.
+func (ec *exchangedCredential) subjectCredential() ([]byte, bool) {
+	if ec.sm != nil {
+		tok, ok := ec.sm.GetToken(ec.subjectRef)
+		if !ok || len(tok) == 0 {
+			return nil, false
+		}
+		return tok, true
+	}
+	return ec.subjectStatic, true
+}
+
+// exchangeRegistry owns the exchanged-credential runtime (issue d2e00e40):
+// one exchanger per exchanged provider key. The registry's context is its
+// own long-lived context, canceled only at process shutdown — reload
+// carries the registry (the #2723 trap: a per-build context would die on
+// reload and cancel every refresh timer).
+type exchangeRegistry struct {
+	mu      sync.Mutex
+	entries map[string]*exchangedCredential
+	ctx     context.Context
+	cancel  context.CancelFunc
+	client  *http.Client
+	logger  *slog.Logger
+}
+
+func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.Logger) *exchangeRegistry {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	regCtx, cancel := context.WithCancel(ctx)
+	return &exchangeRegistry{
+		entries: make(map[string]*exchangedCredential),
+		ctx:     regCtx,
+		cancel:  cancel,
+		client:  client,
+		logger:  logger,
+	}
+}
+
+// lookup returns a COPY of the current short-lived token for an exchanged
+// key — callers get an immutable snapshot so a concurrent refresh's
+// wipe-on-swap can never race a reader over the handed-out buffer.
+func (r *exchangeRegistry) lookup(name string) ([]byte, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ec, ok := r.entries[name]
+	if !ok {
+		return nil, false
+	}
+	out := make([]byte, len(ec.current))
+	copy(out, ec.current)
+	return out, true
+}
+
+// stopAll cancels the registry context and stops every refresh timer —
+// process shutdown only (reload carries the registry).
+func (r *exchangeRegistry) stopAll() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	for _, ec := range r.entries {
+		if ec.timer != nil {
+			ec.timer.Stop()
+		}
+	}
+	r.mu.Unlock()
+	r.cancel()
+}
+
+// register performs the initial exchange for one key and arms the
+// pre-rotation refresh timer. On failure the key is simply absent from the
+// registry — the key provider lookup falls through to the fail-closed
+// refusal (never an ambient fallback, GHSA-vjv9).
+func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error {
+	subject, ok := ec.subjectCredential()
+	if !ok || len(subject) == 0 {
+		return fmt.Errorf("no subject credential available for exchange")
+	}
+	tok, expiresIn, err := r.exchange(ec.cfg, subject)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	ec.current = tok
+	ec.expiresAt = time.Now().Add(expiresIn)
+	r.entries[name] = ec
+	r.mu.Unlock()
+	r.armRefresh(name, ec)
+	return nil
+}
+
+// exchange performs one RFC-8693 token-exchange request and returns the
+// access token with its lifetime. A non-2xx, non-JSON, tokenless, or
+// expiryless response fails the exchange — the key stays absent (or the
+// previous token stays served), never a failure sentinel.
+func (r *exchangeRegistry) exchange(cfg config.ProviderKeyExchangeConfig, subject []byte) ([]byte, time.Duration, error) {
+	if !strings.HasPrefix(cfg.TokenEndpoint, "https://") {
+		return nil, 0, fmt.Errorf("token endpoint must be https")
+	}
+	grantType := cfg.GrantType
+	if grantType == "" {
+		grantType = "urn:ietf:params:oauth:grant-type:token-exchange"
+	}
+	form := url.Values{}
+	form.Set("grant_type", grantType)
+	form.Set("subject_token", string(subject))
+	form.Set("subject_token_type", "urn:ietf:params:oauth:token-type:access_token")
+	if cfg.Scopes != "" {
+		form.Set("scope", cfg.Scopes)
+	}
+	if cfg.Audience != "" {
+		form.Set("audience", cfg.Audience)
+	}
+	if cfg.RequestedTokenType != "" {
+		form.Set("requested_token_type", cfg.RequestedTokenType)
+	}
+	reqCtx, cancel := context.WithTimeout(r.ctx, 25*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, 0, fmt.Errorf("build exchange request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("token exchange request: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return nil, 0, fmt.Errorf("token exchange response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, 0, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
+	}
+	var payload struct {
+		AccessToken string `json:"access_token"`
+		TokenType   string `json:"token_type"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, 0, fmt.Errorf("token endpoint response is not valid JSON: %w", err)
+	}
+	if payload.AccessToken == "" {
+		return nil, 0, fmt.Errorf("token endpoint returned no access_token")
+	}
+	if payload.ExpiresIn <= 0 {
+		return nil, 0, fmt.Errorf("token endpoint returned no positive expires_in")
+	}
+	return []byte(payload.AccessToken), time.Duration(payload.ExpiresIn) * time.Second, nil
+}
+
+// armRefresh schedules the pre-rotation re-exchange at expires_in −
+// pre_rotation (default 60s; floor 1s). The timer runs on the registry's
+// own long-lived context: reload carries the registry, only stopAll
+// cancels it (the #2723 trap).
+func (r *exchangeRegistry) armRefresh(name string, ec *exchangedCredential) {
+	pre := time.Duration(ec.cfg.PreRotationSeconds) * time.Second
+	if pre == 0 {
+		pre = 60 * time.Second
+	}
+	r.mu.Lock()
+	delay := time.Until(ec.expiresAt) - pre
+	if delay <= 0 {
+		delay = time.Second
+	}
+	ec.timer = time.AfterFunc(delay, func() { r.refresh(name, ec) })
+	r.mu.Unlock()
+}
+
+// refresh re-exchanges one key before expiry: a failure logs and arms a
+// 30s retry while the previously served token stays in place — a failed
+// refresh never blanks the key mid-request. The replaced token buffer is
+// wiped on swap.
+func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	subject, ok := ec.subjectCredential()
+	if !ok || len(subject) == 0 {
+		r.logger.Warn("exchanged token refresh has no subject credential; retrying", "key", name)
+		r.retryRefresh(name, ec)
+		return
+	}
+	tok, expiresIn, err := r.exchange(ec.cfg, subject)
+	if err != nil {
+		r.logger.Warn("exchanged token refresh failed; retrying", "key", name, "err", err)
+		r.retryRefresh(name, ec)
+		return
+	}
+	r.mu.Lock()
+	old := ec.current
+	ec.current = tok
+	ec.expiresAt = time.Now().Add(expiresIn)
+	r.mu.Unlock()
+	for i := range old {
+		old[i] = 0
+	}
+	r.armRefresh(name, ec)
+}
+
+// retryRefresh arms a bounded backoff re-attempt on the registry context.
+func (r *exchangeRegistry) retryRefresh(name string, ec *exchangedCredential) {
+	r.mu.Lock()
+	ec.timer = time.AfterFunc(30*time.Second, func() { r.refresh(name, ec) })
+	r.mu.Unlock()
+}
+
+// buildExchangeRegistry constructs the exchanged-credential registry for a
+// first boot (issue d2e00e40): one initial exchange per configured key,
+// pre-rotation refresh timers armed on the registry's own long-lived
+// context. A key whose subject or initial exchange fails is logged and left
+// ABSENT — the key provider lookup then falls through to the fail-closed
+// refusal, never an ambient fallback. Returns nil when nothing is
+// configured.
+func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, logger *slog.Logger) *exchangeRegistry {
+	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	reg := newExchangeRegistry(ctx, client, logger)
+	for name, xc := range secrets.ProviderKeyExchange {
+		ec := &exchangedCredential{cfg: xc}
+		if xc.Subject != "" {
+			resolved := secrets.ProviderKeyExchangeSubjects[name]
+			if resolved == "" {
+				logger.Warn("exchanged credential has an unresolvable explicit subject, refusing dispatch for this key (fail-closed)", "key", name)
+				continue
+			}
+			ec.subjectStatic = []byte(resolved)
+		} else if ref, ok := providerKeyTokens[name]; ok && sm != nil {
+			ec.sm, ec.subjectRef = sm, ref
+		} else {
+			logger.Warn("exchanged credential has no provider_keys subject entry, refusing dispatch for this key (fail-closed)", "key", name)
+			continue
+		}
+		if err := reg.register(name, ec); err != nil {
+			logger.Warn("initial token exchange failed, refusing dispatch for this key (fail-closed)", "key", name, "err", err)
+			continue
+		}
+	}
+	return reg
+}
+
+func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider, registry *exchangeRegistry) func(providerName string) ([]byte, bool) {
 	return func(providerName string) ([]byte, bool) {
+		if registry != nil {
+			if tok, ok := registry.lookup(providerName); ok {
+				return tok, true
+			}
+		}
 		if sm != nil && providerKeyTokens != nil {
 			if ref, ok := providerKeyTokens[providerName]; ok {
 				return sm.GetToken(ref)
@@ -1456,6 +1747,9 @@ func (g *NenyaGateway) Close() {
 		_ = client.Close()
 		g.Logger.Debug("MCP client closed", "server", name)
 	}
+	// Exchanged credentials (issue d2e00e40): stop the refresh timers with
+	// the process — reload carries the registry, only Close kills it.
+	g.exchangeReg.stopAll()
 	if g.SecureMem != nil {
 		g.SecureMem.Destroy()
 		g.ProviderKeyTokens = nil
@@ -1500,7 +1794,7 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// AUD-17: build against the CARRIED metrics so the new ResponseCache and
 	// MCP transports report into the process-wide instance instead of an
 	// orphaned one (the field assignment below then matches what they hold).
-	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics)
+	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeReg)
 
 	newGW.Stats = g.Stats
 	newGW.Metrics = g.Metrics
@@ -2337,6 +2631,11 @@ func (g *NenyaGateway) AgentHasMCPServer(agentName, serverName string) bool {
 }
 
 func (g *NenyaGateway) GetProviderAPIKey(providerName string) ([]byte, bool) {
+	// Exchanged credentials shadow the static table (issue d2e00e40): the
+	// injected value is always the short-lived token, never the subject.
+	if tok, ok := g.exchangeReg.lookup(providerName); ok {
+		return tok, true
+	}
 	if g.SecureMem != nil {
 		g.tokMu.RLock()
 		ref, ok := g.ProviderKeyTokens[providerName]
@@ -2467,6 +2766,12 @@ func (g *NenyaGateway) selectPreferredAccountKey(ctx context.Context, providerNa
 // Returns the key, the selected account name (empty if not using multi-account), and
 // whether a key was found.
 func (g *NenyaGateway) GetProviderAPIKeyForModel(ctx context.Context, providerName, model string) ([]byte, string, bool) {
+	// Exchanged credentials shadow account selection too (issue d2e00e40):
+	// the injected value is the short-lived token; accounts hold only the
+	// subject credential, which must never be injected directly.
+	if tok, ok := g.exchangeReg.lookup(providerName); ok {
+		return tok, "", true
+	}
 	if g.AccountManager != nil {
 		if key, accountID, ok := g.selectAccountKey(ctx, providerName, model); ok {
 			return key, accountID, true
