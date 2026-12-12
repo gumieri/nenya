@@ -194,12 +194,19 @@ type retryLoop struct {
 	// sticky_provider failover gate (NENYA-18); reset before each dispatch.
 	lastFailReason failReason
 	// chargedThisSweep records that at least one CHARGED-class failure
-	// (5xx / dispatch / stream-head transport — real provider faults)
-	// happened during this sweep (d130a9c1 / NENYA-433):
-	// stickyAllowsFailover's lenient case consults it so a mid-sweep
-	// charge passes the gate on real health state instead of the
-	// build-time Cooling snapshot. Set beside each charged reason
-	// assignment; never reset — one retryLoop per request is one sweep.
+	// (5xx / dispatch round-trip / stream-head transport / charged empty
+	// body — real provider faults) happened during this sweep
+	// (d130a9c1 / NENYA-433): stickyAllowsFailover's lenient case
+	// consults it so a mid-sweep charge passes the gate on real health
+	// state instead of the build-time Cooling snapshot. Guard skips and
+	// build errors never reach the provider and must NOT set it (the
+	// dispatch path discriminates via the action's UpstreamAttempted).
+	// Every charged Dispatch/Stream site co-sets it today, so at
+	// reachable points the gate currently simplifies to allowed — the
+	// flag's contract value is the charged-only invariant plus any
+	// FUTURE uncharged Dispatch/Stream site, which must keep the gate
+	// closed. Set beside each charged reason assignment; never reset —
+	// one retryLoop per request is one sweep.
 	chargedThisSweep bool
 	// keyBudgetCharged ensures the per-key daily token budget is charged
 	// once per request, not per failover attempt (NENYA-20).
@@ -354,7 +361,14 @@ func (rl *retryLoop) handleResumeAction(action upstreamAction) actionOutcome {
 		return actionOutcome{handled: true}
 	}
 	rl.lastFailReason = failReasonDispatch
-	rl.chargedThisSweep = true // a network failure charges via recordNetworkError
+	if action.UpstreamAttempted {
+		// A real dispatch round-trip failed at the network layer and
+		// charged via recordNetworkError. Guard skips (rate_limit,
+		// budgets, max_cost, breaker-open) and build errors never reach
+		// the provider and record NO charge — they must not widen the
+		// charged-sweep gate (review round 1, finding 1).
+		rl.chargedThisSweep = true
+	}
 	if action.SkipReason == "provider_budget" {
 		rl.providerBudgetSkipped = true
 	}
@@ -476,6 +490,7 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 		// sweep leaves it false) and the sweep stays blocked (observed:
 		// reason=6, sticky blocks, exhausted 503).
 		rl.lastFailReason = failReason5xx
+		rl.chargedThisSweep = true // a charged non-streaming empty body is a provider fault
 		rl.ctxLogger.Warn("empty non-streaming response from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
 		return actionOutcome{retryable: true}

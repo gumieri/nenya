@@ -4,13 +4,13 @@ package proxy
 // must not block a lenient sticky failover — the failure happened
 // during THIS sweep, so real health state (the healthy sibling) must
 // win over the build-time Cooling snapshot. Pre-fix the sweep blocked
-// and the client got the exhausted 503 despite the sibling.
+// and the client got the exhausted 503 despite the sibling. The flag's
+// charged-only invariant (uncharged guard skips never widen the gate)
+// is pinned by TestChargedFlagDiscriminatesSkipsFromDispatches
+// (review round 1, finding 1).
 
 import (
-	"context"
-	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,49 +18,16 @@ import (
 	"testing"
 
 	"github.com/nenya/config"
-	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/testutil"
 )
 
-// newLenientStickyStreamProxy is newChargingStreamProxy with the
-// agent's sticky_provider pinned to lenient (the d130a9c1 fixture):
-// fallback strategy, breaker opens on ONE charged failure.
+// newLenientStickyStreamProxy delegates to the shared charging fixture
+// with sticky_provider=lenient (review round 1: the duplicated builder
+// is gone — one fixture, no config drift).
 func newLenientStickyStreamProxy(t *testing.T, urls []string) *Proxy {
 	t.Helper()
-	cfg := testutil.MinimalConfig()
-	cfg.Server.MaxBodyBytes = 10 << 20
-	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
-	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
-	cfg.Bouncer.Enabled = config.PtrTo(false)
-	providers := map[string]config.ProviderConfig{}
-	models := []config.AgentModel{}
-	for i, u := range urls {
-		name := fmt.Sprintf("test-provider-%d", i)
-		providers[name] = config.ProviderConfig{URL: u + "/v1/chat/completions", AuthStyle: "none"}
-		models = append(models, config.AgentModel{Provider: name, Model: "test-model"})
-	}
-	cfg.Providers = providers
-	cfg.Agents = map[string]config.AgentConfig{
-		"test-agent": {
-			Strategy:         "fallback",
-			FailureThreshold: 1, // one charged failure opens the breaker
-			StickyProvider:   "lenient",
-			Models:           models,
-		},
-	}
-	secrets := &config.SecretsConfig{
-		ClientToken:  chargingToken,
-		ProviderKeys: map[string]string{},
-		ApiKeys: map[string]config.ApiKey{
-			"key-a": {Name: "key-a", Token: chargingToken, Roles: []string{"user"}, Enabled: true},
-		},
-	}
-	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	t.Cleanup(func() { _ = gw.Shutdown(context.Background()) })
-	p := &Proxy{}
-	p.StoreGateway(gw)
-	return p
+	return newChargingStreamProxy(t, urls, false, false, "lenient")
 }
 
 // TestLenientStickyFailsOverAfterChargedTransportError pins the
@@ -101,6 +68,27 @@ func TestLenientStickyFailsOverAfterChargedTransportError(t *testing.T) {
 	testutil.AssertResponseStatusCode(t, rec2, http.StatusOK)
 	if badCalls.Load() != 1 || cleanCalls.Load() != 2 {
 		t.Fatalf("the charged target must be benched (bad=%d clean=%d)", badCalls.Load(), cleanCalls.Load())
+	}
+}
+
+// TestChargedFlagDiscriminatesSkipsFromDispatches pins the flag's
+// charged-only invariant (review round 1, finding 1): guard skips and
+// build errors never reach the provider and record NO circuit charge —
+// they must NOT widen the charged-sweep gate; only a real dispatch
+// round-trip failure (charged via recordNetworkError) may.
+func TestChargedFlagDiscriminatesSkipsFromDispatches(t *testing.T) {
+	rl := &retryLoop{opts: forwardOptions{Agent: config.AgentConfig{StickyProvider: "lenient"}}}
+	rl.handleResumeAction(upstreamAction{Kind: actionContinue, SkipReason: "rate_limit"})
+	if rl.chargedThisSweep {
+		t.Fatal("an uncharged guard skip must not set chargedThisSweep")
+	}
+	rl.handleResumeAction(upstreamAction{Kind: actionContinue, SkipReason: "max_cost"})
+	if rl.chargedThisSweep {
+		t.Fatal("an uncharged cost skip must not set chargedThisSweep")
+	}
+	rl.handleResumeAction(upstreamAction{Kind: actionContinue, Release: func() {}, Retryable: true, UpstreamAttempted: true})
+	if !rl.chargedThisSweep {
+		t.Fatal("a real dispatch failure (charged) must set chargedThisSweep")
 	}
 }
 
