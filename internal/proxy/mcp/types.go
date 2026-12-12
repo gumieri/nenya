@@ -125,9 +125,13 @@ type HTTPError struct {
 	Kind    infra.ErrorKind
 	// RetryAfterSeconds, when > 0, surfaces the earliest model-lock
 	// expiry as a machine-readable retry horizon on bench-driven
-	// rejections (NENYA-398): seconds until the horizon. RecoverAt is
-	// the same horizon as an absolute instant (zero when none exists —
-	// callers must not invent a horizon).
+	// rejections (NENYA-398): a ceil-derived lower bound in seconds —
+	// at least N seconds, never 0 — counted to the same rounded instant
+	// as RecoverAt. The horizon is the resilience classifier's backoff
+	// ladder, extended (monotonic) with upstream-declared windows at
+	// bench time. RecoverAt is that horizon rounded UP to the whole
+	// second (zero when none exists — callers must not invent a
+	// horizon).
 	RetryAfterSeconds int
 	RecoverAt         time.Time
 }

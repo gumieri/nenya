@@ -785,6 +785,25 @@ func (cb *CircuitBreaker) GetModelLockUntil(model string) time.Time {
 	return until
 }
 
+// ExtendModelLock extends the key's model lock to cover at least until
+// (monotonic — never shortens an active lock, NENYA-41 semantics). It
+// carries upstream-declared windows (Retry-After / quota-reset fields,
+// merged by the proxy's derive429Cooldown) into the model-lock namespace
+// so bench-driven rejections surface the upstream budget (NENYA-398):
+// the resilience classifier writes the backoff ladder here, the proxy
+// extends it with the upstream-derived cooldown at bench time. No-op on
+// an empty key or zero instant.
+func (cb *CircuitBreaker) ExtendModelLock(key string, until time.Time) {
+	if key == "" || until.IsZero() {
+		return
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if until.After(cb.modelLocks[key]) {
+		cb.modelLocks[key] = until
+	}
+}
+
 // UnlockModel immediately unlocks a model, clearing its cooldown and backoff.
 // Used for manual intervention when a model has recovered before its scheduled expiry.
 func (cb *CircuitBreaker) UnlockModel(model string) {

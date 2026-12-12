@@ -889,6 +889,19 @@ func (a *AgentState) RecordFailure(target UpstreamTarget, cooldownDuration time.
 	a.CB.RecordFailure(target.CoolKey, cooldownDuration)
 }
 
+// ExtendModelLock extends a target's model lock to cover at least until
+// (NENYA-398): upstream-declared windows flow into the model-lock
+// namespace at bench time so bench-driven rejections surface the
+// upstream budget. Monotonic inside the breaker; BYOK targets and
+// empty CoolKeys stand down (NENYA-195) — a caller-funded request's
+// benching never writes shared-account state.
+func (a *AgentState) ExtendModelLock(target UpstreamTarget, until time.Time) {
+	if target.CoolKey == "" || target.BYOK {
+		return
+	}
+	a.CB.ExtendModelLock(target.CoolKey, until)
+}
+
 // RecordFailureWithStatus records a failure with HTTP status and body for
 // error-semantic classification. Returns the CooldownDecision for observability.
 func (a *AgentState) RecordFailureWithStatus(target UpstreamTarget, status int, body string) resilience.CooldownDecision {

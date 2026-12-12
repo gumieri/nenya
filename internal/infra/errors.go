@@ -96,10 +96,14 @@ type ErrorBody struct {
 	Code    string `json:"code,omitempty"`
 	Param   string `json:"param,omitempty"`
 	// RetryAfterSeconds, when > 0, surfaces the earliest recovery
-	// horizon for a bench-driven rejection (NENYA-398): seconds until
-	// the model lock or derived cooldown expires. RecoverAt is the
-	// same horizon as an RFC3339 absolute instant (empty when none —
-	// rejections without a known horizon carry neither field).
+	// horizon for a bench-driven rejection (NENYA-398): a ceil-derived
+	// lower bound in seconds — at least N, never 0 — counted to the
+	// same rounded instant as RecoverAt. The horizon is the resilience
+	// classifier's backoff ladder, extended (monotonic) with
+	// upstream-declared windows (Retry-After / quota-reset) at bench
+	// time. RecoverAt is that horizon as an RFC3339 instant rounded UP
+	// to the whole second (empty when none — rejections without a
+	// known horizon carry neither field).
 	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
 	RecoverAt         string `json:"recover_at,omitempty"`
 }

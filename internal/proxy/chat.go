@@ -965,39 +965,64 @@ func getAgentCooldown(agent config.AgentConfig) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// earliestModelLockExpiry returns the earliest non-zero model-lock expiry
+// earliestModelLockExpiry returns the earliest LIVE model-lock expiry
 // across the agent's configured targets (NENYA-398): the bench horizon a
-// rejection may surface as a machine-readable retry hint. Zero when nothing
-// is locked — callers must not invent a horizon.
+// rejection may surface as a machine-readable retry hint. Expired entries
+// are gated here — GetModelLockUntil returns stored instants without a
+// liveness check, and a stale horizon must never surface. Zero when
+// nothing is locked — callers must not invent a horizon.
 func earliestModelLockExpiry(gw *gateway.NenyaGateway, agentName string, agent config.AgentConfig) time.Time {
 	var earliest time.Time
 	for _, m := range agent.Models {
 		until := gw.AgentState.CB.GetModelLockUntil(routing.CoolKeyFor(agentName, m.Provider, m.Model))
-		if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+		if until.After(time.Now()) && (earliest.IsZero() || until.Before(earliest)) {
 			earliest = until
 		}
 	}
 	return earliest
 }
 
-func handleEmptyAgentTargets(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) ([]routing.UpstreamTarget, string, time.Duration, int, *httpError) {
-	if len(agent.Models) > 0 {
+// benchExclusionError renders the all-models-excluded 413. Two causes land
+// here: a bare context-fit exclusion (no model lock — no horizon, nothing
+// invented) and a bench-driven exclusion (NENYA-398: the classifier's
+// backoff ladder, extended with upstream-declared windows at bench time —
+// the rejection carries the earliest live lock horizon so a transient bench
+// is machine-distinguishable from a context-fit exclusion). Both horizon
+// fields derive from ONE ceil-to-the-second instant so they can never
+// contradict each other (retry_after_seconds counts to the same rounded
+// instant, minimum 1). The 413 status/kind contract is unchanged.
+func benchExclusionError(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) *httpError {
+	hint := earliestModelLockExpiry(gw, req.ModelName, agent)
+	if hint.IsZero() {
 		gw.Logger.Warn("all models excluded by max_context",
 			"agent", req.ModelName, "tokens", req.TokenCount)
-		herr := &httpError{
+		return &httpError{
 			Code:    http.StatusRequestEntityTooLarge,
 			Message: "Request too large for all configured models in this agent",
 			Kind:    infra.ErrorKindPayloadTooLarge,
 		}
-		// NENYA-398: a model lock also excludes targets into this branch
-		// — when a lock exists the rejection carries the earliest bench
-		// horizon so a transient bench is machine-distinguishable from a
-		// context-fit exclusion. Status/kind contract unchanged.
-		if hint := earliestModelLockExpiry(gw, req.ModelName, agent); !hint.IsZero() {
-			herr.RetryAfterSeconds = int(time.Until(hint).Seconds()) + 1
-			herr.RecoverAt = hint
-		}
-		return nil, "", 0, 0, herr
+	}
+	// NENYA-398: the exclusion is bench-driven — do not blame context
+	// size in the ops log.
+	gw.Logger.Warn("all models excluded by model lock (bench)",
+		"agent", req.ModelName, "tokens", req.TokenCount,
+		"recover_at", hint.UTC().Format(time.RFC3339))
+	hintCeil := hint.Truncate(time.Second)
+	if hintCeil.Before(hint) {
+		hintCeil = hintCeil.Add(time.Second)
+	}
+	return &httpError{
+		Code:              http.StatusRequestEntityTooLarge,
+		Message:           "Request too large for all configured models in this agent",
+		Kind:              infra.ErrorKindPayloadTooLarge,
+		RecoverAt:         hintCeil,
+		RetryAfterSeconds: int(time.Until(hintCeil).Seconds()) + 1,
+	}
+}
+
+func handleEmptyAgentTargets(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) ([]routing.UpstreamTarget, string, time.Duration, int, *httpError) {
+	if len(agent.Models) > 0 {
+		return nil, "", 0, 0, benchExclusionError(req, gw, agent)
 	}
 	gw.Logger.Error("agent has no models configured", "agent", req.ModelName)
 	// NENYA-199: the client named an agent that cannot serve any request.
