@@ -1287,6 +1287,17 @@ type ServerConfig struct {
 	// nil = the 60s default; an explicit 0 disables (the server-wide
 	// WriteTimeout stays 0). Capped at 86400.
 	StreamStallTimeoutSeconds *int `json:"stream_stall_timeout_seconds"`
+	// StreamKeepaliveIntervalSeconds enables the client-facing SSE
+	// keepalive: when set (> 0), the gateway emits an SSE comment line
+	// (": keepalive") on the response stream at this interval during
+	// upstream silence BEFORE the first effective output, so intermediaries
+	// with idle timeouts do not cut the connection. 0/absent = off (the
+	// stream is byte-identical to the pre-feature wire). Emission stops at
+	// the first effective output; a keepalive write re-arms the per-write
+	// client deadline deliberately, so client_stalled then means the client
+	// cannot receive even keepalives, while upstream silence stays bounded
+	// by the stall reader's own timer. Negative is rejected at load.
+	StreamKeepaliveIntervalSeconds *int `json:"stream_keepalive_interval_seconds,omitempty"`
 }
 
 // wasSet returns true if v is non-nil (field was explicitly set by user).

@@ -474,6 +474,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 	var stallR *stallReader
 	if timeout := resolveStreamIdleTimeout(gw, target.Provider); timeout > 0 {
 		stallR = newStallReader(r.Context(), action.Resp.Body, timeout, gw.Config.Governance.EffectiveThinkingStreamIdleTimeout())
+		stallR.SetKeepaliveInterval(resolveStreamKeepaliveInterval(gw))
 	}
 
 	if res := p.probeStreamHead(gw, action, target, cooldownDuration, opts, stallR); res != nil {
@@ -693,6 +694,19 @@ func resolveStreamStallTimeout(gw *gateway.NenyaGateway) time.Duration {
 	return 0
 }
 
+// resolveStreamKeepaliveInterval resolves the client-facing SSE keepalive
+// interval (issue 9ded4c57): nil/<=0 = off — no keepalive frames, the
+// stream is byte-identical to the pre-feature wire.
+func resolveStreamKeepaliveInterval(gw *gateway.NenyaGateway) time.Duration {
+	if gw == nil {
+		return 0
+	}
+	if v := gw.Config.Server.StreamKeepaliveIntervalSeconds; v != nil && *v > 0 {
+		return time.Duration(*v) * time.Second
+	}
+	return 0
+}
+
 func resolveStreamIdleTimeout(gw *gateway.NenyaGateway, providerName string) time.Duration {
 	timeout := gw.Config.Governance.EffectiveStreamIdleTimeout()
 	if provider, ok := gw.Providers[providerName]; ok && provider.StreamIdleTimeoutSeconds > 0 {
@@ -769,6 +783,7 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 		if timeout > 0 {
 			thinkingTimeout := gw.Config.Governance.EffectiveThinkingStreamIdleTimeout()
 			stallR = newStallReader(o.ctx, o.action.Resp.Body, timeout, thinkingTimeout)
+			stallR.SetKeepaliveInterval(resolveStreamKeepaliveInterval(gw))
 			bodyReader = stallR
 		}
 	} else if _, wrapped := o.action.Resp.Body.(*prefixedReadCloser); wrapped {
@@ -921,6 +936,12 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 	signal := o.slowCall
 	tracker := gw.LatencyTracker
 	r.SetOnFirstEffectiveOutput(func() {
+		// The first effective output passed: the client-facing SSE
+		// keepalive's "before first token" scope is over — stop emitting
+		// on later upstream gaps (issue 9ded4c57).
+		if o.reuse != nil {
+			o.reuse.SetKeepaliveEnabled(false)
+		}
 		elapsed := time.Since(start)
 		signal.observe(elapsed)
 		if tracker == nil {

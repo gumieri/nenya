@@ -168,6 +168,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateUpstreamTimeoutSeconds(cfg.Governance.UpstreamTimeoutSeconds)...)
 	errors = append(errors, validateReasoningHeaderWaitSeconds(cfg.Governance.ReasoningHeaderWaitSeconds)...)
 	errors = append(errors, validateStreamStallTimeoutSeconds(cfg.Server.StreamStallTimeoutSeconds)...)
+	errors = append(errors, validateStreamKeepaliveIntervalSeconds(cfg.Server.StreamKeepaliveIntervalSeconds)...)
 	errors = append(errors, validateStreamIdleTimeoutSeconds(cfg.Governance.StreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateThinkingStreamIdleTimeoutSeconds(cfg.Governance.ThinkingStreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateBootstrapBufferBytes(cfg.Governance.StreamBootstrapBufferBytes)...)
@@ -1918,6 +1919,18 @@ func validateStreamStallTimeoutSeconds(v *int) []string {
 	}
 	if *v > 86400 {
 		return []string{fmt.Sprintf("server.stream_stall_timeout_seconds exceeds maximum allowed value (86400 seconds / 24 hours), got %d", *v)}
+	}
+	return nil
+}
+
+// validateStreamKeepaliveIntervalSeconds pins the client-facing SSE
+// keepalive knob (issue 9ded4c57): nil/0 = off, negative rejected.
+func validateStreamKeepaliveIntervalSeconds(v *int) []string {
+	if v == nil {
+		return nil
+	}
+	if *v < 0 {
+		return []string{fmt.Sprintf("server.stream_keepalive_interval_seconds must be non-negative (set to 0 to disable the keepalive), got %d", *v)}
 	}
 	return nil
 }

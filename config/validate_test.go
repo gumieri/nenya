@@ -1351,3 +1351,20 @@ func TestValidateMCPToolStabilityTTL(t *testing.T) {
 		t.Errorf("stability TTL with selection off should be invalid, got: %v", errs)
 	}
 }
+
+// TestValidateStreamKeepaliveIntervalSeconds pins the client-facing SSE
+// keepalive knob: nil/0 = off, negative rejected (issue 9ded4c57).
+func TestValidateStreamKeepaliveIntervalSeconds(t *testing.T) {
+	if errs := validateStreamKeepaliveIntervalSeconds(nil); len(errs) != 0 {
+		t.Errorf("nil (off) got errors: %v", errs)
+	}
+	zero := 0
+	if errs := validateStreamKeepaliveIntervalSeconds(&zero); len(errs) != 0 {
+		t.Errorf("explicit 0 got errors: %v", errs)
+	}
+	neg := -1
+	errs := validateStreamKeepaliveIntervalSeconds(&neg)
+	if len(errs) != 1 || !strings.Contains(errs[0], "stream_keepalive_interval_seconds") {
+		t.Errorf("negative keepalive interval should be invalid, got: %v", errs)
+	}
+}

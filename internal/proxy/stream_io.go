@@ -90,6 +90,21 @@ type stallReader struct {
 	// by the background reader so it is returned only after buffered bytes have
 	// been drained, never deadlocking or dropping the stream tail.
 	pendingErr error
+	// keepaliveC ticks at the client-keepalive interval when the client-
+	// facing SSE keepalive is enabled (SetKeepaliveInterval): Read surfaces
+	// one errKeepaliveDue per tick so the copy loop can emit a liveness
+	// frame between upstream bytes. The ticker goroutine terminates on
+	// keepaliveStop (Close/DrainBuffered) or request-context cancellation.
+	keepaliveC        <-chan time.Time
+	keepaliveTicker   *time.Ticker
+	keepaliveStop     chan struct{}
+	keepaliveStopOnce sync.Once
+	keepaliveOnce     sync.Once
+	// keepaliveOn gates the tick→frame conversion: armed by
+	// SetKeepaliveInterval, cleared at the first effective output via the
+	// TTFT hook chain (SetKeepaliveEnabled) — emission stops at the first
+	// token.
+	keepaliveOn atomic.Bool
 }
 
 // activeTimeout returns the appropriate timeout based on the current thinking state.
@@ -117,6 +132,49 @@ func (sr *stallReader) SetThinkingActive(active bool) {
 		sr.timer.Reset(sr.activeTimeout())
 	}
 	sr.mu.Unlock()
+}
+
+// SetKeepaliveInterval enables the client-facing SSE keepalive tick
+// (issue 9ded4c57): once per interval, Read surfaces errKeepaliveDue so the
+// copy loop can emit a liveness frame between upstream bytes. Idempotent
+// and no-op for d <= 0 (the knob is off). The ticker goroutine terminates
+// on keepaliveStop (Close/DrainBuffered) or request-context cancellation.
+func (sr *stallReader) SetKeepaliveInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	sr.keepaliveOnce.Do(func() {
+		sr.keepaliveOn.Store(true)
+		stop := make(chan struct{})
+		ticker := time.NewTicker(d)
+		sr.keepaliveStop = stop
+		sr.keepaliveTicker = ticker
+		sr.keepaliveC = ticker.C
+		go func() {
+			select {
+			case <-stop:
+			case <-sr.ctx.Done():
+			}
+			ticker.Stop()
+		}()
+	})
+}
+
+// SetKeepaliveEnabled clears the tick→frame gate (the first effective
+// output passed — the keepalive's "before first token" scope); later ticks
+// fall back into Read's select and wait for real events.
+func (sr *stallReader) SetKeepaliveEnabled(enabled bool) {
+	sr.keepaliveOn.Store(enabled)
+}
+
+// stopKeepalive tears the keepalive ticker down; idempotent and safe before
+// SetKeepaliveInterval (nil stop channel).
+func (sr *stallReader) stopKeepalive() {
+	sr.keepaliveStopOnce.Do(func() {
+		if sr.keepaliveStop != nil {
+			close(sr.keepaliveStop)
+		}
+	})
 }
 
 // newStallReader creates a stallReader that reads from src with the given
@@ -149,6 +207,7 @@ func newStallReader(ctx context.Context, src io.Reader, timeout, thinkingTimeout
 // Read blocked waiting on data wakes promptly. The srcCloser.Close() error is
 // returned (first call wins).
 func (sr *stallReader) Close() error {
+	sr.stopKeepalive()
 	sr.srcOnce.Do(func() {
 		if sr.srcCloser != nil {
 			sr.srcErr = sr.srcCloser.Close()
@@ -173,6 +232,7 @@ func (sr *stallReader) Close() error {
 // imminent; a short bounded receive after the non-blocking sweep catches it and
 // returns its pooled buffer instead of stranding it.
 func (sr *stallReader) DrainBuffered() {
+	sr.stopKeepalive()
 	sr.mu.Lock()
 	sr.remainBuf = nil
 	sr.remainPos = 0
@@ -266,16 +326,38 @@ func (sr *stallReader) Read(p []byte) (int, error) {
 	}
 	sr.mu.Unlock()
 
-	select {
-	case <-sr.stallCh:
-		return 0, errStreamStalled
-	case <-sr.ctx.Done():
-		// Request teardown (client disconnect, server shutdown) must
-		// interrupt a blocked read immediately: leaving it parked lets
-		// upstream inference (and billing) run on for a dead client.
-		return 0, sr.ctx.Err()
-	case rr := <-sr.ch:
-		return sr.serveResult(p, rr)
+	for {
+		select {
+		case <-sr.stallCh:
+			return 0, errStreamStalled
+		case <-sr.keepaliveC:
+			// nil channel when the keepalive is disabled: this case never
+			// fires (receive-from-nil blocks forever, so the select ignores
+			// it — the idiomatic off-path). When enabled, the tick returns
+			// the SSE comment frame AS DATA (progress-guaranteed — never a
+			// (0, nil) and never a sentinel the layers above could
+			// misinterpret — the round-1 leak: a sentinel through the
+			// transforming reader's scanner terminalized it and hot-spun
+			// copyStream into an unbounded client buffer): the frame flows
+			// through the scanner as an ordinary SSE comment, which the
+			// transformer passes verbatim to the client. A disabled tick
+			// (first effective output already passed) falls back into the
+			// select and keeps waiting for real events. The tick does NOT
+			// reset the stall timer: that clock keeps bounding upstream
+			// silence.
+			if sr.keepaliveOn.Load() {
+				n := copy(p, keepaliveFrame)
+				return n, nil
+			}
+			continue
+		case <-sr.ctx.Done():
+			// Request teardown (client disconnect, server shutdown) must
+			// interrupt a blocked read immediately: leaving it parked lets
+			// upstream inference (and billing) run on for a dead client.
+			return 0, sr.ctx.Err()
+		case rr := <-sr.ch:
+			return sr.serveResult(p, rr)
+		}
 	}
 }
 
@@ -470,6 +552,21 @@ func (t *sseTeeWriter) Write(p []byte) (int, error) {
 // violating the io.Reader contract with repeated (0, nil) reads is cut off
 // after maxConsecutiveZeroReads iterations (NENYA-332: the loop previously
 // busy-spun on such a reader, bounded only by ctx cancellation).
+// keepaliveFrame is the client-facing SSE keepalive: a comment line, which
+// every SSE parser ignores (no chunk semantics, no content). It is INJECTED
+// AS READ DATA by the stall reader's tick (round-1 leak fix): the bytes flow
+// through the transforming reader's scanner as an ordinary comment line —
+// the transformer already classifies keepalive comments and passes them
+// verbatim (transformSSEData → notifySSEObserver "keepalive") — so the
+// scanner never sees a non-data source error and the (0, nil) no-progress
+// contract is never tested. The first v1 of this feature surfaced the tick
+// as a sentinel ERROR through the scanner, which terminalized the
+// transforming reader and hot-spun copyStream into an unbounded
+// ResponseRecorder — the deterministic proxy.test OOM of 2026-12-12.
+var keepaliveFrame = []byte(": keepalive\n\n")
+
+// copyStream copies src to dst until EOF, classifying read/write failures
+// into the stream error sentinels.
 func copyStream(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) (int64, error) {
 	if len(buf) == 0 {
 		buf = make([]byte, streamBufferSize)
