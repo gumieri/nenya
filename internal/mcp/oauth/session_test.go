@@ -345,6 +345,73 @@ func TestEnsureAuthorizedIsNonInteractive(t *testing.T) {
 	}
 }
 
+// TestAuthorizeSingleFlightPerServer pins the process-wide grant
+// single-flight (review round 2, finding 1): a second session over the
+// SAME server URL — a new gateway generation re-arming the same server —
+// cannot run a second concurrent grant; it fails fast with
+// ErrGrantPending, and once the sibling grant settles, its own Authorize
+// store-hits (no second consent, no second DCR).
+func TestAuthorizeSingleFlightPerServer(t *testing.T) {
+	as := newTestAuthServer(t)
+	t.Setenv("NENYA_TEST_SEAL_KEY", strings.Repeat("s", 32))
+	key, err := ResolveSealKey(context.Background(), "env:NENYA_TEST_SEAL_KEY")
+	if err != nil {
+		t.Fatalf("seal key: %v", err)
+	}
+	store, err := OpenSealedTokenStore(filepath.Join(t.TempDir(), "tokens.enc"), key)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	mk := func() *Session {
+		sess, serr := NewSession(SessionConfig{
+			ServerURL:      as.ts.URL + "/mcp",
+			RedirectURI:    "http://127.0.0.1:0/callback",
+			Store:          store,
+			HTTPClient:     as.ts.Client(),
+			Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+			OnAuthorizeURL: func(string) {},
+		})
+		if serr != nil {
+			t.Fatalf("session: %v", serr)
+		}
+		return sess
+	}
+	sessA, sessB := mk(), mk()
+
+	urlCh := make(chan string, 1)
+	sessA.cfg.OnAuthorizeURL = func(u string) { urlCh <- u }
+	errCh := make(chan error, 1)
+	go func() { errCh <- sessA.Authorize(context.Background()) }()
+	var authorizeURL string
+	select {
+	case authorizeURL = <-urlCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no authorize URL surfaced")
+	}
+
+	// The grant is IN FLIGHT (the operator has not visited): a second
+	// session over the same server URL must be refused, not re-granted.
+	if err := sessB.Authorize(context.Background()); !errors.Is(err, ErrGrantPending) {
+		t.Fatalf("a concurrent grant for the same server must fail with ErrGrantPending, got %v", err)
+	}
+
+	playOperator(t, authorizeURL)
+	if err := <-errCh; err != nil {
+		t.Fatalf("sibling grant: %v", err)
+	}
+	// The second session needs no consent of its own: the store fast path
+	// sees the sibling's tokens, and the AS saw exactly ONE registration.
+	if err := sessB.Authorize(context.Background()); err != nil {
+		t.Fatalf("post-grant Authorize must store-hit: %v", err)
+	}
+	if as.registrationCount() != 1 {
+		t.Fatalf("the sibling must not have re-registered, DCR calls: %d", as.registrationCount())
+	}
+	if b, ok := sessB.Bearer(); !ok || b != "at-pin-123" {
+		t.Fatalf("the second session must serve the granted bearer, got %q ok=%v", b, ok)
+	}
+}
+
 // dcrStubServer is a discovery+registration stub for the retry-class and
 // auth-method pins: /register behaves per the given knobs, everything else
 // 404s (the flow never gets past registration in the 4xx/5xx cases).
@@ -458,12 +525,15 @@ func TestDCRDefinitive4xxNotRetried(t *testing.T) {
 }
 
 // TestDCRHonorsTokenEndpointAuthMethod pins the negotiated-method honor
-// (review round 1, finding 8): the DCR request declares the public-client
-// method; an AS that registers method none while issuing a secret gets an
-// exchange WITHOUT basic auth; an omitted response method defaults to
-// client_secret_basic per RFC 7591 §4 and the issued secret IS presented.
+// (review round 1 finding 8, extended round 2): the DCR request declares
+// the public-client method; an AS that registers method none while issuing
+// a secret gets an exchange WITHOUT basic auth — case- and
+// whitespace-tolerantly; an omitted response method defaults to
+// client_secret_basic per RFC 7591 §4 and the issued secret IS presented;
+// an unsupported negotiated method (client_secret_post) fails the grant
+// EXPLICITLY with no token request at all.
 func TestDCRHonorsTokenEndpointAuthMethod(t *testing.T) {
-	run := func(t *testing.T, respMethod string, wantBasic bool) {
+	run := func(t *testing.T, respMethod string, wantBasic bool, wantErr string) {
 		resp := map[string]any{
 			"client_id":     "dyn-client-id",
 			"client_secret": "dyn-client-secret",
@@ -476,6 +546,19 @@ func TestDCRHonorsTokenEndpointAuthMethod(t *testing.T) {
 		as.registerResponse = resp
 		as.mu.Unlock()
 		sess, _ := newTestSession(t, as, nil)
+		if wantErr != "" {
+			err := sess.Authorize(context.Background())
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("negotiated %q must fail explicitly naming the method, got %v", respMethod, err)
+			}
+			as.mu.Lock()
+			bodies := as.tokenBodies
+			as.mu.Unlock()
+			if bodies != 0 {
+				t.Fatalf("an unsupported method must fail before any token request, bodies: %d", bodies)
+			}
+			return
+		}
 		runInteractive(t, sess)
 
 		as.mu.Lock()
@@ -492,8 +575,13 @@ func TestDCRHonorsTokenEndpointAuthMethod(t *testing.T) {
 			t.Fatalf("basic auth must carry the registered client_id, got %q", basicUser)
 		}
 	}
-	t.Run("none-strips-the-issued-secret", func(t *testing.T) { run(t, "none", false) })
-	t.Run("omitted-defaults-to-basic", func(t *testing.T) { run(t, "", true) })
+	t.Run("none-strips-the-issued-secret", func(t *testing.T) { run(t, "none", false, "") })
+	t.Run("omitted-defaults-to-basic", func(t *testing.T) { run(t, "", true, "") })
+	t.Run("None-capitalized-normalized", func(t *testing.T) { run(t, "None", false, "") })
+	t.Run("none-padded-normalized", func(t *testing.T) { run(t, "none ", false, "") })
+	t.Run("client_secret_post-fails-explicitly", func(t *testing.T) {
+		run(t, "client_secret_post", false, "unsupported token endpoint auth method")
+	})
 }
 
 // TestNewSessionRejectsNilHTTPClient pins the AGENTS §4 stance (review

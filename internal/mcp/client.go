@@ -166,9 +166,22 @@ func (c *Client) currentTransport() Transport {
 // without an armed session refuses.
 func (c *Client) AuthorizeInteractive(ctx context.Context) error {
 	if c.cfg.OAuth == nil {
-		return fmt.Errorf("oauth is not armed for this client")
+		return errors.New("oauth is not armed for this client")
 	}
 	return c.cfg.OAuth.Authorize(ctx)
+}
+
+// EnsureAuthorized runs the armed session's NON-interactive fast path: a
+// store hit returns nil, a token-less session returns the wrapped
+// oauth.ErrNeedsAuth, a failed store fails explicitly. The out-of-band
+// sibling watcher polls THIS instead of handshaking, so exactly one
+// Initialize runs per client even when generations share a pending grant
+// (review round 2, finding 1). An unarmed client is trivially authorized.
+func (c *Client) EnsureAuthorized(ctx context.Context) error {
+	if c.cfg.OAuth == nil {
+		return nil
+	}
+	return c.cfg.OAuth.EnsureAuthorized(ctx)
 }
 
 func (c *Client) Initialize(ctx context.Context) error {

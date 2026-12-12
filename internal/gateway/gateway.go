@@ -168,11 +168,17 @@ type NenyaGateway struct {
 	// last discovery attempt (NENYA-152): ok | discovering | failed, with the
 	// last error and the time the status was set, surfaced in /statsz so a
 	// dead server is visible without grepping logs.
-	mcpStatusMu    sync.RWMutex
-	mcpStatus      map[string]MCPServerStatusEntry
-	ModelCatalog   *discovery.ModelCatalog
-	HealthRegistry *discovery.HealthRegistry
-	LatencyTracker *infra.LatencyTracker
+	mcpStatusMu sync.RWMutex
+	mcpStatus   map[string]MCPServerStatusEntry
+
+	// mcpGrantMu / mcpGrantCancels track the pending out-of-band OAuth
+	// grants (review round 2, finding 4): Close cancels them so their
+	// loopback listeners die with the gateway instead of outliving it.
+	mcpGrantMu      sync.Mutex
+	mcpGrantCancels []context.CancelFunc
+	ModelCatalog    *discovery.ModelCatalog
+	HealthRegistry  *discovery.HealthRegistry
+	LatencyTracker  *infra.LatencyTracker
 	// CacheState observes per-(model, provider) cache warmth at the usage
 	// sites, so reorder decisions and /statsz can account for cache warmth
 	// (NENYA-190).
@@ -1427,6 +1433,11 @@ func newResponseCache(cfg config.Config, logger *slog.Logger, metrics *infra.Met
 // drain goroutine could be armed on the same instance, so the two paths
 // cannot double-Close in practice — keep it that way when touching either.
 func (g *NenyaGateway) Close() {
+	// Pending out-of-band OAuth grants die first: their loopback
+	// listeners close with the canceled contexts (review round 2,
+	// finding 4), and a grant mid-Initialize loses to the client closed
+	// gate below.
+	g.cancelMCPGrants()
 	if g.ResponseCache != nil {
 		g.ResponseCache.Stop()
 	}
@@ -1957,35 +1968,107 @@ const mcpOAuthArmingFailure = "oauth arming failed (details in the gateway log)"
 // client; the tool registry registers exactly as the boot path would). On
 // failure the server's status records why.
 func (g *NenyaGateway) spawnOAuthInteractiveGrant(name string, client *mcp.Client, logger *slog.Logger) {
+	// The cancel handle is tracked on the gateway: Close cancels pending
+	// grants (their loopback listeners close with them), and pins tear
+	// down leak-free (review round 2, finding 4).
+	actx, cancel := context.WithCancel(context.Background())
+	g.mcpGrantMu.Lock()
+	g.mcpGrantCancels = append(g.mcpGrantCancels, cancel)
+	g.mcpGrantMu.Unlock()
 	go func() {
-		actx, cancel := context.WithTimeout(context.Background(), oauth.AuthorizeWaitTimeout)
 		defer cancel()
-		fail := func(stage string, err error) {
-			logger.Error("MCP OAuth interactive grant failed", "server", name, "stage", stage, "err", err)
-			g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+		bctx, bcancel := context.WithTimeout(actx, oauth.AuthorizeWaitTimeout)
+		defer bcancel()
+		var authErr error
+		if authErr = client.AuthorizeInteractive(bctx); authErr != nil && errors.Is(authErr, oauth.ErrGrantPending) {
+			// Review round 2, finding 1: a reload re-armed this server
+			// while its sibling grant is still pending — do NOT run a
+			// second consent; watch for the sibling's tokens, then
+			// complete this generation without the operator seeing a
+			// second URL.
+			logger.Warn("MCP OAuth grant already in flight for this server; watching for its tokens",
+				"server", name)
+			authErr = g.awaitSiblingGrant(bctx, client)
+		}
+		if authErr != nil {
+			logger.Error("MCP OAuth interactive grant failed", "server", name, "err", authErr)
+			g.SetMCPServerStatus(name, MCPServerStatusFailed, authErr)
 			g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
-		}
-		if err := client.AuthorizeInteractive(actx); err != nil {
-			fail("authorize", err)
 			return
 		}
-		if err := client.Initialize(actx); err != nil {
-			fail("connect", err)
-			return
-		}
-		toolsCtx, toolsCancel := context.WithTimeout(actx, 15*time.Second)
-		tools, err := client.RefreshTools(toolsCtx)
-		toolsCancel()
-		if err != nil {
-			fail("tools/list", err)
-			return
-		}
-		g.MCPToolIndex.Register(name, tools)
-		g.SetMCPServerStatus(name, MCPServerStatusOK, nil)
-		g.Metrics.RecordMCPServerStatus(name, MCPServerStatusOK)
-		logger.Info("MCP server authorized interactively",
-			"server", name, "tools", len(tools))
+		_ = g.completeGrantedClient(name, client, bctx, logger)
 	}()
+}
+
+// awaitSiblingGrant polls the store-backed fast path until the sibling
+// grant's tokens land, then lets completeGrantedClient run the client's
+// SINGLE Initialize: each tick runs EnsureAuthorized — ErrNeedsAuth (no
+// tokens yet) keeps waiting, success ends the wait, anything else fails
+// this generation explicitly. Never a handshake here: a second concurrent
+// stream would race the sibling's responses on shared fixtures and does
+// no useful work before tokens exist.
+func (g *NenyaGateway) awaitSiblingGrant(ctx context.Context, client *mcp.Client) error {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		attemptCtx, acancel := context.WithTimeout(ctx, 15*time.Second)
+		err := client.EnsureAuthorized(attemptCtx)
+		acancel()
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, oauth.ErrNeedsAuth) {
+			return fmt.Errorf("waiting for the sibling grant: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("sibling grant wait: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// completeGrantedClient connects an authorized client and lands its tools:
+// the same tail the boot path runs (Initialize → RefreshTools → registry
+// → status OK). Every failure records status Failed with the reason.
+func (g *NenyaGateway) completeGrantedClient(name string, client *mcp.Client, ctx context.Context, logger *slog.Logger) error {
+	initCtx, icancel := context.WithTimeout(ctx, 15*time.Second)
+	err := client.Initialize(initCtx)
+	icancel()
+	if err == nil {
+		var tools []mcp.Tool
+		toolsCtx, tcancel := context.WithTimeout(ctx, 15*time.Second)
+		tools, err = client.RefreshTools(toolsCtx)
+		tcancel()
+		if err == nil {
+			g.MCPToolIndex.Register(name, tools)
+			g.SetMCPServerStatus(name, MCPServerStatusOK, nil)
+			g.Metrics.RecordMCPServerStatus(name, MCPServerStatusOK)
+			logger.Info("MCP server authorized interactively",
+				"server", name, "tools", len(tools))
+			return nil
+		}
+		err = fmt.Errorf("tools/list: %w", err)
+	} else {
+		err = fmt.Errorf("connect: %w", err)
+	}
+	logger.Error("MCP OAuth grant failed to complete", "server", name, "err", err)
+	g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+	g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+	return err
+}
+
+// cancelMCPGrants cancels every pending out-of-band OAuth grant — their
+// loopback listeners close with them. Called from Close (shutdown); pins
+// use it for leak-free teardown.
+func (g *NenyaGateway) cancelMCPGrants() {
+	g.mcpGrantMu.Lock()
+	cancels := g.mcpGrantCancels
+	g.mcpGrantCancels = nil
+	g.mcpGrantMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
 }
 
 // missingRequiredHeader reports the first declared header that carries no

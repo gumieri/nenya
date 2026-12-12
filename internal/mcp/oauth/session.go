@@ -37,6 +37,40 @@ const sealKeyMinBytes = 32
 // unauthenticated dispatch (NENYA-183's contract).
 var ErrNeedsAuth = errors.New("oauth: interactive authorization required")
 
+// ErrGrantPending reports that ANOTHER grant for the same server URL is
+// already in flight process-wide (review round 2, finding 1): a reload
+// re-arming a server mid-grant, or a second armed server sharing the
+// resource, must not run a second consent — the caller waits for the
+// sibling's tokens instead.
+var ErrGrantPending = errors.New("oauth: a grant is already in flight for this server")
+
+// grantMu / grantSlots are the process-wide single-flight registry keyed
+// by server URL: one interactive grant per server at a time, across
+// gateway generations and session instances.
+var (
+	grantMu    sync.Mutex
+	grantSlots = map[string]struct{}{}
+)
+
+// beginGrant claims the grant slot for serverURL, reporting whether the
+// caller won it.
+func beginGrant(serverURL string) bool {
+	grantMu.Lock()
+	defer grantMu.Unlock()
+	if _, ok := grantSlots[serverURL]; ok {
+		return false
+	}
+	grantSlots[serverURL] = struct{}{}
+	return true
+}
+
+// endGrant releases the grant slot.
+func endGrant(serverURL string) {
+	grantMu.Lock()
+	defer grantMu.Unlock()
+	delete(grantSlots, serverURL)
+}
+
 // SessionConfig arms one MCP server's OAuth session (7915dcf5 part 2a).
 // ServerURL is the protected resource whose host anchors discovery;
 // RedirectURI is the loopback redirect the authorization code lands on
@@ -151,6 +185,15 @@ func (s *Session) Authorize(ctx context.Context) error {
 	} else if !errors.Is(err, ErrNeedsAuth) {
 		return err // the store itself failed closed
 	}
+	// Process-wide single-flight (review round 2, finding 1): a sibling
+	// generation or a co-armed server over the same resource waits for
+	// this grant instead of racing it — two consents, two DCRs, and two
+	// writers to one sealed store file is exactly the shape the store
+	// interning cannot fix for the SAME server identity.
+	if !beginGrant(s.cfg.ServerURL) {
+		return fmt.Errorf("%w: %s", ErrGrantPending, s.cfg.ServerURL)
+	}
+	defer endGrant(s.cfg.ServerURL)
 
 	meta, err := FetchServerMetadata(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
 	if err != nil {
@@ -237,6 +280,10 @@ func (s *Session) runAuthorizeFlow(ctx context.Context, listener *LoopbackRedire
 	return tokens, nil
 }
 
+// dcrRetryAttempts is the transient-retry budget for the registration
+// round-trip (AGENTS §8), matching tokenExchangeAttempts' idiom.
+const dcrRetryAttempts = 3
+
 // registerClient runs the RFC 7591 dynamic registration round-trip: the
 // only outbound dispatch slice 2 adds, so it carries the standard transient
 // retry (AGENTS §8). redirectURI is the BOUND loopback redirect (finding 7).
@@ -260,7 +307,7 @@ func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata, redi
 		return "", "", fmt.Errorf("registration payload: %w", err)
 	}
 	var resp *RegistrationResponse
-	err = util.DoWithRetry(ctx, 3, func() error {
+	err = util.DoWithRetry(ctx, dcrRetryAttempts, func() error {
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, meta.RegistrationEndpoint, bytes.NewReader(body))
 		if rerr != nil {
 			return rerr
@@ -293,15 +340,25 @@ func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata, redi
 	if err != nil {
 		return "", "", err
 	}
-	// Honor the negotiated method (RFC 7591 §4: omitted → client_secret_basic).
-	method := resp.TokenEndpointAuthMethod
-	if method == "" {
-		method = "client_secret_basic"
-	}
-	if method == "none" {
+	// Honor the negotiated method (review round 1 finding 8, hardened
+	// round 2): omitted → client_secret_basic per RFC 7591 §4; "none"
+	// (case/space tolerant — non-RFC spellings exist in the wild) means
+	// the AS registered a public client, so the secret, if one was issued
+	// alongside, is NOT presented at the token endpoint; anything else is
+	// refused EXPLICITLY — silently sending basic against an AS that
+	// negotiated client_secret_post would just 401 the exchange with no
+	// indication of the mismatch.
+	negotiated := strings.TrimSpace(resp.TokenEndpointAuthMethod)
+	switch {
+	case negotiated == "", strings.EqualFold(negotiated, "client_secret_basic"):
+		// omitted → client_secret_basic per RFC 7591 §4; explicit basic is
+		// tokenPOST's native shape — the secret stays presented
+	case strings.EqualFold(negotiated, "none"):
 		// The AS registered a public client: the secret, if one was issued
 		// alongside, is NOT presented at the token endpoint.
 		resp.ClientSecret = ""
+	default:
+		return "", "", fmt.Errorf("authorization server negotiated the unsupported token endpoint auth method %q (supported: none, client_secret_basic)", resp.TokenEndpointAuthMethod)
 	}
 	return resp.ClientID, resp.ClientSecret, nil
 }

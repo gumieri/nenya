@@ -12,6 +12,7 @@ package gateway
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nenya/config"
@@ -42,6 +43,39 @@ func TestOAuthArmedServerUnresolvableSealKeyFailsClosed(t *testing.T) {
 	// no secret-file paths, no env names on the unauthenticated surface.
 	if reason != mcpOAuthArmingFailure {
 		t.Fatalf("the unavailable reason must be the sanitized constant, got %q", reason)
+	}
+}
+
+// TestBuildMCPOAuthSessionArmingRefusals pins every arming refusal
+// (round 2 hardening): a client_secret without its client_id, a missing
+// token_store_path, and a missing redirect_uri each fail the arming —
+// the caller marks the server unavailable, never a half-credentialled
+// client.
+func TestBuildMCPOAuthSessionArmingRefusals(t *testing.T) {
+	t.Setenv("NENYA_TEST_GW_ARM_KEY", strings.Repeat("k", 32))
+	base := config.MCPOAuthConfig{
+		Enabled:        true,
+		SealKey:        "env:NENYA_TEST_GW_ARM_KEY",
+		TokenStorePath: filepath.Join(t.TempDir(), "tokens.enc"),
+		RedirectURI:    "http://127.0.0.1:0/callback",
+	}
+	cases := []struct {
+		name   string
+		mutate func(*config.MCPOAuthConfig)
+		want   string
+	}{
+		{"client_secret-without-client_id", func(o *config.MCPOAuthConfig) { o.ClientSecret = "env:NENYA_TEST_MISSING_SECRET" }, "client_secret requires a pre-registered client_id"},
+		{"missing-token_store_path", func(o *config.MCPOAuthConfig) { o.TokenStorePath = "" }, "token_store_path is required"},
+		{"missing-redirect_uri", func(o *config.MCPOAuthConfig) { o.RedirectURI = "" }, "redirect_uri is required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := base
+			tc.mutate(&o)
+			if _, err := buildMCPOAuthSession(testConfig(), o, "http://127.0.0.1:9/mcp", testLogger()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("arming must refuse with %q, got %v", tc.want, err)
+			}
+		})
 	}
 }
 

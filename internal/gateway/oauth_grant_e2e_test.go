@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -45,13 +46,20 @@ type grantFixture struct {
 	authHits    int
 	challenge   string
 	registrBody map[string]any
-	pushCh      chan mcp.Response
+
+	// conns routes each legacy-SSE connection's JSON-RPC responses to its
+	// own channel: two armed servers sharing this fixture (the shared-
+	// store pin) hold two concurrent streams, and one shared channel lets
+	// a parked reader steal the other connection's initialize response —
+	// the exact hang this pin once reproduced.
+	connsMu sync.Mutex
+	conns   map[string]chan mcp.Response
+	connSeq int
 }
 
 func newGrantFixture(t *testing.T) *grantFixture {
 	t.Helper()
-	fx := &grantFixture{pushCh: make(chan mcp.Response, 8)}
-	var msgURL string
+	fx := &grantFixture{conns: map[string]chan mcp.Response{}}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/.well-known/", func(w http.ResponseWriter, r *http.Request) {
@@ -121,16 +129,29 @@ func newGrantFixture(t *testing.T) *grantFixture {
 	})
 	mux.HandleFunc("/mcp/sse", func(w http.ResponseWriter, r *http.Request) {
 		// The legacy transport appends /sse to a path base (the resource
-		// URL /mcp), so the endpoint event is served here.
+		// URL /mcp), so the endpoint event is served here. Each connection
+		// gets its own response channel and its own message endpoint
+		// (?c=<id>) so concurrent streams never steal responses.
+		fx.connsMu.Lock()
+		fx.connSeq++
+		cid := strconv.Itoa(fx.connSeq)
+		ch := make(chan mcp.Response, 16)
+		fx.conns[cid] = ch
+		fx.connsMu.Unlock()
+		defer func() {
+			fx.connsMu.Lock()
+			delete(fx.conns, cid)
+			fx.connsMu.Unlock()
+		}()
 		flusher := w.(http.Flusher)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
-		_, _ = fmt.Fprintf(w, "event: endpoint\ndata: {\"endpoint\":%q}\n\n", msgURL)
+		_, _ = fmt.Fprintf(w, "event: endpoint\ndata: {\"endpoint\":%q}\n\n", fx.server.URL+"/message?c="+cid)
 		flusher.Flush()
 		for {
 			select {
-			case resp := <-fx.pushCh:
+			case resp := <-ch:
 				encoded, _ := json.Marshal(resp)
 				_, _ = fmt.Fprintf(w, "data:%s\n\n", encoded)
 				flusher.Flush()
@@ -145,31 +166,40 @@ func newGrantFixture(t *testing.T) *grantFixture {
 			http.Error(w, "invalid JSON-RPC", http.StatusBadRequest)
 			return
 		}
+		w.WriteHeader(http.StatusAccepted)
 		if strings.HasPrefix(req.Method, "notifications/") {
-			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		w.WriteHeader(http.StatusAccepted)
+		fx.connsMu.Lock()
+		ch := fx.conns[r.URL.Query().Get("c")]
+		fx.connsMu.Unlock()
+		if ch == nil {
+			return // the owning stream is gone; drop the response
+		}
+		var resp mcp.Response
 		switch req.Method {
 		case "initialize":
-			fx.pushCh <- mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{
+			resp = mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{
 				"protocolVersion": "2025-03-26",
 				"serverInfo":      map[string]any{"name": "gw-e2e", "version": "0.0.1"},
 			}}
 		case "tools/list":
-			fx.pushCh <- mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{
+			resp = mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{
 				"tools": []map[string]any{
 					{"name": "ping", "inputSchema": map[string]any{"type": "object"}},
 				},
 			}}
 		default:
-			fx.pushCh <- mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{}}
+			resp = mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{}}
+		}
+		select {
+		case ch <- resp:
+		default:
 		}
 	})
 
 	fx.server = httptest.NewServer(mux)
 	t.Cleanup(fx.server.Close)
-	msgURL = fx.server.URL + "/message"
 	return fx
 }
 
@@ -218,6 +248,10 @@ func TestBuildMCPToolIndexNeedsAuthGrantsOutOfBand(t *testing.T) {
 		MCPToolIndex: mcp.NewToolRegistry(),
 		Logger:       logger,
 	}
+	// Teardown LIFO: gw.Close cancels the pending grant and closes the
+	// transport BEFORE the fixture server's active-connection wait (the
+	// out-of-band goroutine must not outlive the test).
+	t.Cleanup(gw.Close)
 
 	// Boot: the fast path reports needs_auth; the server is NOT failed and
 	// the grant spawns out of band.
@@ -294,4 +328,96 @@ func (c *captureBuffer) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.buf.String()
+}
+
+// TestBuildMCPToolIndexSharedStoreGrantsSerialize pins the round-2
+// finding 1 fix end to end at the wiring level: several armed servers
+// pointing at ONE token_store_path (the deliberate all-servers-in-one-
+// file design) grant in SINGLE-FLIGHT — exactly one consent runs, the
+// sibling generation watches for its tokens — and every server ends
+// connected with live tools.
+func TestBuildMCPToolIndexSharedStoreGrantsSerialize(t *testing.T) {
+	fx := newGrantFixture(t)
+	t.Setenv("NENYA_TEST_GW_GRANT_KEY", strings.Repeat("w", 32))
+	sharedStore := filepath.Join(t.TempDir(), "shared.enc")
+	armed := func() *config.MCPOAuthConfig {
+		return &config.MCPOAuthConfig{
+			Enabled:        true,
+			SealKey:        "env:NENYA_TEST_GW_GRANT_KEY",
+			TokenStorePath: sharedStore,
+			RedirectURI:    "http://127.0.0.1:0/callback",
+		}
+	}
+	cfg := testConfig()
+	cfg.MCPServers = map[string]config.MCPServerConfig{
+		"srv1": {URL: fx.server.URL + "/mcp", Transport: "sse", OAuth: armed()},
+		"srv2": {URL: fx.server.URL + "/mcp", Transport: "sse", OAuth: armed()},
+	}
+	logs := &captureBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	clients, unavailable := buildMCPClients(cfg, testSecrets(), logger)
+	if len(clients) != 2 {
+		t.Fatalf("both armed servers must construct, unavailable: %v", unavailable)
+	}
+	gw := &NenyaGateway{
+		MCPClients:   clients,
+		MCPToolIndex: mcp.NewToolRegistry(),
+		Logger:       logger,
+	}
+	// Teardown LIFO: gw.Close cancels pending grants and closes the
+	// transports BEFORE the fixture server's active-connection wait.
+	t.Cleanup(gw.Close)
+
+	gw.buildMCPToolIndex(context.Background(), logger)
+
+	// The operator plays the single consent the single-flight allows.
+	var authorizeURL string
+	opDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(opDeadline) {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if i := strings.Index(line, "authorize_url="); i >= 0 {
+				authorizeURL = strings.Trim(strings.TrimSpace(line[i+len("authorize_url="):]), `"`)
+			}
+		}
+		if authorizeURL != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if authorizeURL == "" {
+		t.Fatalf("no authorize URL surfaced; logs: %s", logs.String())
+	}
+	browser := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := browser.Get(authorizeURL)
+	if err != nil {
+		t.Fatalf("operator visit: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Both generations settle: one consent, both clients connected.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		ok1, ok2 := false, false
+		if e, seen := gw.MCPServerStatus("srv1"); seen && e.Status == MCPServerStatusOK && len(clients["srv1"].ListTools()) > 0 {
+			ok1 = true
+		}
+		if e, seen := gw.MCPServerStatus("srv2"); seen && e.Status == MCPServerStatusOK && len(clients["srv2"].ListTools()) > 0 {
+			ok2 = true
+		}
+		if ok1 && ok2 {
+			if hits := fx.authorizeHits(); hits != 1 {
+				t.Fatalf("single-flight must consent exactly once, authorize hits: %d", hits)
+			}
+			if len(gw.MCPToolIndex.AllRoutes()) == 0 {
+				t.Fatal("the granted servers' tools must register in the tool index")
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e1, _ := gw.MCPServerStatus("srv1")
+	e2, _ := gw.MCPServerStatus("srv2")
+	t.Fatalf("the shared-store grants never settled: srv1=%+v srv2=%+v logs=%s", e1, e2, logs.String())
 }

@@ -16,15 +16,21 @@
 //   - no token material is logged; errors name the server, never the
 //     secret.
 //
-// PART-2 TRACKING: the config references (oauth.seal_key,
+// PART-2 TRACKING (the b5288a01 framing is historical: the flow + wiring
+// shipped in 2a, 7915dcf5): the config references (oauth.seal_key,
 // oauth.client_secret) do NOT resolve in part 1 — they are
 // load-time-validated as env:/file: references only. Part 2a added the
 // exported bounded resolver (NENYA-166 LoadSecretsBounded semantics —
 // ResolveSecretRef / ResolveSealKey, re-resolved on every session
 // construction, so a reload picks up rotated keys and a vanished key
-// fails the server closed). Part 2b (409, the credential lifecycle)
-// adds the explicit ServeContinuityIssues-style reload-REJECTION guard
-// alongside the credential state it guards.
+// fails the server closed), the split contract (EnsureAuthorized
+// non-interactive fast path / Authorize interactive grant), the
+// process-wide grant single-flight (ErrGrantPending — one consent per
+// server URL across generations), and store interning by path (one
+// SealedTokenStore instance per token_store_path, unique per-write temp
+// files). Part 2b (409, the credential lifecycle) adds the explicit
+// ServeContinuityIssues-style reload-REJECTION guard alongside the
+// credential state it guards.
 package oauth
 
 // ServerMetadata is the subset of RFC 8414 §2 authorization-server
