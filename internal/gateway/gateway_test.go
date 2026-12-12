@@ -1478,3 +1478,87 @@ func TestRefreshRetryableKeepsTokenAndRetries(t *testing.T) {
 		t.Fatalf("a retryable failure must arm a retry timer")
 	}
 }
+
+// TestRefreshDetachedEntryNoInterference: a refresh holding a DETACHED
+// entry (the registry moved on — reconcile replaced it mid-flight) must
+// neither delete nor re-arm against the live entry: the request-scoped
+// drop path must not remove the NEW entry, and no timer may survive on
+// the detached credential.
+func TestRefreshDetachedEntryNoInterference(t *testing.T) {
+	var muA, muB sync.Mutex
+	hitsA, hitsB := 0, 0
+	srvA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muA.Lock()
+		hitsA++
+		n := hitsA
+		muA.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"a-first","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muB.Lock()
+		hitsB++
+		muB.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"b-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srvB.Close()
+	reg := newExchangeRegistry(context.Background(), srvA.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	ecOld := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srvA.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ecOld); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	// Simulate reconcile having replaced the entry while a refresh of the
+	// OLD credential is about to run: reconcile stops the old timer when
+	// it tears the entry down — do the same here.
+	reg.mu.Lock()
+	if ecOld.timer != nil {
+		ecOld.timer.Stop()
+	}
+	reg.mu.Unlock()
+	ecNew := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srvB.URL}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ecNew); err != nil {
+		t.Fatalf("replacement exchange: %v", err)
+	}
+	reg.mu.Lock()
+	stillNew := reg.entries["sts"] == ecNew
+	reg.mu.Unlock()
+	if !stillNew {
+		t.Fatalf("setup: the replacement entry must be live")
+	}
+	// Run the OLD credential's refresh (the detached path).
+	reg.refresh("sts", ecOld)
+	// The NEW entry must survive the old credential's request-scoped drop.
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "b-token" {
+		t.Fatalf("the detached refresh must not remove the live entry, got ok=%v %q", ok, tok)
+	}
+	reg.mu.Lock()
+	liveArmed := reg.entries["sts"] != nil && reg.entries["sts"].timer != nil
+	reg.mu.Unlock()
+	if !liveArmed {
+		t.Fatalf("the live entry must keep its refresh timer armed")
+	}
+	time.Sleep(150 * time.Millisecond)
+	muA.Lock()
+	a := hitsA
+	muA.Unlock()
+	muB.Lock()
+	b := hitsB
+	muB.Unlock()
+	if a != 2 {
+		t.Fatalf("the detached credential must not keep hitting its endpoint, got %d hits", a)
+	}
+	if b != 1 {
+		t.Fatalf("the live entry's endpoint must be untouched by the detached refresh, got %d hits", b)
+	}
+}

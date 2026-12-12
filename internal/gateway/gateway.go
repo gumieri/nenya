@@ -518,6 +518,13 @@ func (r *exchangeRegistry) lookup(name string) ([]byte, bool) {
 	return out, true
 }
 
+// owned reports whether name still maps to ec — called with r.mu held. A
+// refresh that raced a reconcile replacement (or teardown) must not mutate,
+// delete, or re-arm against an entry that is no longer its own.
+func (r *exchangeRegistry) owned(name string, ec *exchangedCredential) bool {
+	return r.entries[name] == ec
+}
+
 // stopAll cancels the registry context and stops every refresh timer —
 // process shutdown only (reload carries the registry).
 func (r *exchangeRegistry) stopAll() {
@@ -691,6 +698,11 @@ func (r *exchangeRegistry) armRefresh(name string, ec *exchangedCredential) {
 		pre = 60 * time.Second
 	}
 	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached (replaced or torn down mid-flight): never re-arm.
+		r.mu.Unlock()
+		return
+	}
 	delay := time.Until(ec.expiresAt) - pre
 	if delay <= 0 {
 		delay = time.Second
@@ -722,16 +734,7 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 			// (configured-but-absent) — and never touch provider
 			// health/cooldown/breaker state (identity-level fault).
 			r.logger.Error("exchanged token refresh refused request-scoped; dropping the key so dispatch fails closed", "key", name, "code", xerr.Code, "err", err)
-			r.mu.Lock()
-			if ec.timer != nil {
-				ec.timer.Stop()
-			}
-			old := ec.current
-			delete(r.entries, name)
-			r.mu.Unlock()
-			for i := range old {
-				old[i] = 0
-			}
+			r.dropEntry(name, ec)
 			return
 		}
 		r.logger.Warn("exchanged token refresh failed; retrying", "key", name, "err", err)
@@ -739,6 +742,16 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 		return
 	}
 	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// The entry was replaced (reconcile) while this refresh was in
+		// flight: discard the fetched token — the live entry manages its
+		// own lifecycle.
+		r.mu.Unlock()
+		for i := range tok {
+			tok[i] = 0
+		}
+		return
+	}
 	old := ec.current
 	ec.current = tok
 	ec.expiresAt = time.Now().Add(expiresIn)
@@ -749,9 +762,36 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 	r.armRefresh(name, ec)
 }
 
+// dropEntry removes an entry with the detached-identity guard: a no-op when
+// the entry was replaced mid-flight (the live entry is not ours to drop).
+// The replaced token buffer is wiped. Called from the request-scoped
+// refresh-failure path.
+func (r *exchangeRegistry) dropEntry(name string, ec *exchangedCredential) {
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached: the live entry (if any) is not ours to drop.
+		r.mu.Unlock()
+		return
+	}
+	if ec.timer != nil {
+		ec.timer.Stop()
+	}
+	old := ec.current
+	delete(r.entries, name)
+	r.mu.Unlock()
+	for i := range old {
+		old[i] = 0
+	}
+}
+
 // retryRefresh arms a bounded backoff re-attempt on the registry context.
 func (r *exchangeRegistry) retryRefresh(name string, ec *exchangedCredential) {
 	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached: never re-arm a dead credential.
+		r.mu.Unlock()
+		return
+	}
 	ec.timer = time.AfterFunc(30*time.Second, func() { r.refresh(name, ec) })
 	r.mu.Unlock()
 }
