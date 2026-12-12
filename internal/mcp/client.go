@@ -184,6 +184,18 @@ func (c *Client) EnsureAuthorized(ctx context.Context) error {
 	return c.cfg.OAuth.EnsureAuthorized(ctx)
 }
 
+// GrantPending reports whether another grant is in flight for this
+// client's server URL. The out-of-band sibling watcher uses it as the
+// death signal (review round 3, finding 4): a freed slot with no tokens
+// stored means the sibling ended without settling — the operator's
+// printed URL is dead and a fresh one must surface.
+func (c *Client) GrantPending() bool {
+	if c.cfg.OAuth == nil {
+		return false
+	}
+	return oauth.GrantPending(c.cfg.OAuth.ServerURL())
+}
+
 func (c *Client) Initialize(ctx context.Context) error {
 	if c.cfg.OAuth != nil {
 		// 7915dcf5 part 2a: authorize BEFORE the transport connects — an

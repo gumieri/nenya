@@ -339,6 +339,24 @@ func TestSealedTokenStoreConcurrentSavesPreserveBothServers(t *testing.T) {
 	}
 }
 
+// TestOpenSealedTokenStoreRejectsShortKeys pins the exported-API guard
+// (review round 3, finding 1): the key floor applies BEFORE the interning
+// identity check — a short key against an ALREADY-OPEN path must return
+// the documented refusal, not panic on the [:32] slice; a short key on a
+// fresh path is refused by the constructor floor either way.
+func TestOpenSealedTokenStoreRejectsShortKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.enc")
+	if _, err := OpenSealedTokenStore(path, []byte(strings.Repeat("k", 32))); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := OpenSealedTokenStore(path, []byte("short")); err == nil {
+		t.Fatal("a short key against an OPEN path must be refused, not panic")
+	}
+	if _, err := OpenSealedTokenStore(filepath.Join(t.TempDir(), "other.enc"), []byte("short")); err == nil {
+		t.Fatal("a short key against a fresh path must be refused")
+	}
+}
+
 func TestFetchServerMetadataCandidates(t *testing.T) {
 	metadata := []byte(`{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/a","token_endpoint":"https://auth.example.com/t"}`)
 	var hits []string

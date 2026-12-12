@@ -22,8 +22,9 @@
 // load-time-validated as env:/file: references only. Part 2a added the
 // exported bounded resolver (NENYA-166 LoadSecretsBounded semantics —
 // ResolveSecretRef / ResolveSealKey, re-resolved on every session
-// construction, so a reload picks up rotated keys and a vanished key
-// fails the server closed), the split contract (EnsureAuthorized
+// construction, so a reload picks up resolved values and a vanished key
+// fails the server closed; a seal-key ROTATION on an already-open store
+// path is refused until restart — the interning identity is the path), the split contract (EnsureAuthorized
 // non-interactive fast path / Authorize interactive grant), the
 // process-wide grant single-flight (ErrGrantPending — one consent per
 // server URL across generations), and store interning by path (one

@@ -421,3 +421,121 @@ func TestBuildMCPToolIndexSharedStoreGrantsSerialize(t *testing.T) {
 	e2, _ := gw.MCPServerStatus("srv2")
 	t.Fatalf("the shared-store grants never settled: srv1=%+v srv2=%+v logs=%s", e1, e2, logs.String())
 }
+
+// TestBuildMCPToolIndexWatcherReclaimsDeadSibling pins the round-3
+// finding 4 heal END TO END: a reload generation watching a pending
+// sibling grant survives the sibling's DEATH (its gateway Closed
+// mid-consent, the normal post-reload drain) — the watcher observes the
+// freed slot, re-claims the grant once, and a FRESH authorize URL
+// surfaces through the session's own WARN callback; the operator's visit
+// to the fresh URL settles this generation.
+func TestBuildMCPToolIndexWatcherReclaimsDeadSibling(t *testing.T) {
+	fx := newGrantFixture(t)
+	t.Setenv("NENYA_TEST_GW_RECLAIM_KEY", strings.Repeat("r", 32))
+	sharedStore := filepath.Join(t.TempDir(), "shared.enc")
+	armed := func() *config.MCPOAuthConfig {
+		return &config.MCPOAuthConfig{
+			Enabled:        true,
+			SealKey:        "env:NENYA_TEST_GW_RECLAIM_KEY",
+			TokenStorePath: sharedStore,
+			RedirectURI:    "http://127.0.0.1:0/callback",
+		}
+	}
+	newGen := func() (*NenyaGateway, *captureBuffer, *slog.Logger) {
+		cfg := testConfig()
+		cfg.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {URL: fx.server.URL + "/mcp", Transport: "sse", OAuth: armed()},
+		}
+		logs := &captureBuffer{}
+		logger := slog.New(slog.NewTextHandler(logs, nil))
+		clients, unavailable := buildMCPClients(cfg, testSecrets(), logger)
+		if len(clients) != 1 {
+			t.Fatalf("the generation must construct, unavailable: %v", unavailable)
+		}
+		gw := &NenyaGateway{
+			MCPClients:   clients,
+			MCPToolIndex: mcp.NewToolRegistry(),
+			Logger:       logger,
+		}
+		return gw, logs, logger
+	}
+	extractURLs := func(logs *captureBuffer) []string {
+		var urls []string
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if i := strings.Index(line, "authorize_url="); i >= 0 {
+				urls = append(urls, strings.Trim(strings.TrimSpace(line[i+len("authorize_url="):]), `"`))
+			}
+		}
+		return urls
+	}
+	waitURL := func(logs *captureBuffer, within time.Duration) string {
+		deadline := time.Now().Add(within)
+		for time.Now().Before(deadline) {
+			if urls := extractURLs(logs); len(urls) > 0 {
+				return urls[len(urls)-1]
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return ""
+	}
+
+	gw1, logs1, logger1 := newGen()
+	gw2, logs2, logger2 := newGen()
+	// Teardown LIFO: the slot-holder's gateway closes FIRST (it is the
+	// dead sibling the test already drained mid-test).
+	t.Cleanup(gw2.Close)
+	t.Cleanup(gw1.Close)
+
+	// Generation 1 wins the slot; the operator sees its URL but never
+	// visits it.
+	gw1.buildMCPToolIndex(context.Background(), logger1)
+	url1 := waitURL(logs1, 5*time.Second)
+	if url1 == "" {
+		t.Fatalf("generation 1 surfaced no URL; logs: %s", logs1.String())
+	}
+
+	// Generation 2 (the reload) becomes a watcher — no second URL while
+	// the slot holds.
+	gw2.buildMCPToolIndex(context.Background(), logger2)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logs2.String(), "watching for its tokens") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(logs2.String(), "watching for its tokens") {
+		t.Fatalf("generation 2 never became a watcher; logs: %s", logs2.String())
+	}
+
+	// The sibling DIES mid-consent: the slot frees with no tokens and the
+	// printed URL is dead.
+	gw1.Close()
+
+	// The watcher must notice the freed slot, re-claim, and surface a
+	// FRESH URL.
+	url2 := waitURL(logs2, 5*time.Second)
+	if url2 == "" {
+		t.Fatalf("no fresh URL after sibling death; logs: %s", logs2.String())
+	}
+	if url2 == url1 {
+		t.Fatal("the re-claim must bind a FRESH loopback URL")
+	}
+
+	// The operator visits the fresh URL; this generation settles with its
+	// tools live.
+	browser := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := browser.Get(url2)
+	if err != nil {
+		t.Fatalf("operator visit: %v", err)
+	}
+	_ = resp.Body.Close()
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if e, seen := gw2.MCPServerStatus("srv"); seen && e.Status == MCPServerStatusOK && len(gw2.MCPToolIndex.AllRoutes()) > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e, _ := gw2.MCPServerStatus("srv")
+	t.Fatalf("the re-claimed grant never settled: %+v logs=%s", e, logs2.String())
+}

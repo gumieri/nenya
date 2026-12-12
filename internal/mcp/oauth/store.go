@@ -79,6 +79,13 @@ var (
 // DIFFERENT key is refused outright (a misconfiguration that would
 // otherwise fail every later read on one of the two keys).
 func OpenSealedTokenStore(path string, key []byte) (*SealedTokenStore, error) {
+	// The floor guards the interning identity check below, not just the
+	// constructor (review round 3, finding 1): key[:32] on the HIT path
+	// panicked for a short key where the miss path refused — one exported
+	// contract, enforced once, up front.
+	if len(key) < minSealKeyLen {
+		return nil, fmt.Errorf("seal key must be at least %d bytes", minSealKeyLen)
+	}
 	storeMu.Lock()
 	defer storeMu.Unlock()
 	if s, ok := storeByPath[path]; ok {

@@ -1960,13 +1960,15 @@ const mcpOAuthArmingFailure = "oauth arming failed (details in the gateway log)"
 // boot/reload context is bounded far below the operator's browser visit,
 // so the grant rides a dedicated AuthorizeWaitTimeout window derived from
 // context.Background — a documented fire-and-forget-with-bound goroutine.
-// Lifecycle: ends on the grant, on the timeout, or at process exit (the
-// loopback listener closes with the process); a concurrent reload
-// supersedes it — the sealed store is shared by path, so the new gateway's
-// boot fast path store-hits the granted tokens. On success the client is
-// connected and its tools populate live (per-request injection reads the
-// client; the tool registry registers exactly as the boot path would). On
-// failure the server's status records why.
+// Lifecycle: ends on the grant, on the timeout, or when the gateway
+// Close cancels it (the cancel handle is registered below; the loopback
+// listener closes with the canceled context). A reload sibling whose
+// slot is held WATCHES the pending grant and completes from its tokens;
+// if the slot-holder dies without tokens, the watcher re-claims the slot
+// once so a fresh URL surfaces (review round 3, finding 4). On success
+// the client is connected and its tools populate live (per-request
+// injection reads the client; the tool registry registers exactly as the
+// boot path would). On failure the server's status records why.
 func (g *NenyaGateway) spawnOAuthInteractiveGrant(name string, client *mcp.Client, logger *slog.Logger) {
 	// The cancel handle is tracked on the gateway: Close cancels pending
 	// grants (their loopback listeners close with them), and pins tear
@@ -1980,15 +1982,31 @@ func (g *NenyaGateway) spawnOAuthInteractiveGrant(name string, client *mcp.Clien
 		bctx, bcancel := context.WithTimeout(actx, oauth.AuthorizeWaitTimeout)
 		defer bcancel()
 		var authErr error
-		if authErr = client.AuthorizeInteractive(bctx); authErr != nil && errors.Is(authErr, oauth.ErrGrantPending) {
+		reclaimed := false
+		for {
+			if authErr = client.AuthorizeInteractive(bctx); authErr == nil || !errors.Is(authErr, oauth.ErrGrantPending) {
+				break // granted, or a real failure — handled below
+			}
 			// Review round 2, finding 1: a reload re-armed this server
 			// while its sibling grant is still pending — do NOT run a
-			// second consent; watch for the sibling's tokens, then
-			// complete this generation without the operator seeing a
-			// second URL.
+			// second consent; watch for the sibling's tokens.
 			logger.Warn("MCP OAuth grant already in flight for this server; watching for its tokens",
 				"server", name)
 			authErr = g.awaitSiblingGrant(bctx, client)
+			if authErr == nil {
+				break // the sibling's tokens landed — complete below
+			}
+			if !errors.Is(authErr, errSiblingGrantLost) || reclaimed {
+				break // real failure, or the one re-claim is spent
+			}
+			// Review round 3, finding 4: the sibling ended WITHOUT tokens
+			// (its gateway Closed mid-consent, or it failed) — the
+			// operator's URL points at a dead listener. Re-claim the
+			// freed slot once so a fresh URL surfaces; single-flight
+			// makes the retry race-free.
+			reclaimed = true
+			logger.Warn("sibling OAuth grant ended without tokens; re-attempting the grant with a fresh URL",
+				"server", name)
 		}
 		if authErr != nil {
 			logger.Error("MCP OAuth interactive grant failed", "server", name, "err", authErr)
@@ -2000,25 +2018,36 @@ func (g *NenyaGateway) spawnOAuthInteractiveGrant(name string, client *mcp.Clien
 	}()
 }
 
+// errSiblingGrantLost reports that the watched grant slot freed WITHOUT
+// tokens: the slot-holder was canceled (gateway Close) or failed, so
+// the operator's printed URL points at a dead listener and the watcher
+// should re-claim while its window is open.
+var errSiblingGrantLost = errors.New("oauth sibling grant ended without tokens")
+
 // awaitSiblingGrant polls the store-backed fast path until the sibling
 // grant's tokens land, then lets completeGrantedClient run the client's
-// SINGLE Initialize: each tick runs EnsureAuthorized — ErrNeedsAuth (no
-// tokens yet) keeps waiting, success ends the wait, anything else fails
-// this generation explicitly. Never a handshake here: a second concurrent
-// stream would race the sibling's responses on shared fixtures and does
-// no useful work before tokens exist.
+// SINGLE Initialize. Each tick runs EnsureAuthorized (its ctx parameter
+// is reserved for 409's flow context — no attempt bound applies here;
+// the wait's real exits are token success, explicit failure, ctx cancel,
+// and the sibling-death probe). Never a handshake here: a second
+// concurrent stream would race the sibling's responses on shared
+// fixtures and does no useful work before tokens exist.
 func (g *NenyaGateway) awaitSiblingGrant(ctx context.Context, client *mcp.Client) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		attemptCtx, acancel := context.WithTimeout(ctx, 15*time.Second)
-		err := client.EnsureAuthorized(attemptCtx)
-		acancel()
+		err := client.EnsureAuthorized(ctx)
 		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, oauth.ErrNeedsAuth) {
 			return fmt.Errorf("waiting for the sibling grant: %w", err)
+		}
+		// Sibling-death watch (review round 3, finding 4): a freed slot
+		// with no tokens means the sibling ended without settling — the
+		// operator's URL is dead; report so the caller re-claims.
+		if !client.GrantPending() {
+			return errSiblingGrantLost
 		}
 		select {
 		case <-ctx.Done():

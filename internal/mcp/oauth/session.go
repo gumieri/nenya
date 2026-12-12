@@ -52,6 +52,17 @@ var (
 	grantSlots = map[string]struct{}{}
 )
 
+// GrantPending reports whether a grant slot is currently held for
+// serverURL. The gateway's sibling watcher uses it as the death signal
+// (review round 3, finding 4): a freed slot with no tokens stored means
+// the slot-holder ended without settling and its printed URL is dead.
+func GrantPending(serverURL string) bool {
+	grantMu.Lock()
+	defer grantMu.Unlock()
+	_, ok := grantSlots[serverURL]
+	return ok
+}
+
 // beginGrant claims the grant slot for serverURL, reporting whether the
 // caller won it.
 func beginGrant(serverURL string) bool {
@@ -148,6 +159,10 @@ func (s *Session) EnsureAuthorized(ctx context.Context) error {
 	defer s.mu.Unlock()
 	return s.ensureAuthorizedLocked()
 }
+
+// ServerURL returns the session's MCP server URL — the identity the
+// process-wide grant registry and the interned token store key on.
+func (s *Session) ServerURL() string { return s.cfg.ServerURL }
 
 // ensureAuthorizedLocked is the mutex-held body shared by the fast path
 // and the tail of Authorize. Callers hold s.mu.
@@ -358,7 +373,7 @@ func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata, redi
 		// alongside, is NOT presented at the token endpoint.
 		resp.ClientSecret = ""
 	default:
-		return "", "", fmt.Errorf("authorization server negotiated the unsupported token endpoint auth method %q (supported: none, client_secret_basic)", resp.TokenEndpointAuthMethod)
+		return "", "", fmt.Errorf("authorization server negotiated the unsupported token endpoint auth method %q (supported: none, client_secret_basic)", singleLine(resp.TokenEndpointAuthMethod))
 	}
 	return resp.ClientID, resp.ClientSecret, nil
 }
@@ -391,7 +406,11 @@ func ResolveSealKey(ctx context.Context, ref string) ([]byte, error) {
 // spellings, matching the config package's provider_keys resolver so one
 // reference resolves identically everywhere (review round 1, non-blocking).
 // The wiring re-resolves on every session construction, so config reloads
-// stay continuous (409/2b adds the explicit reload-continuity guard).
+// stay continuous for the UNCHANGED-key common case; a seal-key ROTATION
+// while a store path is open is refused until process restart — the
+// interning identity is the path itself (review round 3, finding 2's
+// documented consequence; 409/2b adds the explicit reload-continuity
+// guard).
 func ResolveSecretRef(ctx context.Context, ref string) (string, error) {
 	switch {
 	case strings.HasPrefix(ref, "env:"):
