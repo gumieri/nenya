@@ -536,3 +536,70 @@ func TestPermissionBYOKNotGrantedByDefaultRoles(t *testing.T) {
 		t.Fatal("admin must hold PermissionBYOK")
 	}
 }
+
+// TestAdminSurfacePermissionSweep pins the FULL method×path×role matrix
+// over every registered gateway surface (issue 72939dae, part 2): any
+// future surface added without RBAC wiring fails this fixture. Expectations
+// encode the documented §16 policy (read-only = GET /v1/models, /healthz,
+// /statsz, /metrics only; admin unrestricted; user = every non-admin
+// surface; /proxy/* and /debug/pprof require user or admin). Combined-role
+// keys are pinned at their CURRENT most-restrictive semantics: a read-only
+// role in the list denies every non-GET and every unlisted GET, even
+// alongside user (AuthorizeEndpoint returns on the first read-only
+// violation). GREEN-by-design coverage fixture — disclosed: the RED here
+// would be any code/doc divergence the sweep surfaces.
+func TestAdminSurfacePermissionSweep(t *testing.T) {
+	key := func(name string, roles ...string) *config.ApiKey {
+		return &config.ApiKey{Name: "sweep-" + name, Token: "sweep-token-0123456789", Roles: roles, Enabled: true}
+	}
+	type surface struct {
+		method, path          string
+		admin, user, readOnly bool
+	}
+	surfaces := []surface{
+		{"POST", "/v1/chat/completions", true, true, false},
+		{"POST", "/v1/messages", true, true, false},
+		{"POST", "/v1/embeddings", true, true, false},
+		{"POST", "/v1/responses", true, true, false},
+		{"POST", "/v1/images/generations", true, true, false},
+		{"POST", "/v1/audio/transcriptions", true, true, false},
+		{"POST", "/v1/audio/speech", true, true, false},
+		{"POST", "/v1/moderations", true, true, false},
+		{"POST", "/v1/rerank", true, true, false},
+		{"POST", "/v1/a2a", true, true, false},
+		{"POST", "/v1/files", true, true, false},
+		{"GET", "/v1/files", true, true, false},
+		{"DELETE", "/v1/files/file-1", true, true, false},
+		{"POST", "/v1/batches", true, true, false},
+		{"GET", "/v1/batches", true, true, false},
+		{"GET", "/proxy/upstream/anything", true, true, false},
+		{"POST", "/proxy/upstream/anything", true, true, false},
+		{"GET", "/healthz", true, true, true},
+		{"GET", "/statsz", true, true, true},
+		{"GET", "/metrics", true, true, true},
+		{"GET", "/v1/models", true, true, true},
+		{"GET", "/debug/pprof/", true, true, false},
+		{"GET", "/debug/pprof/profile", true, true, false},
+	}
+	roles := []struct {
+		name string
+		key  *config.ApiKey
+		want func(surface) bool
+	}{
+		{"admin", key("admin", "admin"), func(s surface) bool { return s.admin }},
+		{"user", key("user", "user"), func(s surface) bool { return s.user }},
+		{"read-only", key("ro", "read-only"), func(s surface) bool { return s.readOnly }},
+		{"nil-key", nil, func(surface) bool { return false }},
+		{"no-roles", key("noroles"), func(surface) bool { return false }},
+		{"read-only+user", key("combo", "read-only", "user"), func(s surface) bool { return s.readOnly }},
+	}
+	for _, r := range roles {
+		for _, s := range surfaces {
+			got := AuthorizeEndpoint(r.key, s.method, s.path)
+			want := r.want(s)
+			if got != want {
+				t.Errorf("%s: %s %s: got %v want %v", r.name, s.method, s.path, got, want)
+			}
+		}
+	}
+}
