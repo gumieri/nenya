@@ -62,6 +62,10 @@ func ValidateConfigurationWithPing(ctx context.Context, cfg *Config, secrets *Se
 	// Issue d2e00e40: exchanged-credential config is validated here so that
 	// -validate and the SIGHUP reload reject an unsafe exchange document.
 	errors = append(errors, validateProviderKeyExchange(secrets)...)
+	// Issue d2e00e40 (review round 1 m6): an exchanged key that also
+	// configures provider accounts silently strands the accounts — reject
+	// the overlap at boot/-validate/SIGHUP.
+	errors = append(errors, validateExchangeAccountsOverlap(cfg, secrets)...)
 	// NENYA-196: identity-referencing configuration is checked here so that
 	// -validate and the SIGHUP reload reject an unsafe document; boot runs the
 	// same checks via ValidateConfigReferences.
@@ -1947,6 +1951,24 @@ func validateProviderKeyExchange(secrets *SecretsConfig) []string {
 		}
 		if xc.SubjectTokenType != "" && !validSubjectTokenTypes[xc.SubjectTokenType] {
 			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: subject_token_type must be an RFC-8693 token-type URN, got %q", name, xc.SubjectTokenType))
+		}
+	}
+	return errs
+}
+
+// validateExchangeAccountsOverlap rejects an exchanged provider key that
+// ALSO configures provider accounts (issue d2e00e40, review round 1 m6):
+// the exchange branch shadows account routing entirely — accounts hold
+// only the subject credential, which is never injected — so the overlap
+// silently strands the accounts. Fail-closed at boot/-validate/SIGHUP.
+func validateExchangeAccountsOverlap(cfg *Config, secrets *SecretsConfig) []string {
+	if cfg == nil || secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	var errs []string
+	for name := range secrets.ProviderKeyExchange {
+		if pc, ok := cfg.Providers[name]; ok && len(pc.Accounts) > 0 {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s also configures %d provider accounts — the exchange branch shadows account routing entirely (accounts hold only the subject credential, which is never injected); remove the accounts or the exchange entry", name, len(pc.Accounts)))
 		}
 	}
 	return errs

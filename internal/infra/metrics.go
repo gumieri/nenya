@@ -30,7 +30,10 @@ type Metrics struct {
 	// (nenya_model_label_violations_total).
 	labelViolations sync.Map
 
-	tokens    sync.Map
+	tokens sync.Map
+	// exchange counts exchanged-credential operations by operation and
+	// outcome (issue d2e00e40, review round 1 m5).
+	exchange  sync.Map
 	reqTotal  sync.Map
 	errTotal  sync.Map
 	httpTotal sync.Map
@@ -490,6 +493,20 @@ func (m *Metrics) RecordTokens(direction, model, agent, provider string, count i
 		"direction": direction, "model": m.ModelLabel(model), "agent": agent, "provider": provider,
 	})
 	e.value.Add(uint64(count))
+}
+
+// RecordExchange counts exchanged-credential operations (issue d2e00e40,
+// review round 1 m5): operation is closed {initial_exchange, refresh};
+// outcome is closed {success, refused_source, exchange_failed,
+// retryable_failure, request_scoped_drop}. Exchange faults are
+// identity-level and never touch provider health/cooldown/breaker state.
+// Nil-safe.
+func (m *Metrics) RecordExchange(operation, outcome string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.exchange, map[string]string{"operation": operation, "outcome": outcome})
+	e.value.Add(1)
 }
 
 // ModelLabel maps a caller-controlled model string to a bounded label value
@@ -2454,6 +2471,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	m.writeBuildMetrics(w)
 	m.writeCounterMap(w, "nenya_tokens_estimated_total",
 		"Estimated token usage by direction, model, agent, and provider.", &m.tokens)
+	m.writeCounterMap(w, "nenya_exchange_total",
+		"Exchanged-credential operations by operation and outcome (issue d2e00e40).", &m.exchange)
 	m.writeCounterMap(w, "nenya_upstream_requests_total",
 		"Total upstream provider requests.", &m.reqTotal)
 	m.writeCounterMap(w, "nenya_upstream_errors_total",

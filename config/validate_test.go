@@ -1490,3 +1490,32 @@ func TestValidateProviderKeyExchangeSubjectTokenType(t *testing.T) {
 		t.Errorf("a non-URN subject_token_type must be rejected with a subject_token_type message, got: %v", errs)
 	}
 }
+
+// TestValidateExchangeAccountsOverlap (review round 1, m6): an exchanged
+// provider key that ALSO configures provider accounts is rejected — the
+// exchange branch shadows account routing entirely (accounts hold only
+// the subject credential, which is never injected), so the overlap
+// silently strands the accounts. Both halves are pinned: exchange without
+// accounts and accounts without exchange are both fine.
+func TestValidateExchangeAccountsOverlap(t *testing.T) {
+	accounts := func() map[string]ProviderConfig {
+		return map[string]ProviderConfig{
+			"sts": {Accounts: []AccountConfig{{ID: "acc-1", Type: "api_key", Credential: "acc-cred"}}},
+		}
+	}
+	overlapSecrets := &SecretsConfig{
+		ProviderKeys:        map[string]string{"sts": "file:/tmp/subject"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{"sts": {TokenEndpoint: "https://sts.example.com/token"}},
+	}
+	errs := validateExchangeAccountsOverlap(&Config{Providers: accounts()}, overlapSecrets)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "accounts") {
+		t.Errorf("an exchanged key with provider accounts must be rejected with an accounts message, got: %v", errs)
+	}
+	if errs := validateExchangeAccountsOverlap(&Config{Providers: map[string]ProviderConfig{}}, overlapSecrets); len(errs) != 0 {
+		t.Errorf("an exchanged key without accounts is fine, got: %v", errs)
+	}
+	plainSecrets := &SecretsConfig{ProviderKeys: map[string]string{"sts": "file:/tmp/subject"}}
+	if errs := validateExchangeAccountsOverlap(&Config{Providers: accounts()}, plainSecrets); len(errs) != 0 {
+		t.Errorf("accounts without an exchange entry are fine, got: %v", errs)
+	}
+}

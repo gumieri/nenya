@@ -1132,7 +1132,7 @@ func TestBuildExchangeRegistryTableSubject(t *testing.T) {
 		},
 	}
 	providerKeyTokens := initProviderKeyTokens(sm, secrets, logger, nil)
-	reg := buildExchangeRegistry(context.Background(), srv.Client(), secrets, sm, providerKeyTokens, logger)
+	reg := buildExchangeRegistry(context.Background(), srv.Client(), secrets, sm, providerKeyTokens, logger, nil)
 	if reg == nil {
 		t.Fatalf("registry must build for an exchanged-key config")
 	}
@@ -1574,7 +1574,86 @@ func TestReloadRemovedKeyRevertsOnNewGateway(t *testing.T) {
 	}
 }
 
-// ---- slice 7a pins (review round 1: m1 clamp, m3 delay cap, m2 wipes, n3 knob) ----
+// ---- slice 7b pins (review round 1: m5 metrics surface) ----
+
+// recordingExchangeMetrics is a fake exchangeMetrics recording the
+// operation/outcome calls in order.
+type recordingExchangeMetrics struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (r *recordingExchangeMetrics) RecordExchange(operation, outcome string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, operation+"/"+outcome)
+}
+
+// TestExchangeRegistryRecordsMetrics: the registry reports its exchange
+// transitions through the injected metrics surface with the closed outcome
+// vocabulary — initial success, mid-life refresh success, retryable
+// failure, request-scoped drop.
+func TestExchangeRegistryRecordsMetrics(t *testing.T) {
+	var mu sync.Mutex
+	mode := 1 // 1 = success, 2 = retryable (server_error), 3 = request-scoped (invalid_client)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		m := mode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch m {
+		case 1:
+			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"access_token","expires_in":3600}`))
+		case 2:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"server_error"}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+		}
+	}))
+	defer srv.Close()
+	rec := &recordingExchangeMetrics{}
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	reg.metrics = rec
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ec); err != nil {
+		t.Fatalf("seed exchange: %v", err)
+	}
+	mu.Lock()
+	mode = 1
+	mu.Unlock()
+	reg.mu.Lock()
+	ec.expiresAt = time.Now().Add(time.Second)
+	reg.mu.Unlock()
+	reg.refresh("sts", ec) // refresh/success (re-exchange + re-arm)
+	mu.Lock()
+	mode = 2
+	mu.Unlock()
+	reg.mu.Lock()
+	ec.expiresAt = time.Now().Add(time.Second)
+	reg.mu.Unlock()
+	reg.refresh("sts", ec) // refresh/retryable_failure (token kept, retry armed)
+	mu.Lock()
+	mode = 3
+	mu.Unlock()
+	reg.refresh("sts", ec) // refresh/request_scoped_drop (entry dropped)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	want := []string{"initial_exchange/success", "refresh/success", "refresh/retryable_failure", "refresh/request_scoped_drop"}
+	if len(rec.calls) != len(want) {
+		t.Fatalf("expected %v, got %v", want, rec.calls)
+	}
+	for i, w := range want {
+		if rec.calls[i] != w {
+			t.Fatalf("call %d = %q, want %q (all: %v)", i, rec.calls[i], w, rec.calls)
+		}
+	}
+}
 
 // TestExchangeHostileExpiresInDoesNotHammer (m1): a hostile expires_in
 // (~9.2e18) must not overflow time.Duration into a negative expiry — that

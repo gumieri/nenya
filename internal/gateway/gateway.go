@@ -308,7 +308,7 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	if exchangeClientOverride == nil {
 		exchangeClientOverride = &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
 	}
-	exchangeReg := buildExchangeRegistry(ctx, exchangeClientOverride, secrets, sm, providerKeyTokens, logger)
+	exchangeReg := buildExchangeRegistry(ctx, exchangeClientOverride, secrets, sm, providerKeyTokens, logger, metrics)
 	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers, exchangeReg)
 
 	// Discovery fetches keep the fetcher's tight timeouts (5s dial/TLS,
@@ -422,6 +422,17 @@ type exchangeRegistry struct {
 	cancel         context.CancelFunc
 	client         *http.Client
 	logger         *slog.Logger
+	// metrics reports exchange operations/outcomes (review round 1 m5);
+	// nil = no reporting. *infra.Metrics implements exchangeMetrics.
+	metrics exchangeMetrics
+}
+
+// exchangeMetrics is the narrow metrics surface the exchange registry
+// reports through (issue d2e00e40, review round 1 m5): *infra.Metrics
+// implements it; tests record with a fake. The concrete method is
+// nil-receiver-safe, so a typed-nil *infra.Metrics is fine.
+type exchangeMetrics interface {
+	RecordExchange(operation, outcome string)
 }
 
 func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.Logger) *exchangeRegistry {
@@ -531,6 +542,9 @@ func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error 
 	}
 	tok, expiresIn, err := r.exchange(ec.cfg, subject)
 	if err != nil {
+		if r.metrics != nil {
+			r.metrics.RecordExchange("initial_exchange", "exchange_failed")
+		}
 		return err
 	}
 	r.mu.Lock()
@@ -539,6 +553,9 @@ func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error 
 	ec.expiresAt = time.Now().Add(expiresIn)
 	r.entries[name] = ec
 	r.mu.Unlock()
+	if r.metrics != nil {
+		r.metrics.RecordExchange("initial_exchange", "success")
+	}
 	r.armRefresh(name, ec)
 	return nil
 }
@@ -747,18 +764,7 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 	}
 	tok, expiresIn, err := r.exchange(ec.cfg, subject)
 	if err != nil {
-		var xerr *exchangeError
-		if errors.As(err, &xerr) && xerr.Kind == exchangeErrRequestScoped {
-			// The STS refused THIS client/subject: retrying cannot
-			// recover. Drop the entry so dispatch refuses
-			// (configured-but-absent) — and never touch provider
-			// health/cooldown/breaker state (identity-level fault).
-			r.logger.Error("exchanged token refresh refused request-scoped; dropping the key so dispatch fails closed", "key", name, "code", xerr.Code, "err", err)
-			r.dropEntry(name, ec)
-			return
-		}
-		r.logger.Warn("exchanged token refresh failed; retrying", "key", name, "err", err)
-		r.retryRefresh(name, ec)
+		r.handleRefreshFailure(name, ec, err)
 		return
 	}
 	r.mu.Lock()
@@ -778,6 +784,9 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 	r.mu.Unlock()
 	for i := range old {
 		old[i] = 0
+	}
+	if r.metrics != nil {
+		r.metrics.RecordExchange("refresh", "success")
 	}
 	r.armRefresh(name, ec)
 }
@@ -808,6 +817,31 @@ func (r *exchangeRegistry) dropEntry(name string, ec *exchangedCredential) {
 	}
 }
 
+// handleRefreshFailure applies the refresh failure policy (issue
+// d2e00e40): request-scoped STS refusals drop the entry so dispatch
+// refuses (identity-level fault — no retry, never provider
+// health/cooldown/breaker state); retryable failures keep the last token
+// served and arm the 30s backoff. Outcomes report to the metrics surface
+// with the closed vocabulary (review round 1, m5).
+func (r *exchangeRegistry) handleRefreshFailure(name string, ec *exchangedCredential, err error) {
+	var xerr *exchangeError
+	if errors.As(err, &xerr) && xerr.Kind == exchangeErrRequestScoped {
+		// The STS refused THIS client/subject: retrying cannot recover.
+		// Drop the entry so dispatch refuses (configured-but-absent).
+		r.logger.Error("exchanged token refresh refused request-scoped; dropping the key so dispatch fails closed", "key", name, "code", xerr.Code, "err", err)
+		if r.metrics != nil {
+			r.metrics.RecordExchange("refresh", "request_scoped_drop")
+		}
+		r.dropEntry(name, ec)
+		return
+	}
+	r.logger.Warn("exchanged token refresh failed; retrying", "key", name, "err", err)
+	if r.metrics != nil {
+		r.metrics.RecordExchange("refresh", "retryable_failure")
+	}
+	r.retryRefresh(name, ec)
+}
+
 // retryRefresh arms a bounded backoff re-attempt on the registry context.
 func (r *exchangeRegistry) retryRefresh(name string, ec *exchangedCredential) {
 	r.mu.Lock()
@@ -830,11 +864,12 @@ func (r *exchangeRegistry) retryRefresh(name string, ec *exchangedCredential) {
 // ambient fallback). One goroutine per key, terminated by stopAll (context
 // cancellation aborts the in-flight exchange). Returns nil when nothing is
 // configured.
-func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, logger *slog.Logger) *exchangeRegistry {
+func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, logger *slog.Logger, metrics *infra.Metrics) *exchangeRegistry {
 	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
 		return nil
 	}
 	reg := newExchangeRegistry(ctx, client, logger)
+	reg.metrics = metrics
 	for name, xc := range secrets.ProviderKeyExchange {
 		reg.mu.Lock()
 		reg.configuredKeys[name] = true
@@ -842,6 +877,9 @@ func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *co
 		ec, err := exchangeCredentialFromConfig(xc, name, secrets, sm, providerKeyTokens)
 		if err != nil {
 			logger.Warn("exchanged credential unusable, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
+			if metrics != nil {
+				metrics.RecordExchange("initial_exchange", "refused_source")
+			}
 			continue
 		}
 		go func(name string, ec *exchangedCredential) {
