@@ -91,10 +91,11 @@ type stallReader struct {
 	// been drained, never deadlocking or dropping the stream tail.
 	pendingErr error
 	// keepaliveC ticks at the client-keepalive interval when the client-
-	// facing SSE keepalive is enabled (SetKeepaliveInterval): Read surfaces
-	// one errKeepaliveDue per tick so the copy loop can emit a liveness
-	// frame between upstream bytes. The ticker goroutine terminates on
-	// keepaliveStop (Close/DrainBuffered) or request-context cancellation.
+	// facing SSE keepalive is enabled (SetKeepaliveInterval): Read returns
+	// the keepalive frame AS READ DATA per tick (never a sentinel), so the
+	// frame flows to the client between upstream bytes. The ticker
+	// goroutine terminates on keepaliveStop (Close/DrainBuffered) or
+	// request-context cancellation.
 	keepaliveC        <-chan time.Time
 	keepaliveTicker   *time.Ticker
 	keepaliveStop     chan struct{}
@@ -135,10 +136,11 @@ func (sr *stallReader) SetThinkingActive(active bool) {
 }
 
 // SetKeepaliveInterval enables the client-facing SSE keepalive tick
-// (issue 9ded4c57): once per interval, Read surfaces errKeepaliveDue so the
-// copy loop can emit a liveness frame between upstream bytes. Idempotent
-// and no-op for d <= 0 (the knob is off). The ticker goroutine terminates
-// on keepaliveStop (Close/DrainBuffered) or request-context cancellation.
+// (issue 9ded4c57): once per interval, Read returns the keepalive frame AS
+// READ DATA (never a sentinel — the frame flows through the transforming
+// reader's scanner as an ordinary SSE comment). Idempotent and no-op for
+// d <= 0 (the knob is off). The ticker goroutine terminates on
+// keepaliveStop (Close/DrainBuffered) or request-context cancellation.
 func (sr *stallReader) SetKeepaliveInterval(d time.Duration) {
 	if d <= 0 {
 		return
