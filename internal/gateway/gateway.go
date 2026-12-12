@@ -427,10 +427,13 @@ func (ec *exchangedCredential) subjectCredential() ([]byte, bool) {
 }
 
 // exchangeRegistry owns the exchanged-credential runtime (issue d2e00e40):
-// one exchanger per exchanged provider key. The registry's context is its
-// own long-lived context, canceled only at process shutdown — reload
-// carries the registry (the #2723 trap: a per-build context would die on
-// reload and cancel every refresh timer).
+// one exchanger per exchanged provider key, ONE REGISTRY PER GATEWAY.
+// Every gateway builds a fresh registry on its own context; reload hands
+// ownership to the new gateway's instance — the old gateway keeps serving
+// its own view until it drains, and its Close cancels only its own
+// context. (A shared or carried registry was review round 1 BLOCKING B1:
+// the old gateway's Close killed the new lifecycle, pre-swap reconcile
+// leaked the subject, and no-op SIGHUPs blocked reload on STS I/O.)
 type exchangeRegistry struct {
 	mu             sync.Mutex
 	entries        map[string]*exchangedCredential
@@ -473,9 +476,10 @@ func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.
 	}
 }
 
-// pendingSeeds reports how many configured exchange keys have not yet
-// settled their initial seed — an entry present, or the seed failed
-// terminally (review round 2, MAJOR-1).
+// pendingSeeds reports how many configured exchange keys have neither a
+// live entry nor a terminally settled seed (landed or permanently
+// failed) — the outstanding work the pre-discovery seed wait covers
+// (review round 2, MAJOR-1).
 func (r *exchangeRegistry) pendingSeeds() int {
 	if r == nil {
 		return 0

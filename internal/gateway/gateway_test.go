@@ -1453,7 +1453,7 @@ func TestReloadRebuildsProdExchangeClient(t *testing.T) {
 	}
 }
 
-// TestExchangeTokenForRefusesConfiguredButAbsent (review round 2, MINOR-2 —
+// TestExchangedTokenForRefusesConfiguredButAbsent (review round 2, MINOR-2 —
 // restored coverage): the fail-closed seam — a key the document declares
 // exchanged but whose seed is absent (in flight, dropped, refused)
 // REFUSES: the static-table subject is never a fallback. The three call
@@ -1462,7 +1462,7 @@ func TestReloadRebuildsProdExchangeClient(t *testing.T) {
 // (verified by the round-2 reviewer); this restores the regression guard
 // deleted with the slice-3 pins, so there is no RED — the deletion was
 // the regression.
-func TestExchangeTokenForRefusesConfiguredButAbsent(t *testing.T) {
+func TestExchangedTokenForRefusesConfiguredButAbsent(t *testing.T) {
 	reg := newExchangeRegistry(context.Background(), nil, exchangeTestLogger())
 	defer reg.stopAll()
 	reg.mu.Lock()
