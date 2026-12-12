@@ -1147,3 +1147,198 @@ func TestBuildExchangeRegistryTableSubject(t *testing.T) {
 		t.Fatalf("exchange must authenticate with the SecureMem subject credential, got subject_token=%q", gotSubject)
 	}
 }
+
+// ---- slice 3 pins (reload reconcile + configured-key refusal) ----
+
+// exchangeReloadGateway builds a minimal gateway via newGateway (the
+// reload_quota_test pattern) so Reload can be exercised in-process.
+func exchangeReloadGateway(t *testing.T, ctx context.Context, cfg *config.Config, secrets *config.SecretsConfig) *NenyaGateway {
+	t.Helper()
+	gw := newGateway(ctx, *cfg, secrets, exchangeTestLogger(), false, nil, nil)
+	t.Cleanup(gw.Close)
+	return gw
+}
+
+// exchangeTestRegistryForGateway builds an exchange registry from the
+// secrets document using the given client (the server's own client — the
+// fleet transport cannot trust httptest certificates; same disclosed
+// pattern as TestBuildExchangeRegistryTableSubject), so reload pins can
+// attach a working registry to a gateway before exercising Reload.
+func exchangeTestRegistryForGateway(t *testing.T, ctx context.Context, client *http.Client, secrets *config.SecretsConfig) *exchangeRegistry {
+	t.Helper()
+	logger := exchangeTestLogger()
+	sm, _ := initSecureMem(secrets, logger, nil, nil)
+	if sm == nil {
+		t.Fatalf("secure memory unavailable; the reload pins need it")
+	}
+	t.Cleanup(sm.Destroy)
+	tokens := initProviderKeyTokens(sm, secrets, logger, nil)
+	reg := buildExchangeRegistry(ctx, client, secrets, sm, tokens, logger)
+	if reg == nil {
+		t.Fatalf("registry must build")
+	}
+	t.Cleanup(reg.stopAll)
+	return reg
+}
+
+// TestExchangedConfiguredKeyRefusesOnMiss: a key the document declares as
+// exchanged NEVER falls back to its static-table subject on a registry miss
+// — a failed initial exchange must refuse dispatch (GHSA-vjv9), both in the
+// key-provider closure and (implicitly) the gateway methods.
+func TestExchangedConfiguredKeyRefusesOnMiss(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"invalid_client"}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	secrets := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srv.URL},
+		},
+	}
+	logger := exchangeTestLogger()
+	sm, _ := initSecureMem(secrets, logger, nil, nil)
+	if sm == nil {
+		t.Fatalf("secure memory unavailable; the refusal pin needs it")
+	}
+	defer sm.Destroy()
+	providerKeyTokens := initProviderKeyTokens(sm, secrets, logger, nil)
+	reg := buildExchangeRegistry(context.Background(), srv.Client(), secrets, sm, providerKeyTokens, logger)
+	if reg == nil {
+		t.Fatalf("registry must build")
+	}
+	defer reg.stopAll()
+	if tok, ok := reg.lookup("sts"); ok {
+		t.Fatalf("a failed initial exchange must leave the key absent, got %q", tok)
+	}
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer", APIKey: "subject-cred"}}
+	kp := buildKeyProvider(sm, providerKeyTokens, providers, reg)
+	if k, ok := kp("sts"); ok {
+		t.Fatalf("a configured exchanged key must refuse on a registry miss, never inject the table subject, got %q", k)
+	}
+}
+
+// TestReloadReconcilesChangedSpec: a reload that changes an exchange spec
+// rebuilds that exchanger against the new endpoint while carrying the SAME
+// registry instance — the carried instance proves no timer-context kill
+// (#2723), and the old endpoint must see no further requests.
+func TestReloadReconcilesChangedSpec(t *testing.T) {
+	ctx := context.Background()
+	var muA, muB sync.Mutex
+	hitsA, hitsB := 0, 0
+	srvA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muA.Lock()
+		hitsA++
+		muA.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"endpoint-A-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muB.Lock()
+		hitsB++
+		muB.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"endpoint-B-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srvB.Close()
+	secrets1 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srvA.URL},
+		},
+	}
+	secrets2 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srvB.URL},
+		},
+	}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets1)
+	// Attach the pre-built working registry: Reload must carry THIS
+	// instance into the new gateway.
+	gw1.exchangeReg = exchangeTestRegistryForGateway(t, ctx, srvA.Client(), secrets1)
+	if got, ok := gw1.GetProviderAPIKey("sts"); !ok || string(got) != "endpoint-A-token" {
+		t.Fatalf("initial gateway must serve the exchanged token, got ok=%v %q", ok, got)
+	}
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets2)
+	t.Cleanup(gw2.Close)
+	if gw2.exchangeReg != gw1.exchangeReg {
+		t.Fatalf("reload must carry the SAME registry instance (the #2723 trap)")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tok, ok := gw2.GetProviderAPIKey("sts")
+		if ok && string(tok) == "endpoint-B-token" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reload never rebuilt the changed spec (ok=%v tok=%q)", ok, tok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	muA.Lock()
+	a := hitsA
+	muA.Unlock()
+	if a != 1 {
+		t.Fatalf("the old endpoint must see only its initial request, got %d", a)
+	}
+}
+
+// TestReloadRemovesTornDownKey: a reload that drops an exchange entry tears
+// the exchanger down — the key reverts to its plain provider_keys
+// credential (the legacy semantic) and the endpoint sees no further
+// requests.
+func TestReloadRemovesTornDownKey(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"endpoint-A-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	secrets1 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srv.URL},
+		},
+	}
+	secrets2 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+	}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets1)
+	// Attach the pre-built working registry (server-trusted client): the
+	// removal pin exercises the carried instance's teardown.
+	gw1.exchangeReg = exchangeTestRegistryForGateway(t, ctx, srv.Client(), secrets1)
+	if got, ok := gw1.GetProviderAPIKey("sts"); !ok || string(got) != "endpoint-A-token" {
+		t.Fatalf("initial gateway must serve the exchanged token, got ok=%v %q", ok, got)
+	}
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets2)
+	t.Cleanup(gw2.Close)
+	got, ok := gw2.GetProviderAPIKey("sts")
+	if !ok || string(got) != "subject-cred" {
+		t.Fatalf("a removed exchange entry must revert to its plain provider_keys credential, got ok=%v %q", ok, got)
+	}
+	if tok, ok := gw2.exchangeReg.lookup("sts"); ok {
+		t.Fatalf("the registry must not serve a torn-down key, got %q", tok)
+	}
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("the torn-down exchanger must see no further requests, got %d hits", hits)
+	}
+}

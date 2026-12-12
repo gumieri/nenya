@@ -329,6 +329,7 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	gw := buildGateway(cfg, secrets, secureClient, reasoningClient, ollamaClient, providers,
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
 		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
+	gw.exchangeReg = carriedExchange
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -400,12 +401,13 @@ func (ec *exchangedCredential) subjectCredential() ([]byte, bool) {
 // carries the registry (the #2723 trap: a per-build context would die on
 // reload and cancel every refresh timer).
 type exchangeRegistry struct {
-	mu      sync.Mutex
-	entries map[string]*exchangedCredential
-	ctx     context.Context
-	cancel  context.CancelFunc
-	client  *http.Client
-	logger  *slog.Logger
+	mu             sync.Mutex
+	entries        map[string]*exchangedCredential
+	configuredKeys map[string]bool // names the fresh document declares exchanged
+	ctx            context.Context
+	cancel         context.CancelFunc
+	client         *http.Client
+	logger         *slog.Logger
 }
 
 func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.Logger) *exchangeRegistry {
@@ -414,12 +416,88 @@ func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.
 	}
 	regCtx, cancel := context.WithCancel(ctx)
 	return &exchangeRegistry{
-		entries: make(map[string]*exchangedCredential),
-		ctx:     regCtx,
-		cancel:  cancel,
-		client:  client,
-		logger:  logger,
+		entries:        make(map[string]*exchangedCredential),
+		configuredKeys: make(map[string]bool),
+		ctx:            regCtx,
+		cancel:         cancel,
+		client:         client,
+		logger:         logger,
 	}
+}
+
+// configured reports whether the fresh document names providerName as an
+// exchanged key. For a configured key the lookup paths must serve the
+// exchanged token or REFUSE — the static-table subject is never a fallback.
+func (r *exchangeRegistry) configured(name string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.configuredKeys[name]
+}
+
+// reconcile aligns the registry with a freshly loaded secrets document
+// (SIGHUP): the configured-name set is refreshed, unchanged entries whose
+// subject source still matches keep their live exchanger and timer, changed
+// specs and drifted subject sources rebuild that exchanger (fail-closed: a
+// failed rebuild leaves the key configured-but-absent so dispatch refuses
+// rather than injecting a stale token or the subject), removed keys are torn
+// down, and new keys get their initial exchange. The registry instance and
+// its context survive — only per-entry timers are stopped (#2723).
+func (r *exchangeRegistry) reconcile(secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) {
+	if r == nil || secrets == nil {
+		return
+	}
+	r.mu.Lock()
+	_, teardown, seed := r.classifyReconcile(secrets, sm, providerKeyTokens)
+	for _, name := range teardown {
+		if ec := r.entries[name]; ec != nil && ec.timer != nil {
+			ec.timer.Stop()
+		}
+		delete(r.entries, name)
+	}
+	r.mu.Unlock()
+	for _, name := range seed {
+		xc := secrets.ProviderKeyExchange[name]
+		ec, err := exchangeCredentialFromConfig(xc, name, secrets, sm, providerKeyTokens)
+		if err != nil {
+			r.logger.Warn("exchanged credential unusable after reload, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
+			continue
+		}
+		if err := r.register(name, ec); err != nil {
+			r.logger.Warn("token exchange failed after reload, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
+			continue
+		}
+	}
+}
+
+// classifyReconcile sorts the current entries against the fresh document —
+// called with r.mu held: the configured-name set is refreshed, keepers
+// survive untouched, teardown names lose their timers and entries, and seed
+// names need (re-)registration (done outside the lock — it performs I/O).
+func (r *exchangeRegistry) classifyReconcile(secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) (map[string]*exchangedCredential, []string, []string) {
+	r.configuredKeys = make(map[string]bool, len(secrets.ProviderKeyExchange))
+	for name := range secrets.ProviderKeyExchange {
+		r.configuredKeys[name] = true
+	}
+	keep := make(map[string]*exchangedCredential, len(r.entries))
+	var teardown []string
+	for name, ec := range r.entries {
+		xc, ok := secrets.ProviderKeyExchange[name]
+		if !ok || !exchangeSpecEqual(ec.cfg, xc) || !sameSubjectSource(ec, name, secrets, sm, providerKeyTokens) {
+			teardown = append(teardown, name)
+			continue
+		}
+		keep[name] = ec
+	}
+	var seed []string
+	for name := range secrets.ProviderKeyExchange {
+		if _, ok := keep[name]; !ok {
+			seed = append(seed, name)
+		}
+	}
+	return keep, teardown, seed
 }
 
 // lookup returns a COPY of the current short-lived token for an exchanged
@@ -612,31 +690,75 @@ func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *co
 	}
 	reg := newExchangeRegistry(ctx, client, logger)
 	for name, xc := range secrets.ProviderKeyExchange {
-		ec := &exchangedCredential{cfg: xc}
-		if xc.Subject != "" {
-			resolved := secrets.ProviderKeyExchangeSubjects[name]
-			if resolved == "" {
-				logger.Warn("exchanged credential has an unresolvable explicit subject, refusing dispatch for this key (fail-closed)", "key", name)
-				continue
-			}
-			ec.subjectStatic = []byte(resolved)
-		} else if ref, ok := providerKeyTokens[name]; ok && sm != nil {
-			ec.sm, ec.subjectRef = sm, ref
-		} else {
-			logger.Warn("exchanged credential has no provider_keys subject entry, refusing dispatch for this key (fail-closed)", "key", name)
+		reg.mu.Lock()
+		reg.configuredKeys[name] = true
+		reg.mu.Unlock()
+		ec, err := exchangeCredentialFromConfig(xc, name, secrets, sm, providerKeyTokens)
+		if err != nil {
+			logger.Warn("exchanged credential unusable, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
 			continue
 		}
 		if err := reg.register(name, ec); err != nil {
-			logger.Warn("initial token exchange failed, refusing dispatch for this key (fail-closed)", "key", name, "err", err)
+			logger.Warn("initial token exchange failed, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
 			continue
 		}
 	}
 	return reg
 }
 
+// exchangeCredentialFromConfig resolves one exchange entry into a runtime
+// credential: the explicit subject's load-resolved env:/file: value, or the
+// table-subject key's SecureMem reference. Shared by first boot and reload
+// reconcile so both paths apply identical fail-closed rules.
+func exchangeCredentialFromConfig(xc config.ProviderKeyExchangeConfig, name string, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) (*exchangedCredential, error) {
+	ec := &exchangedCredential{cfg: xc}
+	if xc.Subject != "" {
+		resolved := secrets.ProviderKeyExchangeSubjects[name]
+		if resolved == "" {
+			return nil, fmt.Errorf("explicit subject reference not resolved at load")
+		}
+		ec.subjectStatic = []byte(resolved)
+		return ec, nil
+	}
+	if ref, ok := providerKeyTokens[name]; ok && sm != nil {
+		ec.sm, ec.subjectRef = sm, ref
+		return ec, nil
+	}
+	return nil, fmt.Errorf("no provider_keys subject entry")
+}
+
+// exchangeSpecEqual reports whether two exchange specs are configurationally
+// identical (reload keeps the live exchanger only when nothing changed).
+func exchangeSpecEqual(a, b config.ProviderKeyExchangeConfig) bool {
+	return a.TokenEndpoint == b.TokenEndpoint && a.Subject == b.Subject &&
+		a.GrantType == b.GrantType && a.Scopes == b.Scopes &&
+		a.Audience == b.Audience && a.RequestedTokenType == b.RequestedTokenType &&
+		a.PreRotationSeconds == b.PreRotationSeconds
+}
+
+// sameSubjectSource reports whether the entry's subject source still matches
+// the fresh document: table-subject keys must reference the CURRENT SecureMem
+// instance (a reload builds a new one, so table-subject entries re-exchange
+// on every reload — bounded, and required because the old instance is
+// destroyed with the old gateway); explicit-subject keys match on the freshly
+// resolved bytes, so a rotated env:/file: value rebuilds the exchanger.
+func sameSubjectSource(ec *exchangedCredential, name string, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) bool {
+	if ec.cfg.Subject != "" {
+		fresh := secrets.ProviderKeyExchangeSubjects[name]
+		return string(ec.subjectStatic) == fresh
+	}
+	return ec.sm == sm && ec.subjectRef == providerKeyTokens[name]
+}
+
 func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider, registry *exchangeRegistry) func(providerName string) ([]byte, bool) {
 	return func(providerName string) ([]byte, bool) {
 		if registry != nil {
+			if registry.configured(providerName) {
+				// A configured exchanged key NEVER falls back to its
+				// static-table subject: serve the exchanged token or
+				// refuse (GHSA-vjv9 — the subject is never injected).
+				return registry.lookup(providerName)
+			}
 			if tok, ok := registry.lookup(providerName); ok {
 				return tok, true
 			}
@@ -1795,6 +1917,11 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// MCP transports report into the process-wide instance instead of an
 	// orphaned one (the field assignment below then matches what they hold).
 	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeReg)
+	// Exchanged credentials: the registry instance itself was carried INTO
+	// newGateway; reconcile its entries with the fresh document — changed
+	// specs and drifted subject sources rebuild, removed keys tear down,
+	// new keys exchange (fail-closed on failure).
+	newGW.exchangeReg.reconcile(secrets, newGW.SecureMem, newGW.ProviderKeyTokens)
 
 	newGW.Stats = g.Stats
 	newGW.Metrics = g.Metrics
@@ -2631,6 +2758,12 @@ func (g *NenyaGateway) AgentHasMCPServer(agentName, serverName string) bool {
 }
 
 func (g *NenyaGateway) GetProviderAPIKey(providerName string) ([]byte, bool) {
+	// A configured exchanged key serves the exchanged token or REFUSES —
+	// never the SecureMem subject (GHSA-vjv9).
+	if g.exchangeReg.configured(providerName) {
+		tok, ok := g.exchangeReg.lookup(providerName)
+		return tok, ok
+	}
 	// Exchanged credentials shadow the static table (issue d2e00e40): the
 	// injected value is always the short-lived token, never the subject.
 	if tok, ok := g.exchangeReg.lookup(providerName); ok {
@@ -2766,6 +2899,12 @@ func (g *NenyaGateway) selectPreferredAccountKey(ctx context.Context, providerNa
 // Returns the key, the selected account name (empty if not using multi-account), and
 // whether a key was found.
 func (g *NenyaGateway) GetProviderAPIKeyForModel(ctx context.Context, providerName, model string) ([]byte, string, bool) {
+	// A configured exchanged key serves the exchanged token or REFUSES —
+	// never an account's subject credential (GHSA-vjv9).
+	if g.exchangeReg.configured(providerName) {
+		tok, ok := g.exchangeReg.lookup(providerName)
+		return tok, "", ok
+	}
 	// Exchanged credentials shadow account selection too (issue d2e00e40):
 	// the injected value is the short-lived token; accounts hold only the
 	// subject credential, which must never be injected directly.
