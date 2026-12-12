@@ -582,12 +582,15 @@ func TestAdminSurfacePermissionSweep(t *testing.T) {
 		{"GET", "/v1/models", true, true, true},
 		{"GET", "/debug/pprof/", true, true, false},
 		{"GET", "/debug/pprof/profile", true, true, false},
-		// Role-default axis (74b28dbf): a user key's "all non-admin
-		// endpoints" grant covers /v1/responses/{id} sub-paths too — the
-		// EXACT-match denial lives on the allowed_endpoints axis and is
-		// pinned in TestAuthorizeEndpointAllowedEndpointsOverride.
-		// /v1/systemone and /v1/pipeline/preview are non-admin POST
-		// surfaces (user yes, read-only no).
+		// RBAC-axis pins (74b28dbf round-2) — the sweep exercises
+		// AuthorizeEndpoint only. The role-default grant covers
+		// /v1/responses/{id} sub-paths for user; the EXACT-match denial
+		// lives on the allowed_endpoints axis, pinned against a real
+		// parent entry in TestAuthorizeEndpointAllowedEndpointsOverride.
+		// /v1/systemone is user-accessible end to end. /v1/pipeline/
+		// preview is user-true on THIS axis but admin-only at the handler
+		// (preview.go isAdminKey -> 403 admin_required) — the AGENTS.md
+		// user list deliberately omits it.
 		{"GET", "/v1/responses/resp_123", true, true, false},
 		{"POST", "/v1/systemone", true, true, false},
 		{"POST", "/v1/pipeline/preview", true, true, false},
@@ -623,21 +626,24 @@ func TestAdminSurfacePermissionSweep(t *testing.T) {
 // would be a semantics change, which this pin makes a conscious decision.
 func TestAuthorizeEndpointAllowedEndpointsOverride(t *testing.T) {
 	restricted := &config.ApiKey{Name: "restricted", Token: "allowlist-pin-token-0123456789", Roles: []string{"user"}, Enabled: true,
-		AllowedEndpoints: []string{"GET /v1/models"}}
+		AllowedEndpoints: []string{"GET /v1/models", "GET /v1/responses"}}
 	if !AuthorizeEndpoint(restricted, "GET", "/v1/models") {
 		t.Error("allowlisted endpoint must be allowed for a non-admin key")
 	}
 	if AuthorizeEndpoint(restricted, "POST", "/v1/chat/completions") {
 		t.Error("non-allowlisted endpoint must be denied even for a role that would allow it")
 	}
+	if !AuthorizeEndpoint(restricted, "GET", "/v1/responses") {
+		t.Error("the allowlisted parent path itself must stay allowed")
+	}
 	if AuthorizeEndpoint(restricted, "GET", "/v1/responses/resp_123") {
-		t.Error("EXACT-match boundary (74b28dbf): a /v1/responses/{id} sub-path must not be covered by a /v1/responses allowlist entry")
+		t.Error("EXACT-match boundary (74b28dbf): a /v1/responses/{id} sub-path must not be covered by its parent-path allowlist entry (GET /v1/responses)")
 	}
 	if AuthorizeEndpoint(restricted, "GET", "/healthz") {
 		t.Error("a non-allowlisted read-only surface must be denied under an allowlist")
 	}
 	admin := &config.ApiKey{Name: "admin", Token: "allowlist-pin-token-0123456789", Roles: []string{"admin"}, Enabled: true,
-		AllowedEndpoints: []string{"GET /v1/models"}}
+		AllowedEndpoints: []string{"GET /v1/models", "GET /v1/responses"}}
 	if !AuthorizeEndpoint(admin, "POST", "/v1/chat/completions") {
 		t.Error("admin precedes the allowlist and stays unrestricted")
 	}

@@ -93,8 +93,6 @@ func rolesRecognized(apiKey *config.ApiKey) bool {
 	return true
 }
 
-// AuthorizeAgent checks if the key is allowed to access the given agent.
-// Admin keys have unrestricted access to all agents.
 // HasAdminRole reports whether the key carries the admin role in any of
 // its role entries. The Authorize* entry points delegate their admin
 // bypass here so the bypass semantics stay defined in exactly one place
@@ -111,6 +109,8 @@ func HasAdminRole(apiKey *config.ApiKey) bool {
 	return false
 }
 
+// AuthorizeAgent checks if the key is allowed to access the given agent.
+// Admin keys have unrestricted access to all agents.
 // An empty AllowedAgents list grants access to all agents.
 // Returns false if the key is nil, carries an unrecognized role, or the
 // agent is not in the allowed list.
