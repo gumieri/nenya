@@ -768,6 +768,16 @@ func resolveTargetFormatURLs(m config.AgentModel, providers map[string]*config.P
 	return formatURLs
 }
 
+// CoolKeyFor builds the circuit-breaker bookkeeping key for an
+// (agent, provider, model) triple — the namespace's SINGLE construction
+// site (NENYA-395 remediation): the model component is canonicalized
+// (util.CanonicalModelKey) so spelling variants of one model share one
+// circuit, and every consumer of the key namespace MUST build through
+// this constructor rather than composing the string by hand.
+func CoolKeyFor(agentName, provider, model string) string {
+	return agentName + ":" + provider + ":" + util.CanonicalModelKey(model)
+}
+
 // buildTarget builds a single upstream target for the given model entry,
 // reporting ok=false when the entry is skipped (context fit, capabilities,
 // provider availability, unknown provider).
@@ -808,7 +818,7 @@ func (a *AgentState) buildTarget(ctx context.Context, opts TargetBuildOpts, m co
 		URL:             p,
 		Model:           m.Model,
 		Format:          resolveTargetFormat(m.Model, &m, catalog),
-		CoolKey:         opts.AgentName + ":" + m.Provider + ":" + util.CanonicalModelKey(m.Model),
+		CoolKey:         CoolKeyFor(opts.AgentName, m.Provider, m.Model),
 		Provider:        m.Provider,
 		MaxOutput:       maxOut,
 		MaxContext:      maxCtx,

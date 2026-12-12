@@ -539,9 +539,13 @@ func pinHoldThroughBench(req *chatRequest, gw *gateway.NenyaGateway, agent confi
 			return true
 		}
 	}
-	// Model-locked targets are dropped from the list at build; the lock is
-	// keyed by the same CoolKey the builder queries.
-	return gw.AgentState.CB.IsModelLocked(req.ModelName + ":" + pin.Provider + ":" + pin.Model)
+	// Model-locked targets are dropped from the list at build; the hold
+	// queries the same key namespace through the shared constructor
+	// (routing.CoolKeyFor — one build site for the agent:provider:model
+	// key, canonical model component; NENYA-395 remediation: the
+	// verbatim hand composition missed locks written under the
+	// canonical spelling and migrated warm sessions).
+	return gw.AgentState.CB.IsModelLocked(routing.CoolKeyFor(req.ModelName, pin.Provider, pin.Model))
 }
 
 // pinSessionTarget records the first active target as the session's pin when
