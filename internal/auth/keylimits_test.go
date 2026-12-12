@@ -97,3 +97,45 @@ func TestKeyUsageTracker_Concurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestKeyUsageTracker_DailyOutputBudget pins the per-identity OUTPUT daily
+// ceiling (issue 72939dae slice 2): the reservation mirrors ChargeKeyTokens
+// semantics — fits, denial consumes nothing, new UTC day resets, unlimited
+// when the budget is unset — but against a SEPARATE counter so an identity
+// total-token budget and an output ceiling cannot consume each other.
+// RED recorded as symbol-absent: ChargeKeyOutputTokens did not exist when
+// this pin was written (disclosed RED mode).
+func TestKeyUsageTracker_DailyOutputBudget(t *testing.T) {
+	now := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	tr := NewKeyUsageTracker(func() time.Time { return now })
+
+	if !tr.ChargeKeyOutputTokens("k", 1000, 600) {
+		t.Fatal("first output reservation should fit")
+	}
+	if tr.ChargeKeyOutputTokens("k", 1000, 500) {
+		t.Fatal("output reservation exceeding the ceiling must be denied")
+	}
+	// Denied charge must not consume the output budget: 400 still fits.
+	if !tr.ChargeKeyOutputTokens("k", 1000, 400) {
+		t.Fatal("400 should fit in remaining 400")
+	}
+	if tr.ChargeKeyOutputTokens("k", 1000, 1) {
+		t.Fatal("output ceiling exhausted")
+	}
+	// The output counter must be independent of the total-token counter:
+	// a full total budget must not block output, and vice versa.
+	if !tr.ChargeKeyTokens("k", 1000, 1000) {
+		t.Fatal("total-token budget must be a separate counter")
+	}
+	now = now.Add(24 * time.Hour)
+	if !tr.ChargeKeyOutputTokens("k", 1000, 1000) {
+		t.Fatal("new UTC day should reset the output ceiling")
+	}
+	// Unlimited semantics: unset budget (0) and non-positive tokens allow.
+	if !tr.ChargeKeyOutputTokens("k", 0, 1<<30) {
+		t.Fatal("unset daily output ceiling must be unlimited")
+	}
+	if !tr.ChargeKeyOutputTokens("k", 1000, 0) {
+		t.Fatal("non-positive reservation must be a no-op allow")
+	}
+}

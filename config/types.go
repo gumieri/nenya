@@ -2144,6 +2144,15 @@ type ApiKey struct {
 	// TokenBudgetDaily caps the token estimate this key can reserve per
 	// UTC day (0 = unlimited). Estimates are non-refundable reservations.
 	TokenBudgetDaily int `json:"token_budget_daily,omitempty"`
+	// MaxOutputTokensPerRequest caps the output reservation this key can
+	// ask for per request (0 = unlimited): the effective output becomes
+	// min(client cap, model max_output, this ceiling), and a client cap
+	// above the ceiling is clamped in the dispatched payload (72939dae).
+	MaxOutputTokensPerRequest int `json:"max_output_tokens_per_request,omitempty"`
+	// MaxOutputTokensPerDay caps the OUTPUT tokens this key can reserve
+	// per UTC day (0 = unlimited), charged as a non-refundable
+	// pre-dispatch reservation beside TokenBudgetDaily (72939dae).
+	MaxOutputTokensPerDay int `json:"max_output_tokens_per_day,omitempty"`
 	// BudgetTier is the key's priority against provider daily budgets:
 	// "always" (default) is served even when a provider's budget is
 	// exhausted; "fill" is rejected while the provider budget has no

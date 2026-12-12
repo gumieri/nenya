@@ -1519,3 +1519,44 @@ func TestValidateExchangeAccountsOverlap(t *testing.T) {
 		t.Errorf("accounts without an exchange entry are fine, got: %v", errs)
 	}
 }
+
+// TestValidateKeyLimitsRejectsNegativeIdentityOutputCeilings pins the
+// per-identity output ceilings' load rejection (issue 72939dae slice 2,
+// RED-first): a negative per-request ceiling would clamp the effective
+// output to a nonsense reservation and a negative daily ceiling would
+// silently deny every request — both must refuse the load like the
+// existing token_budget_daily check.
+func TestValidateKeyLimitsRejectsNegativeIdentityOutputCeilings(t *testing.T) {
+	secrets := &SecretsConfig{
+		ApiKeys: map[string]ApiKey{
+			"neg": {Name: "neg", Token: "negative-ceiling-token-123", Roles: []string{"user"}, Enabled: true,
+				MaxOutputTokensPerRequest: -5, MaxOutputTokensPerDay: -7},
+		},
+	}
+	errs := validateKeyLimits(&Config{}, secrets)
+	for _, want := range []string{
+		`api_keys["neg"].max_output_tokens_per_request must be non-negative, got -5`,
+		`api_keys["neg"].max_output_tokens_per_day must be non-negative, got -7`,
+	} {
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("negative identity ceiling not rejected (want %q): %v", want, errs)
+		}
+	}
+
+	// Zero (unlimited) and positive values pass cleanly.
+	fine := &SecretsConfig{
+		ApiKeys: map[string]ApiKey{
+			"ok": {Name: "ok", Token: "positive-ceiling-token-12", Roles: []string{"user"}, Enabled: true,
+				MaxOutputTokensPerRequest: 100, MaxOutputTokensPerDay: 0},
+		},
+	}
+	if errs := validateKeyLimits(&Config{}, fine); len(errs) != 0 {
+		t.Fatalf("zero/positive ceilings must pass, got: %v", errs)
+	}
+}

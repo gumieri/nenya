@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -481,4 +483,117 @@ func TestAlwaysTierIgnoresExhaustedProviderBudget(t *testing.T) {
 	if entry, ok := providers["p2"].(map[string]int); ok && entry["day_tokens"] != 0 {
 		t.Errorf("provider p2 day_tokens = %d, want 0 (never dispatched)", entry["day_tokens"])
 	}
+}
+
+// TestIdentityOutputCeilingClampsDispatch pins the per-identity output
+// ceilings at the dispatch seam (issue 72939dae slice 2, RED-first
+// behavioral): (1) a client cap above the key's max_output_tokens_per_request
+// is clamped in the dispatched payload (smaller-cap-wins, NENYA-179); (2) a
+// payload without a usable cap is NOT injected with one — the ceiling binds
+// via the reservation and daily charge instead, the gateway never invents a
+// cap the client did not send; (3) a key whose max_output_tokens_per_day
+// cannot admit the reserved output gets the typed key_budget 429 with the
+// upstream never contacted.
+func TestIdentityOutputCeilingClampsDispatch(t *testing.T) {
+	captureUpstream := func(t *testing.T) (*httptest.Server, func() string, *atomic.Int32) {
+		t.Helper()
+		var mu sync.Mutex
+		var lastBody []byte
+		var calls atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			lastBody = b
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+		}))
+		t.Cleanup(up.Close)
+		return up, func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			return string(lastBody)
+		}, &calls
+	}
+
+	send := func(t *testing.T, p *Proxy, reqBody string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+		req.Header.Set("Authorization", "Bearer budget-key-token-1234567890")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+	reqBody := func(maxTokens string) string {
+		body := `{"model":"test-agent","stream":false,` + maxTokens + `"messages":[{"role":"user","content":"please tell me a fairly long story about dragons and castles and the many adventures of their keepers in the high mountains"}]}`
+		return body
+	}
+
+	t.Run("client cap clamped to identity ceiling", func(t *testing.T) {
+		up, body, calls := captureUpstream(t)
+		p, _ := budgetChainProxy(t, []config.ProviderConfig{
+			{URL: up.URL, AuthStyle: "none"},
+		}, config.ApiKey{
+			Token:                     "budget-key-token-1234567890",
+			MaxOutputTokensPerRequest: 100,
+		}, 600, 10_000_000)
+
+		rec := send(t, p, reqBody(`"max_tokens":5000,`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var dispatched map[string]any
+		if err := json.Unmarshal([]byte(body()), &dispatched); err != nil {
+			t.Fatalf("upstream body not JSON: %v (%q)", err, body())
+		}
+		if got := dispatched["max_tokens"]; got != float64(100) {
+			t.Errorf("dispatched max_tokens = %v, want the identity ceiling 100 (client asked 5000)", got)
+		}
+		if calls.Load() != 1 {
+			t.Errorf("upstream dispatched %d times, want 1", calls.Load())
+		}
+	})
+
+	t.Run("absent cap is not injected", func(t *testing.T) {
+		up, body, calls := captureUpstream(t)
+		p, _ := budgetChainProxy(t, []config.ProviderConfig{
+			{URL: up.URL, AuthStyle: "none"},
+		}, config.ApiKey{
+			Token:                     "budget-key-token-1234567890",
+			MaxOutputTokensPerRequest: 100,
+		}, 600, 10_000_000)
+
+		rec := send(t, p, reqBody(""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(body(), "max_tokens") {
+			t.Errorf("gateway must not invent a cap the client did not send, dispatched: %s", body())
+		}
+		if calls.Load() != 1 {
+			t.Errorf("upstream dispatched %d times, want 1", calls.Load())
+		}
+	})
+
+	t.Run("daily output ceiling denies with key_budget", func(t *testing.T) {
+		up, _, calls := captureUpstream(t)
+		p, _ := budgetChainProxy(t, []config.ProviderConfig{
+			{URL: up.URL, AuthStyle: "none"},
+		}, config.ApiKey{
+			Token:                 "budget-key-token-1234567890",
+			MaxOutputTokensPerDay: 1,
+		}, 600, 10_000_000)
+
+		rec := send(t, p, reqBody(`"max_tokens":5000,`))
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 key_budget, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "key_budget") {
+			t.Errorf("denial must name the closed key_budget vocabulary: %s", rec.Body.String())
+		}
+		if calls.Load() != 0 {
+			t.Errorf("upstream must never see a budget-denied request, dispatched %d times", calls.Load())
+		}
+	})
 }

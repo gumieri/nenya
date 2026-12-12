@@ -211,6 +211,9 @@ type retryLoop struct {
 	// keyBudgetCharged ensures the per-key daily token budget is charged
 	// once per request, not per failover attempt (NENYA-20).
 	keyBudgetCharged bool
+	// keyOutputCharged latches the per-identity OUTPUT daily charge the
+	// same way (issue 72939dae): one reservation per logical request.
+	keyOutputCharged bool
 	// providerBudgetSkipped records that at least one target was skipped
 	// because its provider's daily budget was exhausted, and upstreamReached
 	// records that at least one target actually attempted an upstream call
@@ -501,6 +504,11 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 // newRetryLoop creates a retryLoop with the given parameters.
 func newRetryLoop(p *Proxy, gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, opts forwardOptions) (*retryLoop, error) {
 	ctxLogger := gw.Logger.With("operation", "forward", "agent", opts.AgentName, "api_key", opts.KeyRef)
+
+	// Identity output ceiling (72939dae): clamp the dispatched output cap
+	// before the payload bytes are captured, so every attempt and
+	// continuation carries the clamped cap.
+	clampIdentityOutputCeiling(gw, opts.Payload, opts.APIKey)
 
 	originalPayload, err := json.Marshal(opts.Payload)
 	if err != nil {
@@ -968,6 +976,90 @@ func reserveKeyBudget(gw *gateway.NenyaGateway, key *config.ApiKey, tokenCount i
 	return "", false
 }
 
+// reserveKeyOutputBudget charges the request's effective output against the
+// key's per-identity daily OUTPUT ceiling (issue 72939dae) beside
+// reserveKeyBudget's total-token charge. The reservation is the effective
+// output min-chain (client cap / model cap, NENYA-179) clamped by the key's
+// per-request ceiling; an unknown output (no usable caps anywhere) reserves
+// the ceiling itself — the same conservative doctrine that bounds worst-case
+// spend by the configured limit. Non-refundable, charged once per logical
+// request (the caller latches). Denial reuses the closed key_budget
+// vocabulary; the Warn log distinguishes the output ceiling for operators.
+func reserveKeyOutputBudget(gw *gateway.NenyaGateway, key *config.ApiKey, payload map[string]any, targets []routing.UpstreamTarget) (string, bool) {
+	if key == nil || key.MaxOutputTokensPerDay <= 0 {
+		return "", false
+	}
+	declared := 0
+	if len(targets) > 0 {
+		declared = targets[0].MaxOutput
+	}
+	reservation := util.EffectiveOutputTokens(payload, declared)
+	if ceiling := key.MaxOutputTokensPerRequest; ceiling > 0 && (reservation <= 0 || ceiling < reservation) {
+		reservation = ceiling
+	}
+	if reservation <= 0 {
+		return "", false
+	}
+	if !gw.KeyUsage.ChargeKeyOutputTokens(key.Name, key.MaxOutputTokensPerDay, reservation) {
+		if gw.Logger != nil {
+			gw.Logger.Warn("identity output budget exhausted",
+				"api_key", key.Name,
+				"daily_output_budget", key.MaxOutputTokensPerDay,
+				"reservation", reservation)
+		}
+		return "key_budget", true
+	}
+	return "", false
+}
+
+// clampIdentityOutputCeiling applies the key's per-identity per-request
+// output ceiling to the dispatched payload (issue 72939dae): a client cap
+// above the ceiling is clamped to it (smaller-cap-wins, NENYA-179) across
+// both cap spellings. A payload without a usable cap is left untouched —
+// the gateway never invents a cap the client did not send; the ceiling
+// still binds through the reservation and the daily output charge. Called
+// before the retry loop captures its payload bytes, so every attempt and
+// continuation dispatches the clamped cap.
+func clampIdentityOutputCeiling(gw *gateway.NenyaGateway, payload map[string]any, key *config.ApiKey) {
+	if key == nil || key.MaxOutputTokensPerRequest <= 0 || len(payload) == 0 {
+		return
+	}
+	// EffectiveOutputTokens resolves the usable cap across both spellings
+	// (NENYA-179) and returns the declared fallback (0 here) when the
+	// payload carries no usable cap.
+	clientCap := util.EffectiveOutputTokens(payload, 0)
+	if clientCap <= 0 || clientCap <= key.MaxOutputTokensPerRequest {
+		return
+	}
+	for _, param := range []string{"max_tokens", "max_completion_tokens"} {
+		if clampCapParam(gw, payload, param, clientCap, key) {
+			return
+		}
+	}
+}
+
+// clampCapParam clamps the one payload param that holds the usable client
+// cap — the ceiling only applies to the spelling that carried it — and logs
+// the clamp for operators. Returns whether it clamped.
+func clampCapParam(gw *gateway.NenyaGateway, payload map[string]any, param string, clientCap int, key *config.ApiKey) bool {
+	raw, ok := payload[param]
+	if !ok {
+		return false
+	}
+	if util.EffectiveOutputTokens(map[string]any{param: raw}, 0) != clientCap {
+		return false // not the spelling that held the usable cap
+	}
+	payload[param] = key.MaxOutputTokensPerRequest
+	if gw.Logger != nil {
+		gw.Logger.Info("identity output ceiling applied",
+			"api_key", key.Name,
+			"param", param,
+			"client_cap", clientCap,
+			"identity_ceiling", key.MaxOutputTokensPerRequest)
+	}
+	return true
+}
+
 // enforceBudgets charges the per-key daily token budget once per logical
 // request, latching the charge so a failover sweep cannot reserve twice. It
 // returns denied=true with the reason ("key_budget"); the caller writes the
@@ -982,6 +1074,12 @@ func (rl *retryLoop) enforceBudgets() (bool, string) {
 	if !rl.keyBudgetCharged {
 		rl.keyBudgetCharged = true
 		if reason, denied := reserveKeyBudget(rl.gw, rl.opts.APIKey, rl.opts.TokenCount); denied {
+			return true, reason
+		}
+	}
+	if !rl.keyOutputCharged {
+		rl.keyOutputCharged = true
+		if reason, denied := reserveKeyOutputBudget(rl.gw, rl.opts.APIKey, rl.opts.Payload, rl.opts.Targets); denied {
 			return true, reason
 		}
 	}

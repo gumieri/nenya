@@ -1744,17 +1744,7 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 	var errs []string
 	if secrets != nil {
 		for name, k := range secrets.ApiKeys {
-			if k.RatelimitMaxRPM < 0 {
-				errs = append(errs, fmt.Sprintf("api_keys[%q].ratelimit_max_rpm must be non-negative, got %d", name, k.RatelimitMaxRPM))
-			}
-			if k.TokenBudgetDaily < 0 {
-				errs = append(errs, fmt.Sprintf("api_keys[%q].token_budget_daily must be non-negative, got %d", name, k.TokenBudgetDaily))
-			}
-			switch k.BudgetTier {
-			case "", "always", "fill":
-			default:
-				errs = append(errs, fmt.Sprintf("api_keys[%q].budget_tier: invalid value %q, must be one of always, fill", name, k.BudgetTier))
-			}
+			errs = append(errs, validateApiKeyLimits(name, k)...)
 		}
 	}
 	for name, p := range cfg.Providers {
@@ -1766,6 +1756,31 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 				errs = append(errs, fmt.Sprintf("providers[%q].peak_windows: %v", name, err))
 			}
 		}
+	}
+	return errs
+}
+
+// validateApiKeyLimits checks one key's rate-limit/budget fields for load
+// rejection — negative ceilings would poison reservation arithmetic or
+// silently deny every request (72939dae added the two output ceilings).
+func validateApiKeyLimits(name string, k ApiKey) []string {
+	var errs []string
+	if k.RatelimitMaxRPM < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].ratelimit_max_rpm must be non-negative, got %d", name, k.RatelimitMaxRPM))
+	}
+	if k.TokenBudgetDaily < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].token_budget_daily must be non-negative, got %d", name, k.TokenBudgetDaily))
+	}
+	if k.MaxOutputTokensPerRequest < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].max_output_tokens_per_request must be non-negative, got %d", name, k.MaxOutputTokensPerRequest))
+	}
+	if k.MaxOutputTokensPerDay < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].max_output_tokens_per_day must be non-negative, got %d", name, k.MaxOutputTokensPerDay))
+	}
+	switch k.BudgetTier {
+	case "", "always", "fill":
+	default:
+		errs = append(errs, fmt.Sprintf("api_keys[%q].budget_tier: invalid value %q, must be one of always, fill", name, k.BudgetTier))
 	}
 	return errs
 }
