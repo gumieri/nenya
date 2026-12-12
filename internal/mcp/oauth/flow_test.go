@@ -202,6 +202,46 @@ func TestRefreshTokens(t *testing.T) {
 	}
 }
 
+// TestToken4xxWithoutErrorObjectNeverRetries pins 60f362af: a 4xx token
+// response whose body is NOT an RFC 6749 §5.2 error object (a proxy's
+// 404 HTML page, a malformed 400 body) is a DEFINITIVE client-class
+// answer — retrying cannot change it. The pin drives the public refresh
+// path with the real retry budget (tokenExchangeAttempts) and asserts
+// the endpoint saw EXACTLY ONE round-trip for 4xx-no-object, while the
+// 5xx control row keeps the §8 transient-retry mandate (budget spent).
+func TestToken4xxWithoutErrorObjectNeverRetries(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		status  int
+		body    string
+		wantRun int
+	}{
+		{name: "404-html-no-error-object", status: http.StatusNotFound, body: "<html>gateway route not found</html>", wantRun: 1},
+		{name: "400-malformed-no-error-object", status: http.StatusBadRequest, body: "completely not json", wantRun: 1},
+		{name: "502-still-retries", status: http.StatusBadGateway, body: "<html>bad gateway</html>", wantRun: tokenExchangeAttempts},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer up.Close()
+			client := &http.Client{Timeout: 5 * time.Second}
+			m := &ServerMetadata{TokenEndpoint: up.URL}
+			_, err := RefreshTokens(context.Background(), client, m, "client-1", "", "rt-stored")
+			if err == nil {
+				t.Fatal("a non-200 token response must fail the exchange")
+			}
+			if got := calls.Load(); got != int32(tt.wantRun) {
+				t.Fatalf("token endpoint saw %d round-trips, want %d (a 4xx without an OAuth error object must not retry; 5xx retries to budget)", got, tt.wantRun)
+			}
+		})
+	}
+}
+
 func TestParseTokenResponse_RejectsErrorObject(t *testing.T) {
 	if _, err := ParseTokenResponse([]byte(`{"error":"server_error","error_description":"boom"}`)); err == nil || !strings.Contains(err.Error(), "server_error: boom") {
 		t.Fatalf("err = %v, want the rune-safe error-object message", err)

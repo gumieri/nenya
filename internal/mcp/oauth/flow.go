@@ -224,7 +224,8 @@ func ParseTokenResponse(body []byte) (*StoredTokens, error) {
 // redirect echoed, and — for a confidential client — the secret via
 // BASIC auth (the id also stays in the body; RFC 6749 §2.3.1).
 // Transient transport failures and 5xx retry (§8 mandate); a
-// token-endpoint ERROR OBJECT is definitive and never retries.
+// token-endpoint ERROR OBJECT is definitive and never retries, and a
+// 4xx WITHOUT one is definitive too (60f362af — never retried).
 func ExchangeCode(ctx context.Context, client *http.Client, m *ServerMetadata, clientID, clientSecret, redirectURI, verifier, code string) (*StoredTokens, error) {
 	if m == nil || m.TokenEndpoint == "" {
 		return nil, fmt.Errorf("token endpoint missing from server metadata")
@@ -257,7 +258,12 @@ func RefreshTokens(ctx context.Context, client *http.Client, m *ServerMetadata, 
 // tokenPOST performs one retrying token-endpoint exchange. A nil
 // client is rejected — the caller owns its timeouts (a hung token
 // exchange would wedge the whole flow); the wiring slice gates the
-// client's construction.
+// client's construction. Retry classes: transport errors and 5xx retry
+// to the budget; a response with an RFC 6749 §5.2 error object is
+// definitive (parsed, never retried); a 4xx WITHOUT an error object is
+// definitive too (60f362af — PermanentError stops the budget at the
+// first answer, since retrying a client-class response cannot change
+// it).
 func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, clientSecret string, form url.Values) (*StoredTokens, error) {
 	if client == nil {
 		return nil, fmt.Errorf("token exchange requires an HTTP client with explicit timeouts")
@@ -289,7 +295,16 @@ func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, cli
 				body = b
 				return nil
 			}
-			return fmt.Errorf("token endpoint %d: %s", resp.StatusCode, truncateRuneSafe(strings.TrimSpace(string(b)), 120))
+			err := fmt.Errorf("token endpoint %d: %s", resp.StatusCode, truncateRuneSafe(strings.TrimSpace(string(b)), 120))
+			if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < 500 {
+				// 60f362af: a 4xx WITHOUT an OAuth error object is still a
+				// definitive client-class answer (a proxy's 404 HTML page,
+				// a malformed 400 body) — retrying cannot change it.
+				// PermanentError stops DoWithRetry immediately; 5xx and
+				// other classes keep the §8 transient-retry mandate.
+				return &util.PermanentError{Err: err}
+			}
+			return err
 		}
 		body = b
 		return nil
