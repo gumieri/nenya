@@ -469,10 +469,11 @@ func (r *SSETransformingReader) composePreTerminal(parsed map[string]interface{}
 	}
 	// NENYA-427 review round 2: the two drains are mutually exclusive on
 	// every chunk shape today (args-completion markers and raw terminals
-	// do not co-occur), but the junction is cheap to make safe — an SSE
-	// event separator keeps the composed bytes well-formed events even if
-	// a future chunk shape ever produces both.
-	return append(append(argsPre, '\n', '\n'), preTerminal...)
+	// do not co-occur), but the junction is cheap to make safe.
+	// argsPre already ends with exactly one '\n', so appending ONE more
+	// forms the canonical blank-line event separator (round 3: the
+	// round-2 version appended two, leaving one superfluous blank line).
+	return append(append(argsPre, '\n'), preTerminal...)
 }
 
 // drainHeldAtRawTerminal drains the exfil guard's held tail when the RAW

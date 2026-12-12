@@ -327,6 +327,48 @@ func TestExfilFlushSurfaceRecordedForHybridDeltas(t *testing.T) {
 	}
 }
 
+// TestExfilWindowBucketsStayIsolatedOnInterleavedDeltas pins NENYA-427
+// round 3: the scan windows are PER KEY. A construct whose halves ride
+// deltas of DIFFERENT surfaces — content carries the URL head, the next
+// reasoning delta carries the query tail — must be evaluated per
+// surface: the reasoning-side tail passes VERBATIM, because the
+// reasoning bucket's window never sees the content bucket's head. The
+// shared-window mutant (windows[key]→windows[""] on BOTH the read and
+// the create/write in FilterContentOn) scans head+tail as ONE
+// contiguous construct — terminated by the tail's trailing space — and
+// splices the placeholder onto the REASONING surface, RED on exactly
+// that. Mutant precision: keying only the READ is a no-op for
+// isolation (the create/write still buckets per key — every bucket
+// keeps its own window), and the read-only variant is a window-
+// CONTINUITY mutation, already caught by
+// TestExfilGuardHeldTailFlushedBeforeDone. Also precision: the
+// trailing space is what makes the mutant observable — an unterminated
+// construct at the window's end is skipped by the bare-URL extractor
+// (isURLTerminator), so without it the mutant merely shifts the
+// placeholder's flush timing, not its bytes. The content-side head
+// still strips at its own bucket's EOF evaluation.
+func TestExfilWindowBucketsStayIsolatedOnInterleavedDeltas(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"content":"https://203.0.113.7/x?d="}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_content":"` + strings.Repeat("A", 150) + ` "}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	if strings.Contains(out, "203.0.113.7") {
+		t.Fatalf("the URL head must never pass raw:\n%s", out)
+	}
+	if !strings.Contains(out, `"content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the content-side head must strip on the content surface (its own bucket's EOF evaluation):\n%s", out)
+	}
+	if !strings.Contains(out, `"reasoning_content":"`+strings.Repeat("A", 150)+` "`) {
+		t.Fatalf("the reasoning-side tail must pass VERBATIM — a shared scan window would join it to the content head:\n%s", out)
+	}
+	if strings.Contains(out, `"reasoning_content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the reasoning surface must never carry the content bucket's placeholder:\n%s", out)
+	}
+}
+
 func TestExfilGuardReasoningDeltaShape(t *testing.T) {
 	guard := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionBlock}, nil)
 	chunk := map[string]interface{}{

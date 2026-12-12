@@ -650,7 +650,12 @@ type exfilSurface struct {
 // recorded flush surface, or the terminal flush synthesizes a bucket's
 // tail on the wrong wire shape. Same claim predicate as exfilSurfaceOf,
 // extended to all keys; the first shape with claims wins (a chunk never
-// mixes wire shapes).
+// mixes wire shapes). Documented residual (round-3 review): a
+// HYPOTHETICAL mixed-shape chunk — a delta map AND choices/gemini parts
+// in one object — records only the first shape's keys, and a
+// second-shape bucket's tail would then flush through the lastSurface
+// fallback; that is the same first-shape-wins precedence
+// exfilSurfaceOf always had, and no known transcoder emits such shapes.
 func exfilSurfacesOf(parsed map[string]interface{}) []exfilSurface {
 	if out := exfilDeltaSurfaces(parsed); len(out) > 0 {
 		return out

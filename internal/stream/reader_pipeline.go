@@ -232,11 +232,9 @@ func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (
 		// carries (aggregators emit hybrid deltas) — each bucket's
 		// terminal flush must synthesize in its OWN surface's shape, so
 		// the recorded surfaces are keyed by the model-text field they
-		// carried.
+		// carried. exfilSurfacesOf only emits surfaces with non-empty
+		// keys (every shape helper guards text != "").
 		for _, s := range exfilSurfacesOf(parsed) {
-			if s.key == "" {
-				continue
-			}
 			if r.lastSurfaces == nil {
 				r.lastSurfaces = make(map[string]exfilSurface)
 			}
