@@ -11,11 +11,14 @@ package gateway
 // no credential).
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/mcp/oauth"
 )
 
 func TestOAuthArmedServerUnresolvableSealKeyFailsClosed(t *testing.T) {
@@ -103,4 +106,59 @@ func TestOAuthArmedServerValidSecretsConstructsSession(t *testing.T) {
 	if reason, ok := unavailable["srv"]; ok {
 		t.Fatalf("a validly armed server must not be unavailable, got %q", reason)
 	}
+}
+
+// TestGrantWindowFloor pins the re-claim floor (review round 4,
+// finding 2): a window with less than reclaimMinWindow remaining cannot
+// honestly serve a fresh URL — discovery + bind + DCR + a browser visit
+// would not fit — and must refuse; a full window and a deadline-less
+// context must allow it.
+func TestGrantWindowFloor(t *testing.T) {
+	ample, acancel := context.WithTimeout(context.Background(), oauth.AuthorizeWaitTimeout)
+	defer acancel()
+	if !grantWindowOK(ample) {
+		t.Fatal("a full window must allow a re-claim")
+	}
+	tight, tcancel := context.WithTimeout(context.Background(), reclaimMinWindow-time.Second)
+	defer tcancel()
+	if grantWindowOK(tight) {
+		t.Fatal("a window below the floor must refuse the re-claim")
+	}
+	if !grantWindowOK(context.Background()) {
+		t.Fatal("a deadline-less context must allow the re-claim")
+	}
+}
+
+// TestGrantAttemptWindow pins the attempt-window derivation (review
+// round 4, finding 2): a fresh overall window yields a full
+// wait-timeout attempt; a short remainder caps the attempt at that
+// remainder; a remainder below the floor is refused outright.
+func TestGrantAttemptWindow(t *testing.T) {
+	fresh, fclose := context.WithTimeout(context.Background(), 2*oauth.AuthorizeWaitTimeout)
+	actx, acancel, ok := nextGrantAttempt(fresh)
+	if !ok {
+		t.Fatal("a fresh overall window must allow an attempt")
+	}
+	if dl, _ := actx.Deadline(); time.Until(dl) > oauth.AuthorizeWaitTimeout+50*time.Millisecond {
+		t.Fatalf("the attempt must not exceed the operator window")
+	}
+	acancel()
+	fclose()
+
+	short, sclose := context.WithTimeout(context.Background(), 90*time.Second)
+	actx2, acancel2, ok2 := nextGrantAttempt(short)
+	if !ok2 {
+		t.Fatal("a 90s remainder is above the floor — attempt allowed")
+	}
+	if dl2, _ := actx2.Deadline(); time.Until(dl2) > 90*time.Second+50*time.Millisecond {
+		t.Fatalf("the attempt must be capped by the overall remainder")
+	}
+	acancel2()
+	sclose()
+
+	spent, pclose := context.WithTimeout(context.Background(), reclaimMinWindow-time.Second)
+	if _, _, ok3 := nextGrantAttempt(spent); ok3 {
+		t.Fatal("a remainder below the floor must refuse the attempt")
+	}
+	pclose()
 }

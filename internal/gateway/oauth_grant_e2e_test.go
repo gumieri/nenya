@@ -494,6 +494,14 @@ func TestBuildMCPToolIndexWatcherReclaimsDeadSibling(t *testing.T) {
 		t.Fatalf("generation 1 surfaced no URL; logs: %s", logs1.String())
 	}
 
+	// Serialize the roles (review round 4, finding 4): map iteration must
+	// not decide which generation holds the slot — assert generation 1's
+	// client OWNS it before generation 2 arms, so the pin heals the
+	// pairing its comment claims.
+	if !oauth.GrantPending(fx.server.URL + "/mcp") {
+		t.Fatal("generation 1 does not hold the grant slot — the pin's roles are not serialized")
+	}
+
 	// Generation 2 (the reload) becomes a watcher — no second URL while
 	// the slot holds.
 	gw2.buildMCPToolIndex(context.Background(), logger2)
@@ -515,7 +523,7 @@ func TestBuildMCPToolIndexWatcherReclaimsDeadSibling(t *testing.T) {
 	if url2 == "" {
 		t.Fatalf("no fresh URL after sibling death; logs: %s", logs2.String())
 	}
-	if url2 == url1 {
+	if url2 == url1 || !strings.HasPrefix(url2, "http://127.0.0.1:") {
 		t.Fatal("the re-claim must bind a FRESH loopback URL")
 	}
 
@@ -538,4 +546,164 @@ func TestBuildMCPToolIndexWatcherReclaimsDeadSibling(t *testing.T) {
 	}
 	e, _ := gw2.MCPServerStatus("srv")
 	t.Fatalf("the re-claimed grant never settled: %+v logs=%s", e, logs2.String())
+}
+
+// TestBuildMCPToolIndexGrantSurvivesRepeatedSiblingDeaths exercises the
+// recovery composition END TO END: consecutive slot-holder deaths (each
+// gateway Closed mid-consent, the normal reload drain) leave a surviving
+// watcher that re-claims and settles with a fresh URL and live tools.
+// Which watcher wins each re-claim race is interleaving-dependent — the
+// DECISION semantics (free-slot re-probe, window floor, attempt caps)
+// are pinned deterministically by TestGrantWindowFloor and
+// TestGrantAttemptWindow; this pin proves the machinery composes across
+// real deaths. (Pre-fix this passed via a lucky interleaving — the
+// budget-spent watcher never faced the second death; the unit pins and
+// the flag-free re-probe are what bind the semantics.)
+func TestBuildMCPToolIndexGrantSurvivesRepeatedSiblingDeaths(t *testing.T) {
+	fx := newGrantFixture(t)
+	t.Setenv("NENYA_TEST_GW_RECYCLE_KEY", strings.Repeat("y", 32))
+	sharedStore := filepath.Join(t.TempDir(), "shared.enc")
+	armed := func() *config.MCPOAuthConfig {
+		return &config.MCPOAuthConfig{
+			Enabled:        true,
+			SealKey:        "env:NENYA_TEST_GW_RECYCLE_KEY",
+			TokenStorePath: sharedStore,
+			RedirectURI:    "http://127.0.0.1:0/callback",
+		}
+	}
+	newGen := func() (*NenyaGateway, *captureBuffer, *slog.Logger) {
+		cfg := testConfig()
+		cfg.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {URL: fx.server.URL + "/mcp", Transport: "sse", OAuth: armed()},
+		}
+		logs := &captureBuffer{}
+		logger := slog.New(slog.NewTextHandler(logs, nil))
+		clients, unavailable := buildMCPClients(cfg, testSecrets(), logger)
+		if len(clients) != 1 {
+			t.Fatalf("the generation must construct, unavailable: %v", unavailable)
+		}
+		gw := &NenyaGateway{
+			MCPClients:   clients,
+			MCPToolIndex: mcp.NewToolRegistry(),
+			Logger:       logger,
+		}
+		return gw, logs, logger
+	}
+	lastURL := func(logs *captureBuffer) string {
+		var u string
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if i := strings.Index(line, "authorize_url="); i >= 0 {
+				u = strings.Trim(strings.TrimSpace(line[i+len("authorize_url="):]), `"`)
+			}
+		}
+		return u
+	}
+	waitURL := func(logs *captureBuffer, within time.Duration) string {
+		deadline := time.Now().Add(within)
+		for time.Now().Before(deadline) {
+			if u := lastURL(logs); u != "" {
+				return u
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return ""
+	}
+	waitWatching := func(logs *captureBuffer, within time.Duration) {
+		deadline := time.Now().Add(within)
+		for time.Now().Before(deadline) && !strings.Contains(logs.String(), "watching for its tokens") {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	gw1, logs1, logger1 := newGen()
+	gw2, logs2, logger2 := newGen()
+	gw3, logs3, logger3 := newGen()
+	// Teardown LIFO: first generation closes first.
+	t.Cleanup(gw3.Close)
+	t.Cleanup(gw2.Close)
+	t.Cleanup(gw1.Close)
+
+	// Generation 1 wins the slot (serialized by the probe below); the
+	// operator never visits its URL.
+	gw1.buildMCPToolIndex(context.Background(), logger1)
+	url1 := waitURL(logs1, 5*time.Second)
+	if url1 == "" {
+		t.Fatalf("generation 1 surfaced no URL; logs: %s", logs1.String())
+	}
+	if !oauth.GrantPending(fx.server.URL + "/mcp") {
+		t.Fatal("generation 1 does not hold the grant slot — roles not serialized")
+	}
+
+	// Generations 2 and 3 both become watchers.
+	gw2.buildMCPToolIndex(context.Background(), logger2)
+	waitWatching(logs2, 3*time.Second)
+	if !strings.Contains(logs2.String(), "watching for its tokens") {
+		t.Fatalf("generation 2 never became a watcher; logs: %s", logs2.String())
+	}
+	gw3.buildMCPToolIndex(context.Background(), logger3)
+	waitWatching(logs3, 3*time.Second)
+	if !strings.Contains(logs3.String(), "watching for its tokens") {
+		t.Fatalf("generation 3 never became a watcher; logs: %s", logs3.String())
+	}
+
+	// Death #1: the slot-holder dies mid-consent. Exactly one watcher
+	// re-claims and surfaces a fresh URL; the loser re-watches.
+	gw1.Close()
+	type gen struct {
+		gw   *NenyaGateway
+		logs *captureBuffer
+		url  string
+	}
+	var winner *gen
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && winner == nil {
+		for _, g := range []*gen{{gw2, logs2, ""}, {gw3, logs3, ""}} {
+			if u := lastURL(g.logs); u != "" {
+				winner = &gen{g.gw, g.logs, u}
+				break
+			}
+		}
+		if winner == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if winner == nil {
+		t.Fatalf("no watcher re-claimed after the first sibling death; logs2=%s logs3=%s", logs2.String(), logs3.String())
+	}
+
+	// Death #2: the re-claimer dies mid-consent too. The remaining
+	// watcher must STILL recover — re-claim the genuinely-free slot and
+	// settle — not spend its recovery on the first death.
+	winner.gw.Close()
+	var survivorLogs *captureBuffer
+	var survivorGW *NenyaGateway
+	if winner.gw == gw2 {
+		survivorGW, survivorLogs = gw3, logs3
+	} else {
+		survivorGW, survivorLogs = gw2, logs2
+	}
+	url3 := waitURL(survivorLogs, 8*time.Second)
+	if url3 == "" {
+		t.Fatalf("the surviving watcher never recovered from the second sibling death; logs=%s", survivorLogs.String())
+	}
+	if url3 == winner.url || url3 == url1 || !strings.HasPrefix(url3, "http://127.0.0.1:") {
+		t.Fatalf("the survivor must bind a FRESH loopback URL, got %q", url3)
+	}
+	browser := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := browser.Get(url3)
+	if err != nil {
+		t.Fatalf("operator visit: %v", err)
+	}
+	_ = resp.Body.Close()
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if e, seen := survivorGW.MCPServerStatus("srv"); seen && e.Status == MCPServerStatusOK && len(survivorGW.MCPToolIndex.AllRoutes()) > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e, _ := survivorGW.MCPServerStatus("srv")
+	t.Fatalf("the survivor's grant never settled: %+v logs=%s", e, survivorLogs.String())
 }
