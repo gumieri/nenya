@@ -965,15 +965,39 @@ func getAgentCooldown(agent config.AgentConfig) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
+// earliestModelLockExpiry returns the earliest non-zero model-lock expiry
+// across the agent's configured targets (NENYA-398): the bench horizon a
+// rejection may surface as a machine-readable retry hint. Zero when nothing
+// is locked — callers must not invent a horizon.
+func earliestModelLockExpiry(gw *gateway.NenyaGateway, agentName string, agent config.AgentConfig) time.Time {
+	var earliest time.Time
+	for _, m := range agent.Models {
+		until := gw.AgentState.CB.GetModelLockUntil(routing.CoolKeyFor(agentName, m.Provider, m.Model))
+		if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+	}
+	return earliest
+}
+
 func handleEmptyAgentTargets(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) ([]routing.UpstreamTarget, string, time.Duration, int, *httpError) {
 	if len(agent.Models) > 0 {
 		gw.Logger.Warn("all models excluded by max_context",
 			"agent", req.ModelName, "tokens", req.TokenCount)
-		return nil, "", 0, 0, &httpError{
+		herr := &httpError{
 			Code:    http.StatusRequestEntityTooLarge,
 			Message: "Request too large for all configured models in this agent",
 			Kind:    infra.ErrorKindPayloadTooLarge,
 		}
+		// NENYA-398: a model lock also excludes targets into this branch
+		// — when a lock exists the rejection carries the earliest bench
+		// horizon so a transient bench is machine-distinguishable from a
+		// context-fit exclusion. Status/kind contract unchanged.
+		if hint := earliestModelLockExpiry(gw, req.ModelName, agent); !hint.IsZero() {
+			herr.RetryAfterSeconds = int(time.Until(hint).Seconds()) + 1
+			herr.RecoverAt = hint
+		}
+		return nil, "", 0, 0, herr
 	}
 	gw.Logger.Error("agent has no models configured", "agent", req.ModelName)
 	// NENYA-199: the client named an agent that cannot serve any request.

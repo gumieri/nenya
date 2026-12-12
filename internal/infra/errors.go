@@ -95,6 +95,13 @@ type ErrorBody struct {
 	Type    string `json:"type,omitempty"`
 	Code    string `json:"code,omitempty"`
 	Param   string `json:"param,omitempty"`
+	// RetryAfterSeconds, when > 0, surfaces the earliest recovery
+	// horizon for a bench-driven rejection (NENYA-398): seconds until
+	// the model lock or derived cooldown expires. RecoverAt is the
+	// same horizon as an RFC3339 absolute instant (empty when none —
+	// rejections without a known horizon carry neither field).
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+	RecoverAt         string `json:"recover_at,omitempty"`
 }
 
 // ErrorScope classifies who is at fault for an error. It is the taxonomy

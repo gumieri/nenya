@@ -123,6 +123,13 @@ type HTTPError struct {
 	Code    int
 	Message string
 	Kind    infra.ErrorKind
+	// RetryAfterSeconds, when > 0, surfaces the earliest model-lock
+	// expiry as a machine-readable retry horizon on bench-driven
+	// rejections (NENYA-398): seconds until the horizon. RecoverAt is
+	// the same horizon as an absolute instant (zero when none exists —
+	// callers must not invent a horizon).
+	RetryAfterSeconds int
+	RecoverAt         time.Time
 }
 
 // Error implements the error interface over the model-facing message.
