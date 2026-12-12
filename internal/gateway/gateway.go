@@ -326,11 +326,12 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	discoveryTransport.IdleConnTimeout = 10 * time.Second
 	discoveryClient := &http.Client{Transport: discoveryTransport}
 	mergedCatalog, healthRegistry := performModelDiscovery(ctx, &cfg, providers, discoveryDeps{
-		discoveryClient: discoveryClient,
-		ollamaClient:    ollamaClient,
-		metrics:         metrics,
-		keyProvider:     keyProvider,
-		logger:          logger,
+		discoveryClient:    discoveryClient,
+		ollamaClient:       ollamaClient,
+		metrics:            metrics,
+		keyProvider:        keyProvider,
+		exchangeConfigured: exchangeReg.configured,
+		logger:             logger,
 	})
 
 	secretPatterns, blockedPatterns := compilePatterns(cfg, logger)
@@ -1044,7 +1045,11 @@ type discoveryDeps struct {
 	ollamaClient    *http.Client
 	metrics         *infra.Metrics
 	keyProvider     func(string) ([]byte, bool)
-	logger          *slog.Logger
+	// exchangeConfigured reports whether a provider's credential is
+	// exchange-managed (issue d2e00e40); the fetcher's injectAuth uses it
+	// to forbid the static-key subject fallback (GHSA-vjv9). Nil-safe.
+	exchangeConfigured func(string) bool
+	logger             *slog.Logger
 }
 
 // recordNonChatDrops logs a discovery drop report and turns it into the
@@ -1075,6 +1080,7 @@ func performModelDiscovery(ctx context.Context, cfg *config.Config, providers ma
 	fetcher := discovery.NewDiscoveryFetcher(cfg.Governance.EffectiveMaxRetryAttempts(), deps.discoveryClient).
 		WithMetrics(deps.metrics).
 		WithKeyProvider(deps.keyProvider).
+		WithExchangeConfigured(deps.exchangeConfigured).
 		WithOllamaClient(deps.ollamaClient)
 	catalog := fetcher.FetchAll(ctx, providers, deps.logger)
 	// Belt and braces: the fetch filter above already dropped the classified

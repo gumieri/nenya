@@ -499,3 +499,58 @@ func TestBackfillStaticModels_PreservesInferredCapabilities(t *testing.T) {
 		}
 	})
 }
+
+// ---- slice 6 pins (review round 1, M3 / GHSA-vjv9: discovery auth) ----
+
+// TestInjectAuthNeverFallsBackToExchangeSubject: for an exchange-configured
+// provider whose registry token is unavailable, injectAuth must REFUSE —
+// the provider_keys entry is the SUBJECT credential and must never reach
+// the provider's discovery endpoint, and no unauthenticated request may go
+// out either.
+func TestInjectAuthNeverFallsBackToExchangeSubject(t *testing.T) {
+	provider := &config.Provider{Name: "sts", APIKey: "subject-cred", AuthStyle: "bearer"}
+	df := NewDiscoveryFetcher(1, nil).
+		WithKeyProvider(func(string) ([]byte, bool) { return nil, false }).
+		WithExchangeConfigured(func(string) bool { return true })
+	req := httptest.NewRequest(http.MethodGet, "https://provider.example/v1/models", nil)
+	err := injectAuth(req, "sts", provider, df)
+	if err == nil {
+		t.Fatalf("an exchange-configured provider with an unavailable token must refuse auth injection")
+	}
+	if hdr := req.Header.Get("Authorization"); hdr != "" {
+		t.Fatalf("the subject credential must never be injected for an exchange-configured provider, got Authorization %q", hdr)
+	}
+}
+
+// TestInjectAuthServesExchangedToken: an exchange-configured provider with
+// a live registry token gets exactly that token injected — no refusal, no
+// static fallback.
+func TestInjectAuthServesExchangedToken(t *testing.T) {
+	provider := &config.Provider{Name: "sts", APIKey: "subject-cred", AuthStyle: "bearer"}
+	df := NewDiscoveryFetcher(1, nil).
+		WithKeyProvider(func(string) ([]byte, bool) { return []byte("exchanged-token"), true }).
+		WithExchangeConfigured(func(string) bool { return true })
+	req := httptest.NewRequest(http.MethodGet, "https://provider.example/v1/models", nil)
+	if err := injectAuth(req, "sts", provider, df); err != nil {
+		t.Fatalf("a live exchanged token must inject cleanly: %v", err)
+	}
+	if got, want := req.Header.Get("Authorization"), "Bearer exchanged-token"; got != want {
+		t.Fatalf("the exchanged token must be injected, got Authorization %q want %q", got, want)
+	}
+}
+
+// TestInjectAuthStaticFallbackPreserved: a NON-exchange provider keeps the
+// historical behavior — keyProvider miss falls back to provider.APIKey.
+func TestInjectAuthStaticFallbackPreserved(t *testing.T) {
+	provider := &config.Provider{Name: "plain", APIKey: "plain-key", AuthStyle: "bearer"}
+	df := NewDiscoveryFetcher(1, nil).
+		WithKeyProvider(func(string) ([]byte, bool) { return nil, false }).
+		WithExchangeConfigured(func(string) bool { return false })
+	req := httptest.NewRequest(http.MethodGet, "https://provider.example/v1/models", nil)
+	if err := injectAuth(req, "plain", provider, df); err != nil {
+		t.Fatalf("the static fallback must keep working for non-exchange keys: %v", err)
+	}
+	if got, want := req.Header.Get("Authorization"), "Bearer plain-key"; got != want {
+		t.Fatalf("the static fallback key must be injected, got Authorization %q want %q", got, want)
+	}
+}
