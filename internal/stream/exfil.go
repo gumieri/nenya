@@ -103,9 +103,13 @@ type ExfilGuard struct {
 	// on one host cost one resolution; bounded like the URL memo.
 	dnsMemo map[string]string
 
-	window     []rune
+	// windows are PER SURFACE KEY (NENYA-427): a shared window would
+	// concatenate a reasoning-held URL directly against answer text, so
+	// a scanner span "crossing the chunk boundary" fuses the two
+	// channels' text into one spliced placeholder on the answer frame.
+	// Each key's rolling window carries only its own channel's bytes.
+	windows    map[string]*exfilWindow
 	windowSize int
-	windowLen  int
 	// memo caches URL verdicts ("" = passed) so a construct straddling
 	// chunks is evaluated exactly once; violations are re-spliced on
 	// every occurrence without re-counting metrics.
@@ -113,10 +117,17 @@ type ExfilGuard struct {
 
 	metrics *infra.Metrics
 
-	// pending holds the withheld whitespace-free tail (NENYA-205): text
-	// that could still grow into a URL construct. Always a suffix of the
-	// window and bounded by the window size (holdCut's force floor).
-	pending []rune
+	// pending holds the withheld whitespace-free tails (NENYA-205) PER
+	// SURFACE KEY (NENYA-427): text that could still grow into a URL
+	// construct, bucketed by the model-text field it arrived on. A tail
+	// withheld from reasoning_content must never merge into a content
+	// (answer) delta or flush there — the channels are distinct client
+	// surfaces, so a cross-surface merge leaks one channel's text into
+	// the other. Always a suffix of the window and bounded by the window
+	// size (holdCut's force floor). pendingOrder preserves first-hold
+	// order for a deterministic terminal drain.
+	pending      map[string][]rune
+	pendingOrder []string
 	// drained is set by Flush: the stream is ending, FilterContent must
 	// not re-hold (the synthetic flush chunk re-enters it).
 	drained bool
@@ -183,7 +194,6 @@ func NewExfilGuard(cfg config.ExfilGuardConfig, metrics *infra.Metrics) *ExfilGu
 		resolveHost: func(ctx context.Context, host string) ([]string, error) {
 			return net.DefaultResolver.LookupHost(ctx, host)
 		},
-		window:     make([]rune, 0, exfilWindowRunes),
 		windowSize: exfilWindowRunes,
 		memo:       make(map[string]string),
 		dnsMemo:    make(map[string]string),
@@ -293,19 +303,31 @@ func (g *ExfilGuard) SetIdentityScreen(markers []string, action string) {
 
 func (g *ExfilGuard) DisableURLPolicy() { g.urlPolicyDisabled = true }
 
-// FilterContent evaluates one SSE delta against the policy. It returns
-// the client-visible content for this delta, the resulting filter action
-// (Pass, Redact for strip, Block), and the violation reason. The return
-// can be SHORTER than the input on every action: the whitespace-free
-// tail that could still grow into a URL construct is withheld (NENYA-205)
-// and re-evaluated prepended to the next delta, so a construct split
-// across any chunking is spliced whole instead of streaming its head.
-// Callers must apply the return even on Pass. In log mode content passes
-// modulo the hold; in block mode the first violation flips the guard
-// permanently (subsequent calls keep returning Block; on Block the INPUT
-// is returned and callers suppress the frame entirely — the return must
-// not be delivered). Flush emits the held tail at stream end.
+// FilterContent evaluates one SSE delta against the policy on the
+// UNNAMED surface bucket: the legacy single-surface entry point used by
+// the buffered MCP replay and the tool-args guard, whose streams never
+// switch model-text fields. It returns the client-visible content for
+// this delta, the resulting filter action (Pass, Redact for strip,
+// Block), and the violation reason. The return can be SHORTER than the
+// input on every action: the whitespace-free tail that could still grow
+// into a URL construct is withheld (NENYA-205) and re-evaluated
+// prepended to the next delta OF THE SAME BUCKET. Callers must apply
+// the return even on Pass. In log mode content passes modulo the hold;
+// in block mode the first violation flips the guard permanently
+// (subsequent calls keep returning Block; on Block the INPUT is
+// returned and callers suppress the frame entirely — the return must
+// not be delivered). Flush drains this bucket at stream end; the
+// streaming reader uses FilterContentOn + FlushAll (NENYA-427).
 func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string) {
+	return g.FilterContentOn("", content)
+}
+
+// FilterContentOn is FilterContent for one NAMED surface key
+// (NENYA-427): the withheld tail is held per key and re-evaluated
+// prepended to the NEXT DELTA OF THAT KEY, so a construct split across
+// any chunking of one surface is spliced whole instead of streaming its
+// head — and never crosses into another surface's channel.
+func (g *ExfilGuard) FilterContentOn(key, content string) (string, FilterAction, string) {
 	if g.drained {
 		// Flush already ran: the stream is ending and nothing more is
 		// evaluated. The terminal flush re-enters this path with its own
@@ -319,9 +341,12 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 		return content, ActionPass, ""
 	}
 
-	pendingStr := string(g.pending)
+	if g.pending == nil {
+		g.pending = make(map[string][]rune)
+	}
+	pendingStr := string(g.pending[key])
 	fresh := pendingStr + content
-	g.pending = nil
+	g.pending[key] = nil
 	// The pseudonym restore (NENYA-357) composes FIRST, on the merged
 	// fresh: pending + content is contiguous, so a pseudonym split across
 	// deltas is whole here, and every downstream stage — window, URL
@@ -349,8 +374,16 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 	// Only the NEW bytes join the window: the held tail was absorbed on
 	// arrival (it is a suffix of the window — holdCut bounds it by the
 	// window size), so appending fresh would duplicate it.
-	g.windowLen = AppendRuneWindow(&g.window, &g.windowLen, g.windowSize, windowAppend)
-	windowStr := string(g.window)
+	if g.windows == nil {
+		g.windows = make(map[string]*exfilWindow)
+	}
+	w := g.windows[key]
+	if w == nil {
+		w = &exfilWindow{}
+		g.windows[key] = w
+	}
+	w.n = AppendRuneWindow(&w.window, &w.n, g.windowSize, windowAppend)
+	windowStr := string(w.window)
 	// Byte offset of fresh's start inside windowStr: the window head
 	// before fresh is already-emitted text. Negative when the chunk
 	// exceeded the window (windowStr is a strict suffix of fresh): the
@@ -374,7 +407,7 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 		// metric (identical in log mode; strip worsens nothing).
 		cut = identityPrefixHoldCut(cut, fresh, g.identityMarkers)
 	}
-	g.pending = []rune(fresh[cut:])
+	g.holdPending(key, []rune(fresh[cut:]))
 	emit := fresh[:cut]
 	if len(spans) > 0 {
 		emit = spliceSpans(emit, clipSpansWithin(spans, cut), exfilStripPlaceholder)
@@ -388,11 +421,11 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 	return emit, ActionRedact, reason
 }
 
-// Flush emits the guard's withheld tail at stream end (NENYA-205): the
-// hold can no longer grow, so the tail is final. A bare URL running to
-// the very end of the stream has no in-band terminator; it is evaluated
-// with EOF standing in for one (the padding byte never joins the
-// output). After Flush the guard is drained: FilterContent passes
+// Flush drains the UNNAMED surface bucket's withheld tail at stream end
+// (NENYA-205): the legacy single-surface drain used by FlushExfilHeldFrame
+// (the buffered MCP replay — its stream never switches model-text fields).
+// The streaming reader drains every surface bucket with FlushAll
+// (NENYA-427). After Flush the guard is drained: FilterContent passes
 // content through untouched. A blocked guard returns the tail with
 // ActionBlock — callers suppress blocked content, so nothing held can
 // outlive a block.
@@ -401,8 +434,47 @@ func (g *ExfilGuard) Flush() (string, FilterAction) {
 		return "", ActionPass
 	}
 	g.drained = true
-	out := string(g.pending)
-	g.pending = nil
+	return g.drainTail("")
+}
+
+// HeldTail carries one surface bucket's terminal flush (NENYA-427): the
+// key names the model-text surface the tail was withheld from, and the
+// caller must synthesize the flush frame in THAT surface's wire shape.
+type HeldTail struct {
+	Key    string
+	Tail   string
+	Action FilterAction
+}
+
+// FlushAll drains EVERY surface bucket in first-hold order (the
+// streaming reader's terminal drain, NENYA-427): each tail is emitted on
+// its own surface's channel by the caller, never merged across
+// surfaces. After FlushAll the guard is drained (Rearm re-enables
+// filtering). A blocked guard returns each tail with ActionBlock —
+// callers suppress blocked tails, so nothing held can outlive a block.
+func (g *ExfilGuard) FlushAll() []HeldTail {
+	if g.drained {
+		return nil
+	}
+	g.drained = true
+	var out []HeldTail
+	for _, key := range g.pendingOrder {
+		tail, action := g.drainTail(key)
+		if tail == "" {
+			continue
+		}
+		out = append(out, HeldTail{Key: key, Tail: tail, Action: action})
+	}
+	return out
+}
+
+// drainTail emits one surface bucket's held tail at stream end: the hold
+// can no longer grow, so the tail is final. A bare URL running to the
+// very end of the stream has no in-band terminator; it is evaluated with
+// EOF standing in for one (the padding byte never joins the output).
+func (g *ExfilGuard) drainTail(key string) (string, FilterAction) {
+	out := string(g.pending[key])
+	delete(g.pending, key)
 	if out == "" {
 		return "", ActionPass
 	}
@@ -431,6 +503,28 @@ func (g *ExfilGuard) Flush() (string, FilterAction) {
 	return spliceSpans(out, spans, exfilStripPlaceholder), ActionRedact
 }
 
+// holdPending arms the withheld tail on its surface bucket, recording
+// first-hold order for the terminal drain (NENYA-427). The order check
+// scans pendingOrder — NOT the map: FilterContentOn's merge step assigns
+// nil into the key (creating the entry) on every delta, so map presence
+// never means "held before".
+func (g *ExfilGuard) holdPending(key string, tail []rune) {
+	if len(tail) == 0 {
+		return
+	}
+	if g.pending == nil {
+		g.pending = make(map[string][]rune)
+	}
+	for _, seen := range g.pendingOrder {
+		if seen == key {
+			g.pending[key] = tail
+			return
+		}
+	}
+	g.pendingOrder = append(g.pendingOrder, key)
+	g.pending[key] = tail
+}
+
 // Rearm re-enables content filtering after a Flush (NENYA-205/AUD-02). The
 // pre-terminal drain composes the held tail while the stream may continue,
 // so the drained pass-through must not become a permanent egress bypass: a
@@ -439,6 +533,13 @@ func (g *ExfilGuard) Flush() (string, FilterAction) {
 // pass-through — Rearm runs only after the synthetic frame has been built.
 func (g *ExfilGuard) Rearm() {
 	g.drained = false
+}
+
+// exfilWindow is one surface bucket's rolling scanner context: the
+// recent bytes of ONE model-text channel (NENYA-427).
+type exfilWindow struct {
+	window []rune
+	n      int
 }
 
 // holdCut returns the byte offset in fresh up to which content is

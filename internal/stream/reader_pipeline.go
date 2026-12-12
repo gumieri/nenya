@@ -228,6 +228,15 @@ func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) m
 func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (out map[string]interface{}, mutated, blocked bool) {
 	if hasFilterableText(parsed) {
 		r.lastSurface = exfilSurfaceOf(parsed)
+		// NENYA-427: per-surface bookkeeping — each bucket's terminal
+		// flush must synthesize in its OWN surface's shape, so the
+		// recorded surface is keyed by the model-text field it carried.
+		if r.lastSurface.key != "" {
+			if r.lastSurfaces == nil {
+				r.lastSurfaces = make(map[string]exfilSurface)
+			}
+			r.lastSurfaces[r.lastSurface.key] = r.lastSurface
+		}
 	}
 	out, _, mutated = applyExfilGuard(parsed, r.exfilGuard)
 	blocked = r.exfilGuard.IsBlocked()
@@ -247,8 +256,8 @@ func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (
 // the guard flipped, observable via IsBlocked); the only caller ignores it.
 func applyExfilGuard(parsed map[string]interface{}, guard *ExfilGuard) (map[string]interface{}, FilterAction, bool) {
 	rewrote := false
-	blocked, _ := forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
-		rewritten, action, _ := guard.FilterContent(content)
+	blocked, _ := forEachFilterableTextPartKey(parsed, func(key, content string) (string, FilterAction) {
+		rewritten, action, _ := guard.FilterContentOn(key, content)
 		if rewritten != content {
 			rewrote = true
 		}

@@ -246,11 +246,17 @@ type SSETransformingReader struct {
 	// recorded so the exfil guard's terminal flush (NENYA-205) can
 	// synthesize the held tail format-identically to the stream.
 	lastSurface exfilSurface
-	buffer      []byte
-	pos         int
-	err         error
-	closed      bool
-	sawDone     bool
+	// lastSurfaces records, PER model-text key (NENYA-427), the wire
+	// shape of the last chunk that carried text for that key — the
+	// terminal flush synthesizes each surface bucket's held tail in its
+	// OWN surface's shape (a reasoning-held tail must not flush as
+	// answer text).
+	lastSurfaces map[string]exfilSurface
+	buffer       []byte
+	pos          int
+	err          error
+	closed       bool
+	sawDone      bool
 	// lastResponseModel is the last model an upstream chunk reported (any
 	// chunk, not only usage-bearing ones — aggregators often omit it on
 	// the final usage-only chunk). Fed to the usage callback for
@@ -676,6 +682,7 @@ func (r *SSETransformingReader) ResetCounters() {
 	r.err = nil
 	r.closed = false
 	r.lastSurface = exfilSurface{}
+	r.lastSurfaces = nil
 	r.lastResponseModel = ""
 	// Clear the one-shot first-output hook (NENYA-178): a caller that reuses
 	// this reader must re-register it to measure a further stream. The

@@ -226,6 +226,82 @@ func TestExfilGuardAnthropicDeltaShape(t *testing.T) {
 	}
 }
 
+// NENYA-427 — surface-switch hold isolation. The withheld tail
+// (NENYA-205) is held PER SURFACE: a tail armed on reasoning_content
+// must never merge into a content (answer) delta, and vice versa — the
+// channels are distinct client surfaces, so a cross-surface merge is a
+// leak of one channel's text into the other. Before the per-surface
+// holds, the single pending merged into the next delta of ANY key; on
+// a whitespace-free answer the whole answer re-held and re-emerged
+// contaminated on the last surface's terminal flush.
+
+func TestExfilHoldReasoningTailNeverLeaksIntoAnswer(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"reasoning_content":"plan https://203.0.113.9/x?d=` + strings.Repeat("A", 150) + `"}}]}`,
+		`data: {"choices":[{"delta":{"content":"Answer ready."}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	// The answer passes verbatim up to its own whitespace boundary; its
+	// benign whitespace-free tail ("ready.") legitimately holds (NENYA-205)
+	// and flushes on the CONTENT surface — never fused with the reasoning
+	// tail, and never carrying the reasoning URL.
+	if !strings.Contains(out, `"content":"Answer "`) || !strings.Contains(out, `"content":"ready."`) {
+		t.Fatalf("the answer surface must carry its own text (prefix live, benign tail flushing on the content surface):\n%s", out)
+	}
+	if strings.Contains(out, `"content":"https://`) {
+		t.Fatalf("the reasoning-held URL leaked onto the answer channel:\n%s", out)
+	}
+	if !strings.Contains(out, `"reasoning_content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the withheld reasoning tail must flush on the REASONING surface (EOF-terminated evaluation, strip rides the flush):\n%s", out)
+	}
+}
+
+func TestExfilHoldAnswerTailNeverLeaksIntoReasoning(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"content":"see https://203.0.113.7/x?d=` + strings.Repeat("A", 150) + `"}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_content":"pondering the answer"}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	// The reasoning passes verbatim up to its own whitespace boundary; its
+	// benign tail ("answer") legitimately holds and flushes on the
+	// REASONING surface — never fused with the answer's held URL.
+	if !strings.Contains(out, `"reasoning_content":"pondering the "`) || !strings.Contains(out, `"reasoning_content":"answer"`) {
+		t.Fatalf("the reasoning surface must carry its own text (prefix live, benign tail flushing on the reasoning surface):\n%s", out)
+	}
+	if !strings.Contains(out, `"content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the withheld answer tail must flush on the CONTENT surface:\n%s", out)
+	}
+}
+
+func TestExfilGuardPerSurfaceHoldIsolation(t *testing.T) {
+	guard := stripGuard()
+	reasoning := map[string]interface{}{"choices": []interface{}{map[string]interface{}{
+		"delta": map[string]interface{}{"reasoning_content": "plan https://203.0.113.8/x?d=" + strings.Repeat("A", 150)}}}}
+	out, _, _ := applyExfilGuard(reasoning, guard)
+	rDelta := out["choices"].([]interface{})[0].(map[string]interface{})["delta"].(map[string]interface{})
+	if got := rDelta["reasoning_content"].(string); got != "plan " {
+		t.Fatalf("the reasoning delta must emit its proven-complete prefix and hold the URL, got %q", got)
+	}
+	answer := map[string]interface{}{"choices": []interface{}{map[string]interface{}{
+		"delta": map[string]interface{}{"content": "Answer ready."}}}}
+	out, _, _ = applyExfilGuard(answer, guard)
+	delta := out["choices"].([]interface{})[0].(map[string]interface{})["delta"].(map[string]interface{})
+	if got := delta["content"].(string); got != "Answer " {
+		t.Fatalf("answer delta must carry its own text — never the reasoning-held URL (the benign tail \"ready.\" holds per NENYA-205), got %q", got)
+	}
+	tails := guard.FlushAll()
+	keys := map[string]bool{}
+	for _, tail := range tails {
+		keys[tail.Key] = true
+	}
+	if !keys["reasoning_content"] || !keys["content"] || len(tails) != 2 {
+		t.Fatalf("both buckets must flush on their own keys, got %+v", tails)
+	}
+}
 func TestExfilGuardReasoningDeltaShape(t *testing.T) {
 	guard := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionBlock}, nil)
 	chunk := map[string]interface{}{

@@ -689,36 +689,52 @@ func (r *SSETransformingReader) synthesizeHeldFlush() ([]byte, bool) {
 	if r.discarding || r.exfilGuard == nil || r.exfilGuard.IsBlocked() {
 		return nil, false
 	}
-	held, action := r.exfilGuard.Flush()
-	if held == "" || action == ActionBlock {
-		// A no-op Flush still disarms the guard (drained=true is set before
-		// the empty check): re-arm so a pre-terminal drain on an empty hold
-		// cannot open a pass-through window for later chunks (AUD-02).
-		r.exfilGuard.Rearm()
-		return nil, false
+	tails := r.exfilGuard.FlushAll()
+	// FlushAll disarms the guard (drained=true) even when every bucket
+	// was empty: re-arm so a pre-terminal drain on an empty hold cannot
+	// open a pass-through window for later chunks, and so a tail whose
+	// payload cannot be built does not leave the guard permanently
+	// pass-through (AUD-02) — the re-arm below runs on every path.
+	defer r.exfilGuard.Rearm()
+	var out []byte
+	for _, tail := range tails {
+		if tail.Tail == "" || tail.Action == ActionBlock {
+			// A blocked tail is suppressed — nothing held can outlive a
+			// block (the guard stays flipped for the IsBlocked callers).
+			continue
+		}
+		surface, ok := r.lastSurfaces[tail.Key]
+		if !ok {
+			// Unreachable in practice: a hold requires prior content on
+			// its own key, which recorded the surface. Fall back to the
+			// stream's last surface (and its OpenAI-text default shape).
+			surface = r.lastSurface
+		}
+		encoded := buildExfilFlushChunk(surface, tail.Tail)
+		if encoded == nil {
+			continue
+		}
+		frame := r.transformSSEData(append([]byte("data: "), encoded...))
+		if len(frame) == 0 {
+			continue
+		}
+		// NENYA-346: a passthrough (nil transformer) synthetic Responses
+		// event must carry its event: line — strict Responses SDKs
+		// dispatch on event names and skip data-only frames. Applied per
+		// tail: a reasoning bucket and a content bucket can flush in the
+		// same drain with different shapes (NENYA-427).
+		if r.transformer == nil && surface.responses {
+			frame = append([]byte("event: response.output_text.delta\n"), frame...)
+		}
+		if len(out) > 0 {
+			// Separate the composed events; the caller's framing adds the
+			// trailing separator.
+			out = append(out, '\n', '\n')
+		}
+		out = append(out, frame...)
 	}
-	encoded := buildExfilFlushChunk(r.lastSurface, held)
-	if encoded == nil {
-		// Same disarm-window class as below: Flush already set drained, so
-		// re-arm even when the payload cannot be built (AUD-02).
-		r.exfilGuard.Rearm()
-		return nil, false
-	}
-	out := r.transformSSEData(append([]byte("data: "), encoded...))
-	// The composition is complete: re-enable filtering so a drain triggered
-	// before the real end of stream (pre-terminal hook) cannot leave the
-	// guard permanently pass-through (AUD-02).
-	r.exfilGuard.Rearm()
 	if len(out) == 0 {
 		return nil, false
-	}
-	// NENYA-346: a passthrough (nil transformer) synthetic Responses event
-	// must carry its event: line — strict Responses SDKs dispatch on event
-	// names and skip data-only frames. The transformer path emits data
-	// lines; the caller's framing turns the composed bytes into a complete
-	// frame either way.
-	if r.transformer == nil && r.lastSurface.responses {
-		out = append([]byte("event: response.output_text.delta\n"), out...)
 	}
 	return out, true
 }
