@@ -196,9 +196,15 @@ type NenyaGateway struct {
 	SecureMem         *security.SecureMem
 	ClientTokenRef    security.SecureToken
 	ProviderKeyTokens map[string]security.SecureToken
-	// exchangeReg owns exchanged/short-lived credentials (issue d2e00e40);
-	// carried across reloads, stopped only at process shutdown (Close).
-	exchangeReg        *exchangeRegistry
+	// exchangeReg owns THIS gateway's exchanged/short-lived credentials
+	// (issue d2e00e40): every gateway builds a fresh registry (reload
+	// hands ownership to the new gateway's instance — the old one keeps
+	// serving its own view until drained), and Close stops it.
+	exchangeReg *exchangeRegistry
+	// exchangeClient is the client this gateway's registry exchanges with
+	// (fleet transport clone + 30s timeout, or the injected override);
+	// carried through Reload so the new gateway's registry reuses it.
+	exchangeClient     *http.Client
 	LocalEngineManager *local.EngineManager
 	InterceptorChain   *pipeline.InterceptorChain
 	// MCPSecurityChain is the deterministic security subset of
@@ -229,7 +235,7 @@ func New(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, 
 // orphaned fresh tracker while the live one loses its poller the moment
 // the old gateway drains (polled quota exhaustion goes dead). Reload
 // starts the poller itself, after the carry.
-func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger, startQuota bool, carriedMetrics *infra.Metrics, carriedExchange *exchangeRegistry) *NenyaGateway {
+func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger, startQuota bool, carriedMetrics *infra.Metrics, exchangeClientOverride *http.Client) *NenyaGateway {
 	cfg = mergeBuiltInProviders(cfg)
 	// The fleet network policy is resolved (and its CA bundle read) once
 	// per start and threaded to every transport construction site.
@@ -285,19 +291,25 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 
 	sealSecureMem(sm, logger, metrics)
 
-	// Exchanged/short-lived credentials (issue d2e00e40): one registry,
-	// carried across reloads by passing the live instance back into
-	// newGateway (the #2723 trap — a per-rebuild registry would kill every
-	// refresh timer and re-exchange from zero). nil on first boot builds
-	// and registers one; a key whose exchange fails stays ABSENT and the
-	// key provider falls through to the fail-closed refusal (GHSA-vjv9 —
-	// never an ambient fallback). The exchange client keeps the fleet
-	// transport policy with a tight, non-default 30s timeout.
-	if carriedExchange == nil {
-		exchangeClient := &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
-		carriedExchange = buildExchangeRegistry(ctx, exchangeClient, secrets, sm, providerKeyTokens, logger)
+	// Exchanged/short-lived credentials (issue d2e00e40): EVERY gateway
+	// owns a FRESH registry (review round 1, B1/M1/M2 — a shared instance
+	// let the old gateway's Close kill the new lifecycle, let reconcile
+	// mutate serving state pre-swap, and leaked the subject during the
+	// drain window). The old gateway keeps serving its own view until it
+	// drains and closes; the new gateway's registry seeds ASYNCHRONOUSLY
+	// on its own context, so boot and reload never block on STS round-
+	// trips and a slow or failing STS cannot stall them (a key stays
+	// configured-but-absent and dispatch refuses — never an ambient
+	// fallback, GHSA-vjv9). The exchange client keeps the fleet transport
+	// policy with a tight, non-default 30s timeout and is REBUILT per
+	// gateway, so network-policy changes apply to new STS calls
+	// (review round 1, m4). Tests inject a trusted client via the
+	// override (httptest certs are unknown to the fleet transport).
+	if exchangeClientOverride == nil {
+		exchangeClientOverride = &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
 	}
-	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers, carriedExchange)
+	exchangeReg := buildExchangeRegistry(ctx, exchangeClientOverride, secrets, sm, providerKeyTokens, logger)
+	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers, exchangeReg)
 
 	// Discovery fetches keep the fetcher's tight timeouts (5s dial/TLS,
 	// 10s response header) instead of the dispatch defaults: a stalled
@@ -329,7 +341,8 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	gw := buildGateway(cfg, secrets, secureClient, reasoningClient, ollamaClient, providers,
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
 		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
-	gw.exchangeReg = carriedExchange
+	gw.exchangeReg = exchangeReg
+	gw.exchangeClient = exchangeClientOverride
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -437,69 +450,6 @@ func (r *exchangeRegistry) configured(name string) bool {
 	return r.configuredKeys[name]
 }
 
-// reconcile aligns the registry with a freshly loaded secrets document
-// (SIGHUP): the configured-name set is refreshed, unchanged entries whose
-// subject source still matches keep their live exchanger and timer, changed
-// specs and drifted subject sources rebuild that exchanger (fail-closed: a
-// failed rebuild leaves the key configured-but-absent so dispatch refuses
-// rather than injecting a stale token or the subject), removed keys are torn
-// down, and new keys get their initial exchange. The registry instance and
-// its context survive — only per-entry timers are stopped (#2723).
-func (r *exchangeRegistry) reconcile(secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) {
-	if r == nil || secrets == nil {
-		return
-	}
-	r.mu.Lock()
-	_, teardown, seed := r.classifyReconcile(secrets, sm, providerKeyTokens)
-	for _, name := range teardown {
-		if ec := r.entries[name]; ec != nil && ec.timer != nil {
-			ec.timer.Stop()
-		}
-		delete(r.entries, name)
-	}
-	r.mu.Unlock()
-	for _, name := range seed {
-		xc := secrets.ProviderKeyExchange[name]
-		ec, err := exchangeCredentialFromConfig(xc, name, secrets, sm, providerKeyTokens)
-		if err != nil {
-			r.logger.Warn("exchanged credential unusable after reload, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
-			continue
-		}
-		if err := r.register(name, ec); err != nil {
-			r.logger.Warn("token exchange failed after reload, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
-			continue
-		}
-	}
-}
-
-// classifyReconcile sorts the current entries against the fresh document —
-// called with r.mu held: the configured-name set is refreshed, keepers
-// survive untouched, teardown names lose their timers and entries, and seed
-// names need (re-)registration (done outside the lock — it performs I/O).
-func (r *exchangeRegistry) classifyReconcile(secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) (map[string]*exchangedCredential, []string, []string) {
-	r.configuredKeys = make(map[string]bool, len(secrets.ProviderKeyExchange))
-	for name := range secrets.ProviderKeyExchange {
-		r.configuredKeys[name] = true
-	}
-	keep := make(map[string]*exchangedCredential, len(r.entries))
-	var teardown []string
-	for name, ec := range r.entries {
-		xc, ok := secrets.ProviderKeyExchange[name]
-		if !ok || !exchangeSpecEqual(ec.cfg, xc) || !sameSubjectSource(ec, name, secrets, sm, providerKeyTokens) {
-			teardown = append(teardown, name)
-			continue
-		}
-		keep[name] = ec
-	}
-	var seed []string
-	for name := range secrets.ProviderKeyExchange {
-		if _, ok := keep[name]; !ok {
-			seed = append(seed, name)
-		}
-	}
-	return keep, teardown, seed
-}
-
 // lookup returns a COPY of the current short-lived token for an exchanged
 // key — callers get an immutable snapshot so a concurrent refresh's
 // wipe-on-swap can never race a reader over the handed-out buffer.
@@ -526,7 +476,9 @@ func (r *exchangeRegistry) owned(name string, ec *exchangedCredential) bool {
 }
 
 // stopAll cancels the registry context and stops every refresh timer —
-// process shutdown only (reload carries the registry).
+// called from the OWNING gateway's Close (every gateway owns a fresh
+// registry; a reload hands ownership to the new gateway's instance, so
+// stopping this one never touches the new lifecycle).
 func (r *exchangeRegistry) stopAll() {
 	if r == nil {
 		return
@@ -796,12 +748,15 @@ func (r *exchangeRegistry) retryRefresh(name string, ec *exchangedCredential) {
 	r.mu.Unlock()
 }
 
-// buildExchangeRegistry constructs the exchanged-credential registry for a
-// first boot (issue d2e00e40): one initial exchange per configured key,
-// pre-rotation refresh timers armed on the registry's own long-lived
-// context. A key whose subject or initial exchange fails is logged and left
-// ABSENT — the key provider lookup then falls through to the fail-closed
-// refusal, never an ambient fallback. Returns nil when nothing is
+// buildExchangeRegistry constructs the exchanged-credential registry for
+// ONE gateway (issue d2e00e40): entries are validated synchronously
+// (credential source only — no I/O), then each initial exchange runs
+// ASYNCHRONOUSLY on the registry's own context so boot and reload never
+// block on STS round-trips (review round 1, M2/M4). A key stays
+// configured-but-absent until its exchange lands; a failed source or
+// exchange is logged and the key refuses dispatch (fail-closed, never an
+// ambient fallback). One goroutine per key, terminated by stopAll (context
+// cancellation aborts the in-flight exchange). Returns nil when nothing is
 // configured.
 func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, logger *slog.Logger) *exchangeRegistry {
 	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
@@ -817,10 +772,11 @@ func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *co
 			logger.Warn("exchanged credential unusable, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
 			continue
 		}
-		if err := reg.register(name, ec); err != nil {
-			logger.Warn("initial token exchange failed, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
-			continue
-		}
+		go func(name string, ec *exchangedCredential) {
+			if err := reg.register(name, ec); err != nil {
+				reg.logger.Warn("initial token exchange failed, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
+			}
+		}(name, ec)
 	}
 	return reg
 }
@@ -844,29 +800,6 @@ func exchangeCredentialFromConfig(xc config.ProviderKeyExchangeConfig, name stri
 		return ec, nil
 	}
 	return nil, fmt.Errorf("no provider_keys subject entry")
-}
-
-// exchangeSpecEqual reports whether two exchange specs are configurationally
-// identical (reload keeps the live exchanger only when nothing changed).
-func exchangeSpecEqual(a, b config.ProviderKeyExchangeConfig) bool {
-	return a.TokenEndpoint == b.TokenEndpoint && a.Subject == b.Subject &&
-		a.GrantType == b.GrantType && a.Scopes == b.Scopes &&
-		a.Audience == b.Audience && a.RequestedTokenType == b.RequestedTokenType &&
-		a.PreRotationSeconds == b.PreRotationSeconds
-}
-
-// sameSubjectSource reports whether the entry's subject source still matches
-// the fresh document: table-subject keys must reference the CURRENT SecureMem
-// instance (a reload builds a new one, so table-subject entries re-exchange
-// on every reload — bounded, and required because the old instance is
-// destroyed with the old gateway); explicit-subject keys match on the freshly
-// resolved bytes, so a rotated env:/file: value rebuilds the exchanger.
-func sameSubjectSource(ec *exchangedCredential, name string, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) bool {
-	if ec.cfg.Subject != "" {
-		fresh := secrets.ProviderKeyExchangeSubjects[name]
-		return string(ec.subjectStatic) == fresh
-	}
-	return ec.sm == sm && ec.subjectRef == providerKeyTokens[name]
 }
 
 func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider, registry *exchangeRegistry) func(providerName string) ([]byte, bool) {
@@ -2035,12 +1968,11 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// AUD-17: build against the CARRIED metrics so the new ResponseCache and
 	// MCP transports report into the process-wide instance instead of an
 	// orphaned one (the field assignment below then matches what they hold).
-	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeReg)
-	// Exchanged credentials: the registry instance itself was carried INTO
-	// newGateway; reconcile its entries with the fresh document — changed
-	// specs and drifted subject sources rebuild, removed keys tear down,
-	// new keys exchange (fail-closed on failure).
-	newGW.exchangeReg.reconcile(secrets, newGW.SecureMem, newGW.ProviderKeyTokens)
+	// Exchanged credentials: the NEW gateway builds its OWN fresh registry
+	// inside newGateway (per-gateway ownership — review round 1, B1/M1/M2);
+	// this gateway keeps serving its own view until it drains and closes,
+	// and its Close stops only its own registry.
+	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeClient)
 
 	newGW.Stats = g.Stats
 	newGW.Metrics = g.Metrics
