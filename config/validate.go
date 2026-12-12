@@ -621,6 +621,20 @@ func validateInjectionConfig(cfg *Config, logger *slog.Logger) []string {
 // non-empty printable-ASCII names or globs, and tool_search_floor entries are
 // EXACT names (the floor matches by equality, so a glob would silently never
 // match).
+// validateMCPToolStability checks the NENYA-396 tool_stability_ttl_seconds
+// surface: negative values are rejected, and stability requires relevance
+// selection (tool_search > 0) — mirroring the tool_search_floor rules.
+func validateMCPToolStability(name string, mcpCfg *AgentMCPConfig) []string {
+	var errors []string
+	if mcpCfg.ToolStabilityTTLSeconds < 0 {
+		errors = append(errors, fmt.Sprintf("agents.%s.mcp.tool_stability_ttl_seconds %d: must not be negative (0 disables stability)", name, mcpCfg.ToolStabilityTTLSeconds))
+	}
+	if mcpCfg.ToolStabilityTTLSeconds > 0 && mcpCfg.ToolSearch <= 0 {
+		errors = append(errors, fmt.Sprintf("agents.%s.mcp.tool_stability_ttl_seconds set but tool_search is off: stability requires selection enabled", name))
+	}
+	return errors
+}
+
 func validateMCPToolSurfaces(cfg *Config) []string {
 	var errors []string
 	for name, agent := range cfg.Agents {
@@ -638,6 +652,7 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 				errors = append(errors, fmt.Sprintf("agents.%s.mcp.tool_search_floor %q: must be an exact non-empty tool name without glob metacharacters or control characters", name, pat))
 			}
 		}
+		errors = append(errors, validateMCPToolStability(name, agent.MCP)...)
 	}
 	for name, server := range cfg.MCPServers {
 		if server.OAuth != nil {

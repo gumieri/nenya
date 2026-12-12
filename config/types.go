@@ -2881,6 +2881,19 @@ type AgentMCPConfig struct {
 	// some configured server of this agent actually exposes. Empty when
 	// ToolSearch is off.
 	ToolSearchFloor []string `json:"tool_search_floor,omitempty"`
+	// ToolStabilityTTLSeconds (NENYA-396) enables cache-stable tool
+	// declarations when ToolSearch is on: a tool injected for a
+	// conversation stays injected for this many seconds after its last
+	// fresh selection (hysteresis), so the injected declarations region —
+	// part of the provider prompt-cache prefix — stops changing on every
+	// turn, and a tool decays only after the window. Keyed per (agent,
+	// conversation, server). Independently of the TTL, the injected set
+	// serializes in canonical name order whenever ToolSearch is on (the
+	// constant anchor: the same set renders byte-identically regardless of
+	// relevance order). 0/absent = off (fresh relevance selection every
+	// request, as before). Requires tool_search > 0; a negative value, or
+	// a value set while selection is off, is rejected at load.
+	ToolStabilityTTLSeconds int `json:"tool_stability_ttl_seconds,omitempty"`
 	// Instructions is an agent-level override for the injected MCP tool
 	// prompt (NENYA-371): when set, it replaces the per-server sections
 	// and any server-provided instructions with this text (trusted,

@@ -1319,3 +1319,35 @@ func TestValidateParamCompatConfigTargetAxis(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateMCPToolStabilityTTL pins the NENYA-396 config surface: the
+// stability TTL requires selection (tool_search > 0) and rejects negatives,
+// mirroring the tool_search_floor rules.
+func TestValidateMCPToolStabilityTTL(t *testing.T) {
+	valid := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{ToolSearch: 5, ToolStabilityTTLSeconds: 600}},
+	}}
+	if errs := validateMCPToolSurfaces(valid); len(errs) != 0 {
+		t.Errorf("valid stability config got errors: %v", errs)
+	}
+	bothOff := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{}},
+	}}
+	if errs := validateMCPToolSurfaces(bothOff); len(errs) != 0 {
+		t.Errorf("selection and stability both off got errors: %v", errs)
+	}
+	negative := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{ToolSearch: 5, ToolStabilityTTLSeconds: -1}},
+	}}
+	errs := validateMCPToolSurfaces(negative)
+	if len(errs) != 1 || !strings.Contains(errs[0], "tool_stability_ttl_seconds") {
+		t.Errorf("negative stability TTL should be invalid, got: %v", errs)
+	}
+	requiresSelection := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{ToolStabilityTTLSeconds: 600}},
+	}}
+	errs = validateMCPToolSurfaces(requiresSelection)
+	if len(errs) != 1 || !strings.Contains(errs[0], "tool_search is off") {
+		t.Errorf("stability TTL with selection off should be invalid, got: %v", errs)
+	}
+}

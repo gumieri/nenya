@@ -160,7 +160,7 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
 		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
-	granted = selectConversationTools(gw, req, granted)
+	granted = selectConversationTools(gw, req, serverName, granted)
 	// Build from the registry so the advertised function name and the
 	// dispatch key are the same string (NENYA-172).
 	openaiTools := gw.MCPToolIndex.OpenAITools(serverName, granted)

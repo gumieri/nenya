@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/mcp"
@@ -249,12 +250,26 @@ func filterServerToolPolicy(gw *gateway.NenyaGateway, serverName, agentName stri
 // turn, via the pipeline's prior-user-message extraction) and only the top
 // `tool_search` (plus the agent's floor) are injected instead of the whole
 // catalog. Same terms → same set, so the upstream tool surface is stable.
-func selectConversationTools(gw *gateway.NenyaGateway, req *chatRequest, granted []mcp.Tool) []mcp.Tool {
+// NENYA-396 layers cache stability on top: the final set serializes in
+// canonical name order (the constant anchor), and a configured
+// tool_stability_ttl_seconds retains tools injected for this conversation
+// within the window (hysteresis — keyed per (agent, conversation, server),
+// so servers never bleed into each other's windows).
+func selectConversationTools(gw *gateway.NenyaGateway, req *chatRequest, serverName string, granted []mcp.Tool) []mcp.Tool {
 	if req.Agent.MCP == nil || req.Agent.MCP.ToolSearch <= 0 {
 		return granted
 	}
 	query := pipeline.ExtractPriorUserMessages(req.Messages, 1)
 	selected, outcome := SelectToolsForRequest(granted, query, req.Agent.MCP.ToolSearch, req.Agent.MCP.ToolSearchFloor)
+	ttl := time.Duration(req.Agent.MCP.ToolStabilityTTLSeconds) * time.Second
+	convHash := ""
+	if ttl > 0 {
+		convHash = ConversationFingerprint(req.Messages)
+	}
+	selected, retainedAny := StabilizeSelection(gw.ToolSelectionMemo, req.AgentName+"\x00"+serverName, convHash, selected, granted, ttl)
+	if retainedAny {
+		outcome = "selected_stable"
+	}
 	gw.Metrics.RecordMCPToolSearch(outcome)
 	gw.Logger.Info("MCP tool selection",
 		"agent", req.AgentName, "outcome", outcome,

@@ -153,6 +153,10 @@ type NenyaGateway struct {
 	Embedder          infra.EmbeddingProvider
 	MCPClients        map[string]*mcp.Client
 	MCPToolIndex      *mcp.ToolRegistry
+	// ToolSelectionMemo carries the NENYA-396 TTL-preservation state for
+	// cache-stable MCP tool declarations, keyed per (agent, conversation,
+	// server). Survives gateway reloads: stale entries decay by TTL.
+	ToolSelectionMemo *infra.ToolSelectionMemo
 	// mcpUnavailable records configured MCP servers that are NOT usable,
 	// keyed by server name, with the reason (NENYA-183): a server missing a
 	// declared required header (recorded at construction) or one that refused
@@ -815,6 +819,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 		Embedder:            nil,
 		MCPClients:          mcpClients,
 		MCPToolIndex:        mcp.NewToolRegistry(),
+		ToolSelectionMemo:   infra.NewToolSelectionMemo(nil),
 		mcpUnavailable:      mcpUnavailable,
 		ModelCatalog:        mergedCatalog,
 		HealthRegistry:      healthRegistry,

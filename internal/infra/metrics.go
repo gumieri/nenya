@@ -1104,14 +1104,16 @@ func (m *Metrics) RecordMCPServerStatus(server, status string) {
 
 // RecordMCPToolSearch records one MCP relevance-based tool-selection outcome
 // (NENYA-162): "selected", "selected_full_catalog", or a refused
-// hallucinated call ("noninjected_call_refused"). Closed label set; anything else collapses to
+// hallucinated call ("noninjected_call_refused"), plus "selected_stable"
+// when the NENYA-396 TTL-preservation layer retained tools the fresh
+// selection alone would not have injected. Closed label set; anything else collapses to
 // "other". Nil-safe.
 func (m *Metrics) RecordMCPToolSearch(outcome string) {
 	if m == nil || outcome == "" {
 		return
 	}
 	switch outcome {
-	case "selected", "selected_full_catalog", "noninjected_call_refused":
+	case "selected", "selected_full_catalog", "noninjected_call_refused", "selected_stable":
 	default:
 		outcome = "other"
 	}
