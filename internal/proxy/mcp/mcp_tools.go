@@ -65,8 +65,14 @@ func (b *BufferedSSE) Interrupted() bool {
 	if b.FinishReason != "" {
 		return false
 	}
-	for _, line := range strings.Split(string(b.RawBytes), "\n") {
-		switch strings.TrimSpace(line) {
+	for rest := b.RawBytes; len(rest) > 0; {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		switch string(bytes.TrimSpace(line)) {
 		case "data: [DONE]", "data:[DONE]", "event: message_stop":
 			return false
 		}
