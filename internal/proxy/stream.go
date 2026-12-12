@@ -604,10 +604,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// response cache with the partial cut stream.
 		if isStreamCut(cont, transformingReader, copyErr) {
 			gw.Metrics.RecordStreamContinuation(target.Model, target.Provider, "gave_up_exhausted")
-			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
+			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
 		}
 
-		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
+		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
 	}
 
 	putStreamBuffer(buf)
@@ -939,7 +939,15 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 // (NENYA-153): the observer charges that failure while the frame is parsed, and
 // the terminal outcome reads this flag so it does not clear the charge with a
 // success. Written and read on the goroutine that drains the stream.
-type upstreamErrorState struct{ seen bool }
+type upstreamErrorState struct {
+	seen bool
+	// refused records a policy-worded rejection frame (NENYA-191): the
+	// observer deliberately spares it — no breaker charge, no seen — and
+	// the terminal outcome may still record the provider's success. The
+	// NENYA-407 terminal routing must spare it too (a refusal is the model
+	// declining content, not a provider fault).
+	refused bool
+}
 
 // upstreamErrorObserver is an SSE observer that detects error events within
 // a 200 OK stream and records them as circuit breaker failures.
@@ -963,6 +971,9 @@ func (o *upstreamErrorObserver) OnSSEEvent(event stream.SSEEvent) {
 		// A content-policy/safeguard rejection (NENYA-191) is the model
 		// declining the content, not a provider fault: no breaker charge, and
 		// the terminal outcome may still record the provider's success.
+		if o.state != nil {
+			o.state.refused = true
+		}
 		o.gw.Logger.Warn("policy rejection event in stream, not charged to the breaker",
 			"model", o.target.Model, "provider", o.target.Provider)
 		return
@@ -1098,6 +1109,24 @@ type terminalSignals struct {
 	// upstreamErr carries the in-stream error verdict (NENYA-153): the observer
 	// already charged that failure, so the terminal outcome must not clear it.
 	upstreamErr *upstreamErrorState
+	// errorTerminal records that the stream carried an upstream error frame
+	// no later content, reasoning, or upstream finish frame has recovered
+	// from (NENYA-407 review): the captured stream must not reach the
+	// response cache or the MCP auto-save even when the reader did not
+	// synthesize a terminal (converted and Responses-native shapes, and
+	// error frames followed by the upstream's own [DONE], which a
+	// captured-line scan cannot classify).
+	errorTerminal bool
+}
+
+// upstreamObserved reports whether the stream's terminal error came from a
+// LIVE upstream error frame (NENYA-407): the observer classified the frame at
+// stream time — charged it (seen, NENYA-153) or deliberately spared it
+// (policy refusal, NENYA-191). Both outcome contracts live on the
+// served-outcome path; the NENYA-27 sanitized-terminal branch is for
+// gateway-synthesized terminals only.
+func (t terminalSignals) upstreamObserved() bool {
+	return t.upstreamErr != nil && (t.upstreamErr.seen || t.upstreamErr.refused)
 }
 
 func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter, target routing.UpstreamTarget, agentName string, action upstreamAction, cacheKey string, cooldownDuration time.Duration, payload map[string]any, buf *[]byte, copyErr error, captureBuf *bytes.Buffer, tee *sseTeeWriter, contentBuilder *contentBuilder, stallR *stallReader, reqCtx context.Context, terminal terminalSignals, apiKey *config.ApiKey) streamResult {
@@ -1159,22 +1188,12 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		p.writeTimeoutSSE(gw, w)
 	}
 
-	if terminal.injectedErr && copyErr == nil {
-		// NENYA-27: the reader sanitized a truncated/empty upstream stream
-		// with a synthesized gateway_error terminal. The exchange is a
-		// provider failure (cooldown the target) even though the copy loop
-		// saw a clean EOF, and the truncated output must never reach the
-		// response cache or the MCP auto-save below.
-		reason := "truncated"
-		if !terminal.sawContent {
-			// 352a3a99: an EMPTY stream (no content at all) is a distinct
-			// failure shape from a mid-generation cut — label it so.
-			reason = "empty"
-		}
-		gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
-			"model", target.Model, "provider", target.Provider, "shape", reason)
-		gw.AgentState.RecordFailure(target, cooldownDuration)
-		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
+	// NENYA-27: a GATEWAY-synthesized terminal classifies the exchange as a
+	// provider failure — see sanitizedStreamFailure for the routing
+	// contract (NENYA-407 review: live-upstream error terminals are NOT
+	// routed there; the observer's classification owns them on the
+	// served-outcome path below).
+	if p.sanitizedStreamFailure(gw, target, cooldownDuration, terminal, copyErr) {
 		return streamResult{}
 	}
 
@@ -1188,8 +1207,16 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 	})
 
 	if copyErr == nil {
-		storeStreamCache(gw, cacheKey, captureBuf, tee, payload, reqCtx, terminal.resumable)
-		p.asyncMCPAutoSave(gw, agentName, contentBuilder, apiKey)
+		// NENYA-407 review: a stream that ENDED on an upstream error frame
+		// (the NENYA-337 failed predicate — including error frames followed
+		// by the upstream's own [DONE], which a captured-line scan cannot
+		// classify) is a failed stream: never cached, never auto-saved, on
+		// converted shapes too. Recovering streams (content or finish after
+		// the error) keep their normal outcome.
+		if !terminal.errorTerminal {
+			storeStreamCache(gw, cacheKey, captureBuf, tee, payload, reqCtx, terminal.resumable)
+			p.asyncMCPAutoSave(gw, agentName, contentBuilder, apiKey)
+		}
 		return streamResult{}
 	}
 	if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
@@ -1197,6 +1224,33 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	writeSSEError(gw, w, http.StatusOK, "upstream stream interrupted")
 	return streamResult{}
+}
+
+// sanitizedStreamFailure handles the NENYA-27 sanitized-terminal outcome: a
+// GATEWAY-synthesized terminal (mid-generation cut, empty stream, size limit,
+// scanner overflow) classifies the exchange as a provider failure — cooldown
+// the target — and the truncated output never reaches the response cache or
+// the MCP auto-save (the early return). Streams whose terminal error came
+// from a LIVE upstream frame are NOT routed here (NENYA-407 review): the
+// observer classified the frame at stream time — charged the provider fault
+// (seen, NENYA-153) or deliberately spared a policy refusal (refused,
+// NENYA-191) — and those contracts live on the served-outcome path; routing
+// them here double-charged the breaker and inverted the refusal carve-out.
+func (p *Proxy) sanitizedStreamFailure(gw *gateway.NenyaGateway, target routing.UpstreamTarget, cooldownDuration time.Duration, terminal terminalSignals, copyErr error) bool {
+	if !terminal.injectedErr || copyErr != nil || terminal.upstreamObserved() {
+		return false
+	}
+	reason := "truncated"
+	if !terminal.sawContent {
+		// 352a3a99: an EMPTY stream (no content at all) is a distinct
+		// failure shape from a mid-generation cut — label it so.
+		reason = "empty"
+	}
+	gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
+		"model", target.Model, "provider", target.Provider, "shape", reason)
+	gw.AgentState.RecordFailure(target, cooldownDuration)
+	gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
+	return true
 }
 
 func streamErrorReason(err error) string {

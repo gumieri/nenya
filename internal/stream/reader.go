@@ -661,8 +661,14 @@ func (r *SSETransformingReader) ResetCounters() {
 	// NENYA-337: the error-terminal cell and the memoized transformer tail
 	// are per-stream state too — a pooled reader must not inherit the prior
 	// stream's classification or held close. sawResumableStop predates this
-	// reset's last touch and belongs here for the same reason.
+	// reset's last touch and belongs here for the same reason. NENYA-407
+	// review: the captured upstream error message and the Responses surface
+	// flags are the same per-stream classification class — reset them too.
 	r.sawErrorTerminal = false
+	r.upstreamErrorMessage = ""
+	r.sawResponsesFrame = false
+	r.sawResponsesTerminal = false
+	r.sawRawResponsesDelta = false
 	r.tailDrained = false
 	r.drainedTail = nil
 	r.sawResumableStop = false
@@ -709,6 +715,20 @@ func (r *SSETransformingReader) ResetCounters() {
 // decides whether to resume the stream instead of terminating it.
 func (r *SSETransformingReader) SetSuppressCutError(v bool) {
 	r.suppressCutError = v
+}
+
+// EndedOnErrorTerminal reports whether the stream carried an upstream error
+// frame that no later content, reasoning, or upstream finish frame has
+// recovered from (the NENYA-337 last-signal rule — the [DONE] sentinel and
+// the reader's synthetic finishes do NOT clear the flag, NENYA-407 review:
+// an aggregator that emits an answer then an error frame then [DONE] ends
+// through the sentinel cell, so a captured-line scan cannot classify it).
+// The proxy gates the response cache and the MCP auto-save on it: the
+// failed answer is never cached, never auto-saved. Recovering streams
+// (content or a real finish frame after the error) clear the flag and keep
+// their normal outcome.
+func (r *SSETransformingReader) EndedOnErrorTerminal() bool {
+	return r.sawErrorTerminal
 }
 
 // trackStreamProgress records the terminal-state signals used to classify a
