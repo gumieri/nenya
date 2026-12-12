@@ -49,6 +49,11 @@ type testAuthServer struct {
 	lastRegistration map[string]any
 	tokenHadBasic    bool
 	tokenBasicUser   string
+	// 409 knobs: the refresh grant's mode (ok default | invalid_grant |
+	// server_error) and the refresh-endpoint call counter (separate from
+	// tokenBodies so code exchanges don't blur the single-flight counts).
+	refreshMode  string
+	refreshCalls int
 }
 
 func newTestAuthServer(t *testing.T) *testAuthServer {
@@ -122,6 +127,37 @@ func (a *testAuthServer) handle(w http.ResponseWriter, r *http.Request) {
 		a.tokenBasicUser = user
 		challenge := a.challenge
 		a.mu.Unlock()
+		if r.PostForm.Get("grant_type") == "refresh_token" {
+			// RFC 6749 §6: the refresh grant returns ROTATED tokens (a
+			// response without refresh_token means keep the stored one —
+			// the pins exercise the rotated spelling).
+			a.mu.Lock()
+			a.refreshCalls++
+			mode := a.refreshMode
+			a.mu.Unlock()
+			if r.PostForm.Get("refresh_token") != "rt-pin-456" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"unknown refresh token"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch mode {
+			case "invalid_grant":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"grant revoked"}`))
+			case "server_error":
+				http.Error(w, "token endpoint exploded", http.StatusInternalServerError)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "at-rotated-789",
+					"refresh_token": "rt-rotated-012",
+					"token_type":    "bearer",
+					"expires_in":    3600,
+				})
+			}
+			return
+		}
 		if r.PostForm.Get("grant_type") != "authorization_code" || r.PostForm.Get("code") != "pin-code" {
 			http.Error(w, "bad token request", http.StatusBadRequest)
 			return
@@ -409,6 +445,141 @@ func TestAuthorizeSingleFlightPerServer(t *testing.T) {
 	}
 	if b, ok := sessB.Bearer(); !ok || b != "at-pin-123" {
 		t.Fatalf("the second session must serve the granted bearer, got %q ok=%v", b, ok)
+	}
+}
+
+// seedStore builds a session whose sealed store ALREADY carries tokens
+// for the fixture server (the refresh pins' starting state): the fast
+// path serves them without any grant, exactly as a post-2a boot with a
+// warm store does.
+func seedStore(t *testing.T, as *testAuthServer, tokens StoredTokens) *Session {
+	t.Helper()
+	t.Setenv("NENYA_TEST_SEAL_KEY", strings.Repeat("s", 32))
+	key, err := ResolveSealKey(context.Background(), "env:NENYA_TEST_SEAL_KEY")
+	if err != nil {
+		t.Fatalf("seal key: %v", err)
+	}
+	store, err := OpenSealedTokenStore(filepath.Join(t.TempDir(), "tokens.enc"), key)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	err = store.Save(as.ts.URL+"/mcp", tokens)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	sess, err := NewSession(SessionConfig{
+		ServerURL:      as.ts.URL + "/mcp",
+		RedirectURI:    "http://127.0.0.1:0/callback",
+		Store:          store,
+		HTTPClient:     as.ts.Client(),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnAuthorizeURL: func(string) {},
+	})
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	// The wiring reaches warm-store tokens through the fast path, and
+	// Refresh reads the session's in-memory tokens (loaded by it) — so
+	// the seeded session takes the same path instead of poking s.tokens.
+	if err := sess.EnsureAuthorized(context.Background()); err != nil {
+		t.Fatalf("seed EnsureAuthorized: %v", err)
+	}
+	return sess
+}
+
+// TestRefreshSingleFlightServesStale pins 409's coordination contract:
+// N concurrent Refresh calls make exactly ONE token-endpoint call, and
+// Bearer keeps serving the STALE access token while the refresh runs —
+// the refresh coordinates under its own lock, never the session mutex,
+// so a request-scoped Bearer never blocks on the token endpoint (the
+// reviewer constraint carried from 2a: the mu-held EnsureAuthorized
+// shape is for the first grant only).
+func TestRefreshSingleFlightServesStale(t *testing.T) {
+	as := newTestAuthServer(t)
+	sess := seedStore(t, as, StoredTokens{AccessToken: "at-stale-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	if b, ok := sess.Bearer(); !ok || b != "at-stale-1" {
+		t.Fatalf("seeded bearer: %q ok=%v", b, ok)
+	}
+	const n = 8
+	start := make(chan struct{})
+	errCh := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			<-start
+			errCh <- sess.Refresh(context.Background())
+		}()
+	}
+	close(start)
+	for i := 0; i < n; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("refresh %d: %v", i, err)
+		}
+	}
+	as.mu.Lock()
+	calls := as.refreshCalls
+	as.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("N concurrent refreshes must hit the token endpoint ONCE, got %d", calls)
+	}
+	if b, ok := sess.Bearer(); !ok || b != "at-rotated-789" {
+		t.Fatalf("post-refresh bearer must be the rotated token, got %q ok=%v", b, ok)
+	}
+}
+
+// TestRefreshInvalidGrantFences pins dead-grant fencing: a DEFINITIVE
+// invalid_grant from the refresh clears the REFRESH token (a fenced
+// grant is never re-posted — no loop) while KEEPING the still-valid
+// access token, and the fence is queryable so the wiring can surface
+// needs_auth instead of retrying.
+func TestRefreshInvalidGrantFences(t *testing.T) {
+	as := newTestAuthServer(t)
+	as.mu.Lock()
+	as.refreshMode = "invalid_grant"
+	as.mu.Unlock()
+	sess := seedStore(t, as, StoredTokens{AccessToken: "at-still-valid", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	if err := sess.Refresh(context.Background()); !errors.Is(err, ErrGrantFenced) {
+		t.Fatalf("invalid_grant must fence with ErrGrantFenced, got %v", err)
+	}
+	if b, ok := sess.Bearer(); !ok || b != "at-still-valid" {
+		t.Fatalf("a fenced grant must KEEP the still-valid access token, got %q ok=%v", b, ok)
+	}
+	as.mu.Lock()
+	calls := as.refreshCalls
+	as.mu.Unlock()
+	if err := sess.Refresh(context.Background()); !errors.Is(err, ErrGrantFenced) {
+		t.Fatalf("a fenced grant must refuse re-refresh, got %v", err)
+	}
+	as.mu.Lock()
+	calls2 := as.refreshCalls
+	as.mu.Unlock()
+	if calls != 1 || calls2 != 1 {
+		t.Fatalf("fencing must not loop the token endpoint: %d then %d", calls, calls2)
+	}
+}
+
+// TestRefreshTransientFailureKeepsCredential pins keep-credential: a
+// TRANSIENT refresh failure (5xx) leaves the credential intact and
+// unfenced — a later refresh re-attempts and succeeds with the rotation.
+func TestRefreshTransientFailureKeepsCredential(t *testing.T) {
+	as := newTestAuthServer(t)
+	as.mu.Lock()
+	as.refreshMode = "server_error"
+	as.mu.Unlock()
+	sess := seedStore(t, as, StoredTokens{AccessToken: "at-keep-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	if err := sess.Refresh(context.Background()); err == nil || errors.Is(err, ErrGrantFenced) {
+		t.Fatalf("a transient refresh failure must not fence, got %v", err)
+	}
+	if b, ok := sess.Bearer(); !ok || b != "at-keep-1" {
+		t.Fatalf("the credential must survive a transient refresh failure, got %q ok=%v", b, ok)
+	}
+	as.mu.Lock()
+	as.refreshMode = "ok"
+	as.mu.Unlock()
+	if err := sess.Refresh(context.Background()); err != nil {
+		t.Fatalf("a healed server must allow the retry: %v", err)
+	}
+	if b, ok := sess.Bearer(); !ok || b != "at-rotated-789" {
+		t.Fatalf("post-retry bearer: %q ok=%v", b, ok)
 	}
 }
 

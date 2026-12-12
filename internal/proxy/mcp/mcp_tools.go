@@ -21,6 +21,7 @@ import (
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/mcp"
+	"github.com/nenya/internal/mcp/oauth"
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/stream"
 	"github.com/nenya/internal/util"
@@ -1099,6 +1100,12 @@ func recordMCPCallOutcome(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, rout
 					"server", route.ServerName, "cooldown", gateway.MCPCredentialRejectionCooldown().String())
 				gw.Metrics.IncMCPCredentialRejection(route.ServerName)
 			}
+			// A DEFINITIVE auth state (a fenced grant or a tokenless
+			// session — the client-level refresh heal already ran and
+			// failed, 409) surfaces as needs_auth; bare rejections stay
+			// on the cooldown alone. No provider-side cooldown or
+			// breaker is charged here (NENYA-42).
+			markMCPNeedsAuth(gw, route.ServerName, err)
 			gw.MarkMCPCredentialRejected(route.ServerName, "credential rejected")
 		}
 		ctxLogger.Warn("MCP tool call failed",
@@ -1120,6 +1127,25 @@ func recordMCPCallOutcome(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, rout
 		"duration_ms", duration.Milliseconds(),
 		"result_bytes", textLen)
 	return result
+}
+
+// markMCPNeedsAuth flips the server's status to needs_auth when a call
+// error carries a DEFINITIVE auth state (409): a fenced refresh grant
+// (oauth.ErrGrantFenced) or a tokenless session (oauth.ErrNeedsAuth).
+// Bare rejections (mcp.ErrAuthRejected without a fence — a tool-ACL
+// 403, a transient 401) stay on the NENYA-183 unavailable cooldown:
+// the status surface names needs_auth only when re-authorization is
+// genuinely required. The flip is a status write plus its counter —
+// no provider-side cooldown or breaker charge (NENYA-42).
+func markMCPNeedsAuth(gw *gateway.NenyaGateway, serverName string, err error) {
+	if gw == nil || err == nil {
+		return
+	}
+	if !errors.Is(err, oauth.ErrGrantFenced) && !errors.Is(err, oauth.ErrNeedsAuth) {
+		return
+	}
+	gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusNeedsAuth, err)
+	gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusNeedsAuth)
 }
 
 // mcpDispatchRefusal returns the model-facing refusal text and the operator

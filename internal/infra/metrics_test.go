@@ -481,3 +481,33 @@ func TestMetrics_CostWindowMetrics(t *testing.T) {
 	m.RecordCostWindow("", "peak", 1)
 	m.RecordCachedInputTokens("", "", 1)
 }
+
+// TestRecordMCPServerStatusNeedsAuth pins the needs_auth label (409):
+// a fenced OAuth grant surfaces as status="needs_auth" in
+// nenya_mcp_server_status_total — the closed label set carries it
+// verbatim, never collapsed to "other".
+func TestRecordMCPServerStatusNeedsAuth(t *testing.T) {
+	m := NewMetrics()
+	m.RecordMCPServerStatus("srv", "needs_auth")
+	m.RecordMCPServerStatus("srv", "needs_auth")
+	var needsAuth, other uint64
+	m.mcpServerStatus.Range(func(_, value any) bool {
+		e := value.(*labeledEntry)
+		if e.labels["server"] != "srv" {
+			return true
+		}
+		switch e.labels["status"] {
+		case "needs_auth":
+			needsAuth = e.value.Load()
+		case "other":
+			other = e.value.Load()
+		}
+		return true
+	})
+	if needsAuth != 2 {
+		t.Fatalf("needs_auth must be counted verbatim, got %d", needsAuth)
+	}
+	if other != 0 {
+		t.Fatalf("needs_auth must not collapse to other, got %d", other)
+	}
+}

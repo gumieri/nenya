@@ -1661,6 +1661,14 @@ const (
 	// state is visible in /statsz instead of the server silently dropping
 	// out of the injected set.
 	MCPServerStatusStale = "stale"
+	// MCPServerStatusNeedsAuth marks a server whose OAuth credential is
+	// DEFINITIVELY unusable at runtime (409): a fenced refresh grant
+	// (invalid_grant) or a tokenless session. The boot asymmetry
+	// resolves here — an arming failure lands in unavailable[] (the
+	// wiring pin), a RUNTIME dead grant lands in needs_auth (never
+	// failed) — and dispatch stays fail-closed under the NENYA-183
+	// credential cooldown until a fresh grant heals the server.
+	MCPServerStatusNeedsAuth = "needs_auth"
 )
 
 // MCPServerStatusEntry is the last discovery outcome for one configured MCP
@@ -1686,7 +1694,7 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 		return
 	}
 	switch status {
-	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed, MCPServerStatusStale:
+	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed, MCPServerStatusStale, MCPServerStatusNeedsAuth:
 	default:
 		return
 	}

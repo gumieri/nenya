@@ -1094,7 +1094,7 @@ func (m *Metrics) RecordMCPServerStatus(server, status string) {
 		return
 	}
 	switch status {
-	case "ok", "discovering", "failed", "stale":
+	case "ok", "discovering", "failed", "stale", "needs_auth":
 	default:
 		status = "other"
 	}

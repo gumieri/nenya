@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nenya/internal/util"
@@ -118,6 +119,27 @@ type Session struct {
 	cfg    SessionConfig
 	tokens *StoredTokens
 	mu     sync.Mutex
+
+	// refreshMu serializes token refreshes per session (409's
+	// single-flight): concurrent Refresh callers coalesce into ONE
+	// token-endpoint call, and Bearer NEVER takes this lock — the stale
+	// token keeps serving during a refresh (the mu-held shape stays
+	// first-grant-only, per the 2a review constraint).
+	refreshMu sync.Mutex
+	// fenced marks a DEFINITIVELY revoked refresh grant (invalid_grant):
+	// the refresh token was cleared, the access token keeps serving, and
+	// later Refresh calls refuse without a round-trip until a fresh
+	// Authorize clears the fence.
+	fenced bool
+	// lastRefresh stamps the last COMPLETED attempt (success or
+	// failure) for the single-flight contract: a caller that entered
+	// BEFORE the attempt completed adopts its outcome without a second
+	// round-trip; lastRefreshErr carries that outcome.
+	lastRefresh    time.Time
+	lastRefreshErr error
+	// refreshInFlight dedups the opportunistic kicks (RefreshIfDue) so a
+	// hot bearer hook spawns at most one background refresh.
+	refreshInFlight atomic.Bool
 }
 
 // NewSession validates the armed configuration without touching the
@@ -164,6 +186,148 @@ func (s *Session) EnsureAuthorized(ctx context.Context) error {
 // process-wide grant registry and the interned token store key on.
 func (s *Session) ServerURL() string { return s.cfg.ServerURL }
 
+// ErrGrantFenced reports that the refresh grant was DEFINITIVELY
+// revoked by the authorization server (RFC 6749 §5.2 invalid_grant):
+// the refresh token was cleared so it is never re-posted (no loop),
+// while a still-valid access token keeps serving until its natural
+// 401. A fresh Authorize clears the fence; the wiring surfaces the
+// fenced state as needs_auth (part 2b) instead of retrying.
+var ErrGrantFenced = errors.New("oauth: refresh grant fenced (invalid_grant)")
+
+// refreshMargin is how close to expiry the opportunistic
+// refresh-before-expiry (RefreshIfDue) kicks in; Bearer itself never
+// blocks or waits.
+const refreshMargin = 5 * time.Minute
+
+// Refresh trades the stored refresh token for fresh tokens (RFC 6749
+// §6) under the per-session refresh lock: concurrent callers coalesce
+// into ONE token-endpoint call — the winner rotates, losers that queued
+// behind a COMPLETED rotation return without a second call — and
+// Bearer serves the STALE token throughout (the session mutex is never
+// held across the endpoint round-trip). The rotation persists to the
+// sealed store so a reload sees it; a rotated refresh_token replaces
+// the stored one, a response without one keeps it. Classification: a
+// definitive invalid_grant FENCES the grant (refresh token cleared —
+// never re-posted — access token kept; ErrGrantFenced); any transient
+// failure (network, 5xx, other error objects) leaves the credential
+// intact and unfenced — a later Refresh re-attempts.
+func (s *Session) Refresh(ctx context.Context) error {
+	entered := time.Now()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	s.mu.Lock()
+	fenced := s.fenced
+	var refresh, clientID string
+	if s.tokens != nil {
+		refresh = s.tokens.RefreshToken
+		clientID = s.tokens.ClientID
+	}
+	s.mu.Unlock()
+	if fenced {
+		return fmt.Errorf("%w: the refresh grant was revoked", ErrGrantFenced)
+	}
+	// Single-flight coalescing: a caller that entered BEFORE a
+	// sibling's completed attempt adopts that attempt's OUTCOME
+	// (success or failure) without a second round-trip — exactly one
+	// endpoint call per contention burst; a caller that entered after
+	// the attempt runs its own.
+	if !s.lastRefresh.IsZero() && entered.Before(s.lastRefresh) {
+		return s.lastRefreshErr
+	}
+	if refresh == "" {
+		return fmt.Errorf("refreshing tokens: the session holds no refresh token")
+	}
+	if clientID == "" {
+		clientID = s.cfg.ClientID
+	}
+	meta, err := FetchServerMetadata(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
+	if err != nil {
+		err = fmt.Errorf("refresh discovery: %w", err)
+		s.lastRefresh, s.lastRefreshErr = time.Now(), err
+		return err
+	}
+	fresh, err := RefreshTokens(ctx, s.cfg.HTTPClient, meta, clientID, s.cfg.ClientSecret, refresh)
+	if err != nil {
+		var rejected *TokenRejectedError
+		if errors.As(err, &rejected) && rejected.Code == "invalid_grant" {
+			// Dead-grant fencing: the refresh token is dead — clear it
+			// (never re-posted) while KEEPING the still-valid access
+			// token, mark fenced, persist both facts.
+			s.mu.Lock()
+			if s.tokens != nil {
+				s.tokens.RefreshToken = ""
+			}
+			s.fenced = true
+			s.mu.Unlock()
+			err = fmt.Errorf("%w: %v", ErrGrantFenced, err)
+			s.lastRefresh, s.lastRefreshErr = time.Now(), err
+			_ = s.persistTokens()
+			return err
+		}
+		err = fmt.Errorf("refreshing tokens: %w", err)
+		s.lastRefresh, s.lastRefreshErr = time.Now(), err
+		return err
+	}
+	// Merge (flow.go's documented semantics): a response WITHOUT
+	// refresh_token keeps the stored one; ClientID is ours.
+	s.mu.Lock()
+	merged := *fresh
+	if merged.RefreshToken == "" {
+		merged.RefreshToken = refresh
+	}
+	merged.ClientID = clientID
+	s.tokens = &merged
+	s.mu.Unlock()
+	if err := s.persistTokens(); err != nil {
+		err = fmt.Errorf("refreshing tokens: %w", err)
+		s.lastRefresh, s.lastRefreshErr = time.Now(), err
+		return err
+	}
+	s.lastRefresh, s.lastRefreshErr = time.Now(), nil
+	return nil
+}
+
+// persistTokens writes the in-memory tokens through to the sealed store
+// (caller holds refreshMu or is inside Authorize's mu-held flow).
+func (s *Session) persistTokens() error {
+	s.mu.Lock()
+	tokens := s.tokens
+	s.mu.Unlock()
+	if tokens == nil {
+		return nil
+	}
+	return s.cfg.Store.Save(s.cfg.ServerURL, *tokens)
+}
+
+// RefreshIfDue kicks the opportunistic refresh-before-expiry: when the
+// access token is within refreshMargin of a known expiry, ONE
+// background refresh spawns (single-flight dedups concurrent kicks; a
+// fenced or refresh-less session skips). The caller NEVER blocks —
+// Bearer semantics are unchanged, and the goroutine is a documented
+// fire-and-forget-with-bound (it dies with the token endpoint's
+// caller-owned timeout or the sibling's completion).
+func (s *Session) RefreshIfDue(now time.Time) {
+	s.mu.Lock()
+	tokens := s.tokens
+	fenced := s.fenced
+	s.mu.Unlock()
+	if fenced || tokens == nil || tokens.RefreshToken == "" || tokens.ExpiresAt.IsZero() {
+		return
+	}
+	if until := tokens.ExpiresAt.Sub(now); until >= refreshMargin {
+		return
+	}
+	if !s.refreshInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.refreshInFlight.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = s.Refresh(ctx) // stale serving makes the failure non-fatal; the next kick retries
+	}()
+}
+
 // ensureAuthorizedLocked is the mutex-held body shared by the fast path
 // and the tail of Authorize. Callers hold s.mu.
 func (s *Session) ensureAuthorizedLocked() error {
@@ -196,7 +360,11 @@ func (s *Session) Authorize(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureAuthorizedLocked(); err == nil {
-		return nil // tokens materialized since construction (reload race)
+		// Tokens materialized since construction (reload race, or a
+		// sibling generation's fresh grant through the shared store):
+		// the fence referred to the OLD refresh grant — clear it.
+		s.fenced = false
+		return nil
 	} else if !errors.Is(err, ErrNeedsAuth) {
 		return err // the store itself failed closed
 	}
@@ -241,6 +409,8 @@ func (s *Session) Authorize(ctx context.Context) error {
 		return err
 	}
 	s.tokens = tokens
+	// A fresh interactive grant replaces whatever grant was fenced.
+	s.fenced = false
 	return nil
 }
 

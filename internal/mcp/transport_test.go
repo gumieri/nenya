@@ -31,6 +31,13 @@ type mockMCPServer struct {
 	// next "initialize" handshake completes (session-expiry simulation:
 	// a server restart issues a fresh session).
 	brokenSession bool
+	// requireBearer, when set, refuses EVERY MCP HTTP request whose
+	// Authorization header is not exactly this bearer with 401 — the
+	// stale-credential simulation for the refresh-retry pins (409).
+	requireBearer string
+	// breakInitialize rejects "initialize" handshakes with 500 until
+	// cleared — a NON-auth server failure for the refresh-gate pin.
+	breakInitialize bool
 
 	postMux *http.ServeMux
 	server  *httptest.Server
@@ -48,6 +55,44 @@ func (ms *mockMCPServer) ConnectCount() int {
 func (ms *mockMCPServer) BreakToolCalls() {
 	ms.mu.Lock()
 	ms.brokenSession = true
+	ms.mu.Unlock()
+}
+
+// rejectUnauthorized, when the bearer gate is armed, refuses every MCP
+// HTTP request whose Authorization header is not exactly the required
+// bearer — the stale-credential simulation for the refresh-retry pins
+// (409). Checked FIRST so a rejected connect never counts as served.
+func (ms *mockMCPServer) rejectUnauthorized(w http.ResponseWriter, r *http.Request) bool {
+	ms.mu.Lock()
+	required := ms.requireBearer
+	ms.mu.Unlock()
+	if required == "" || r.Header.Get("Authorization") == required {
+		return false
+	}
+	http.Error(w, "stale bearer", http.StatusUnauthorized)
+	return true
+}
+
+// RequireBearer arms the bearer gate at exactly this Authorization
+// header value; "" disarms it (the default).
+func (ms *mockMCPServer) RequireBearer(bearer string) {
+	ms.mu.Lock()
+	ms.requireBearer = bearer
+	ms.mu.Unlock()
+}
+
+// BreakInitialize makes initialize handshakes fail with 500 — a NON-auth
+// server failure — until RepairInitialize clears it.
+func (ms *mockMCPServer) BreakInitialize() {
+	ms.mu.Lock()
+	ms.breakInitialize = true
+	ms.mu.Unlock()
+}
+
+// RepairInitialize clears the non-auth initialize failure.
+func (ms *mockMCPServer) RepairInitialize() {
+	ms.mu.Lock()
+	ms.breakInitialize = false
 	ms.mu.Unlock()
 }
 
@@ -101,6 +146,9 @@ func newMockMCPServer(t *testing.T) *mockMCPServer {
 }
 
 func (ms *mockMCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
+	if ms.rejectUnauthorized(w, r) {
+		return
+	}
 	ms.mu.Lock()
 	ms.sseConnects++
 	ms.mu.Unlock()
@@ -127,6 +175,9 @@ func (ms *mockMCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ms *mockMCPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
+	if ms.rejectUnauthorized(w, r) {
+		return
+	}
 	var req Request
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON-RPC", http.StatusBadRequest)
@@ -135,11 +186,19 @@ func (ms *mockMCPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "initialize":
-		// A fresh handshake means the server restarted with a new session:
-		// tool calls work again (clears the expiry simulation).
 		ms.mu.Lock()
-		ms.brokenSession = false
+		broken := ms.breakInitialize
+		if !broken {
+			// A fresh handshake means the server restarted with a new
+			// session: tool calls work again (clears the expiry
+			// simulation).
+			ms.brokenSession = false
+		}
 		ms.mu.Unlock()
+		if broken {
+			http.Error(w, "initialize exploded", http.StatusInternalServerError)
+			return
+		}
 
 		result := InitializeResult{
 			ProtocolVersion: "2025-03-26",

@@ -105,7 +105,14 @@ func (c *Client) oauthBearer() func() (string, bool) {
 	if c.cfg.OAuth == nil {
 		return nil
 	}
-	return c.cfg.OAuth.Bearer
+	// Opportunistic refresh-before-expiry (409): every request checks
+	// the expiry window and kicks at most ONE background refresh — the
+	// hook NEVER blocks, and the stale token still serves this request
+	// (the rotation lands for the next one).
+	return func() (string, bool) {
+		c.cfg.OAuth.RefreshIfDue(time.Now())
+		return c.cfg.OAuth.Bearer()
+	}
 }
 
 // newTransport builds the transport for this client's configuration. The
@@ -546,7 +553,36 @@ func (c *Client) reinitialize(ctx context.Context) error {
 	c.mu.Unlock()
 
 	_ = old.Close()
+	err := c.Initialize(ctx)
+	if err == nil {
+		return nil
+	}
+	// An upstream 401/403 on the handshake means the bearer went stale
+	// while the session was idle: refresh ONCE, then retry the handshake
+	// exactly once with the rotated bearer (409).
+	if rerr := c.refreshForAuthRetry(ctx, err); rerr != nil {
+		return rerr
+	}
 	return c.Initialize(ctx)
+}
+
+// refreshForAuthRetry reacts to an upstream 401/403 (ErrAuthRejected)
+// during the recovery handshake by refreshing the OAuth session ONCE
+// and reporting whether the caller may retry (nil return). Any other
+// error passes through untouched — a non-auth failure never burns the
+// refresh. A failed refresh wraps the ORIGINAL rejection (never
+// masquerading as a transport error) so callers and the gateway keep
+// the auth classification; a fenced grant (invalid_grant,
+// oauth.ErrGrantFenced) refuses without a retry — the wiring surfaces
+// needs_auth (part 2b) instead of looping the token endpoint.
+func (c *Client) refreshForAuthRetry(ctx context.Context, origErr error) error {
+	if c.cfg.OAuth == nil || !errors.Is(origErr, ErrAuthRejected) {
+		return origErr
+	}
+	if rerr := c.cfg.OAuth.Refresh(ctx); rerr != nil {
+		return fmt.Errorf("%w (token refresh failed, not retried: %w)", origErr, rerr)
+	}
+	return nil
 }
 
 func (c *Client) Close() error {

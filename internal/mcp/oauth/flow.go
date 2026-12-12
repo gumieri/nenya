@@ -84,19 +84,37 @@ func foldExpiresIn(raw json.RawMessage, t *StoredTokens) error {
 
 // tokenErrorOf extracts an RFC 6749 §5.2 error object (ok=true) with a
 // rune-safe truncated message.
-func tokenErrorOf(body []byte) (string, bool) {
+// TokenRejectedError is the RFC 6749 §5.2 error object the token
+// endpoint returned — a DEFINITIVE rejection (tokenPOST stops retrying
+// on it). Code is the OAuth error code (e.g. invalid_grant); the
+// refresh lifecycle fences on invalid_grant specifically.
+type TokenRejectedError struct {
+	Code        string
+	Description string
+}
+
+func (e *TokenRejectedError) Error() string {
+	if e.Description == "" {
+		return "token endpoint rejected: " + e.Code
+	}
+	return "token endpoint rejected: " + e.Code + ": " + e.Description
+}
+
+// tokenErrorOf extracts the RFC 6749 §5.2 error object's code and
+// description from a token-endpoint body. ok=false means the body is
+// not a definitive rejection (the caller retries transient shapes).
+func tokenErrorOf(body []byte) (code, desc string, ok bool) {
 	var probe struct {
 		Error            string `json:"error"`
 		ErrorDescription string `json:"error_description"`
 	}
 	if err := json.Unmarshal(body, &probe); err != nil || probe.Error == "" {
-		return "", false
+		return "", "", false
 	}
-	msg := probe.Error
 	if probe.ErrorDescription != "" {
-		msg = probe.Error + ": " + probe.ErrorDescription
+		return probe.Error, truncateRuneSafe(probe.ErrorDescription, maxErrorBytes), true
 	}
-	return truncateRuneSafe(msg, maxErrorBytes), true
+	return probe.Error, "", true
 }
 
 // validateAuthorizeInputs checks the flow's mandatory inputs and the
@@ -177,8 +195,8 @@ func AuthorizeURL(m *ServerMetadata, clientID, redirectURI, verifier, state stri
 // JSON error object (RFC 6749 §5.2) fails with the rune-safe truncated
 // description.
 func ParseTokenResponse(body []byte) (*StoredTokens, error) {
-	if msg, ok := tokenErrorOf(body); ok {
-		return nil, fmt.Errorf("token endpoint rejected: %s", msg)
+	if code, desc, ok := tokenErrorOf(body); ok {
+		return nil, &TokenRejectedError{Code: code, Description: desc}
 	}
 	var raw struct {
 		AccessToken  string          `json:"access_token"`
@@ -265,7 +283,7 @@ func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, cli
 			return rerr
 		}
 		if resp.StatusCode != http.StatusOK {
-			if _, isErrObj := tokenErrorOf(b); isErrObj {
+			if _, _, isErrObj := tokenErrorOf(b); isErrObj {
 				// Definitive rejection (bad verifier/code/credentials):
 				// hand the body to the parser and stop retrying.
 				body = b
