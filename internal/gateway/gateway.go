@@ -1519,6 +1519,12 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// safe to carry across reloads too: unaffected conversations keep their
 	// frozen head rather than re-freezing once.
 	newGW.WindowHeads = g.WindowHeads
+	// ToolSelectionMemo is keyed by agent + conversation + server and holds
+	// names only (no config identity), so it is carried across reloads like
+	// TfidfSelections: a SIGHUP must not reset NENYA-396 retention windows —
+	// a reset would shrink every injected set once and re-miss the provider
+	// prefix cache.
+	newGW.ToolSelectionMemo = g.ToolSelectionMemo
 	newGW.BillingTracker = g.BillingTracker
 	// The audit writer outlives configs: reloads must never fork the
 	// hash chain by reopening the file (NENYA-362).

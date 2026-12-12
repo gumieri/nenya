@@ -17,6 +17,7 @@ import (
 
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/mcp"
+	"github.com/nenya/internal/pipeline"
 )
 
 // conversationFingerprintMaxBytes caps the hashed prefix of the first user
@@ -34,7 +35,11 @@ const fingerprintSeed = "\x00none"
 // (earlier messages never change), different across conversations unless
 // they open identically — a shared key merges the stability windows, which
 // is cache-safe (identical prefixes inject identical sets) and bounded by
-// the TTL. Empty when no user message exists.
+// the TTL. Content text is extracted through the pipeline's extractor so
+// array content blocks (the OpenCode/Claude wire shape) hash by their text
+// instead of collapsing into one shared identity, and the content's wire
+// shape tags the hash so a string and an array carrying equal text never
+// collide (round-1 finding 1). Empty when no user message exists.
 func ConversationFingerprint(messages []any) string {
 	for _, msg := range messages {
 		m, ok := msg.(map[string]any)
@@ -42,15 +47,33 @@ func ConversationFingerprint(messages []any) string {
 			continue
 		}
 		if role, _ := m["role"].(string); role == "user" {
-			text, _ := m["content"].(string)
+			text := pipeline.ExtractContentText(m)
 			if len(text) > conversationFingerprintMaxBytes {
 				text = text[:conversationFingerprintMaxBytes]
 			}
-			sum := sha256.Sum256([]byte(fingerprintSeed + text))
+			sum := sha256.Sum256([]byte(fingerprintSeed + contentShape(m) + text))
 			return hex.EncodeToString(sum[:])
 		}
 	}
 	return ""
+}
+
+// contentShape tags the hashed input with the first user message's content
+// wire shape ("s" string, "a" array, "n" none/other): two conversations
+// whose openers carry equal text in DIFFERENT shapes keep distinct windows.
+func contentShape(msg map[string]any) string {
+	raw, ok := msg["content"]
+	if !ok {
+		return "n:"
+	}
+	switch raw.(type) {
+	case string:
+		return "s:"
+	case []any:
+		return "a:"
+	default:
+		return "n:"
+	}
 }
 
 // StabilizeSelection applies the NENYA-396 stability layer to a fresh
@@ -65,7 +88,11 @@ func ConversationFingerprint(messages []any) string {
 // <= 0, or an empty fingerprint with retention requested: canonical order
 // only — today's set, deterministically ordered.
 func StabilizeSelection(memo *infra.ToolSelectionMemo, agentKey, convHash string, fresh []mcp.Tool, catalog []mcp.Tool, ttl time.Duration) ([]mcp.Tool, bool) {
-	out := fresh
+	// The canonical sort must not reorder the caller's slice: on the
+	// memo-skip path `out` would alias the caller's slice (the
+	// selected_full_catalog path returns the catalog unchanged), so the
+	// copy here owns the ordering (round-1 finding 3).
+	out := append([]mcp.Tool(nil), fresh...)
 	retainedAny := false
 	if memo != nil && ttl > 0 && convHash != "" && len(fresh) > 0 {
 		freshNames := make([]string, len(fresh))

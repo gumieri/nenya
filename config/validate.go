@@ -616,11 +616,6 @@ func validateInjectionConfig(cfg *Config, logger *slog.Logger) []string {
 	return errs
 }
 
-// validateMCPToolSurfaces validates the MCP tool-injection policy knobs
-// (NENYA-162): tool_search is non-negative, include/exclude entries are
-// non-empty printable-ASCII names or globs, and tool_search_floor entries are
-// EXACT names (the floor matches by equality, so a glob would silently never
-// match).
 // validateMCPToolStability checks the NENYA-396 tool_stability_ttl_seconds
 // surface: negative values are rejected, and stability requires relevance
 // selection (tool_search > 0) — mirroring the tool_search_floor rules.
@@ -635,6 +630,12 @@ func validateMCPToolStability(name string, mcpCfg *AgentMCPConfig) []string {
 	return errors
 }
 
+// validateMCPToolSurfaces validates the MCP tool-injection policy knobs
+// (NENYA-162): tool_search is non-negative, include/exclude entries are
+// non-empty printable-ASCII names or globs, and tool_search_floor entries are
+// EXACT names (the floor matches by equality, so a glob would silently never
+// match), and tool_stability_ttl_seconds is validated by
+// validateMCPToolStability below.
 func validateMCPToolSurfaces(cfg *Config) []string {
 	var errors []string
 	for name, agent := range cfg.Agents {
