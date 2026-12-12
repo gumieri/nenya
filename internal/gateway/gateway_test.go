@@ -1342,3 +1342,139 @@ func TestReloadRemovesTornDownKey(t *testing.T) {
 		t.Fatalf("the torn-down exchanger must see no further requests, got %d hits", hits)
 	}
 }
+
+// ---- slice 4 pins (STS error classification + refresh policy) ----
+
+// TestExchangeErrorClassification pins the RFC 6749 §5.2 / RFC 8693 §3.3
+// table: request-scoped codes (client/subject/request faults — retrying
+// cannot recover) vs retryable (server faults, unknown codes, errorless
+// bodies).
+func TestExchangeErrorClassification(t *testing.T) {
+	requestScoped := []string{"invalid_request", "invalid_target", "invalid_client",
+		"unauthorized_client", "access_denied", "invalid_subject_token",
+		"invalid_actor_token", "invalid_resource"}
+	for _, code := range requestScoped {
+		body := []byte(`{"error":"` + code + `"}`)
+		xerr := classifyExchangeError(400, body)
+		if xerr.Kind != exchangeErrRequestScoped {
+			t.Errorf("OAuth code %q must classify request_scoped, got %q", code, xerr.Kind)
+		}
+	}
+	retryable := []struct{ code, body string }{
+		{"server_error", `{"error":"server_error"}`},
+		{"temporarily_unavailable", `{"error":"temporarily_unavailable"}`},
+		{"some_future_code", `{"error":"some_future_code"}`},
+		{"", `{"no_error_field":true}`},
+	}
+	for _, tc := range retryable {
+		xerr := classifyExchangeError(503, []byte(tc.body))
+		if xerr.Kind != exchangeErrRetryable {
+			t.Errorf("body %s must classify retryable, got %q", tc.body, xerr.Kind)
+		}
+	}
+}
+
+// TestRefreshRequestScopedDropsEntry: a request-scoped refresh failure
+// (the STS refused this client — invalid_client) drops the entry so
+// dispatch refuses (configured-but-absent), and NO retry request is sent.
+func TestRefreshRequestScopedDropsEntry(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"first-token","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := reg.lookup("sts"); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a request-scoped refresh failure must drop the entry (dispatch refuses)")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond) // no-retry window
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 2 {
+		t.Fatalf("a request-scoped failure must not retry, got %d hits", hits)
+	}
+}
+
+// TestRefreshRetryableKeepsTokenAndRetries (control, GREEN-by-design —
+// pins the retained behavior against the slice-4 policy change): a
+// retryable refresh failure (5xx / temporarily_unavailable) keeps the last
+// good token served and retries.
+func TestRefreshRetryableKeepsTokenAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"first-token","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"temporarily_unavailable"}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "first-token" {
+		t.Fatalf("registry must keep serving the last good token, got ok=%v %q", ok, tok)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		h := hits
+		mu.Unlock()
+		if h >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("refresh never fired (hits=%d)", h)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The last good token stays served and the entry survives. The 30s
+	// backoff makes a FIRED retry unobservable in a bounded window, so the
+	// armed retry timer is the observable contract here.
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "first-token" {
+		t.Fatalf("registry must keep serving the last good token, got ok=%v %q", ok, tok)
+	}
+	reg.mu.Lock()
+	timerArmed := reg.entries["sts"] != nil && reg.entries["sts"].timer != nil
+	reg.mu.Unlock()
+	if !timerArmed {
+		t.Fatalf("a retryable failure must arm a retry timer")
+	}
+}

@@ -602,7 +602,7 @@ func (r *exchangeRegistry) exchange(cfg config.ProviderKeyExchangeConfig, subjec
 		return nil, 0, fmt.Errorf("token exchange response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, 0, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
+		return nil, 0, classifyExchangeError(resp.StatusCode, body)
 	}
 	var payload struct {
 		AccessToken string `json:"access_token"`
@@ -619,6 +619,66 @@ func (r *exchangeRegistry) exchange(cfg config.ProviderKeyExchangeConfig, subjec
 		return nil, 0, fmt.Errorf("token endpoint returned no positive expires_in")
 	}
 	return []byte(payload.AccessToken), time.Duration(payload.ExpiresIn) * time.Second, nil
+}
+
+// exchangeErrorKind classifies a token-exchange failure for the refresh
+// policy: request-scoped faults are configuration/identity-level (the STS
+// refused THIS client/subject/request) and must not be retried, while
+// retryable faults may recover.
+type exchangeErrorKind string
+
+const (
+	exchangeErrRequestScoped exchangeErrorKind = "request_scoped"
+	exchangeErrRetryable     exchangeErrorKind = "retryable"
+)
+
+// exchangeError is a classified token-exchange failure (issue d2e00e40,
+// RFC 6749 §5.2 / RFC 8693 §3.3). Exchange failures are identity/config
+// level: they NEVER touch provider health, cooldown, or breaker state —
+// the registry holds no references to any of them.
+type exchangeError struct {
+	Kind exchangeErrorKind
+	Code string // the OAuth error code, or "" for transport/HTTP-level
+	err  error
+}
+
+func (e *exchangeError) Error() string {
+	return fmt.Sprintf("token exchange (%s, code=%q): %v", e.Kind, e.Code, e.err)
+}
+
+func (e *exchangeError) Unwrap() error { return e.err }
+
+// requestScopedOAuthErrors are the RFC 6749 §5.2 / RFC 8693 §3.3 codes that
+// identify a client/subject/request fault: retrying cannot recover.
+var requestScopedOAuthErrors = map[string]bool{
+	"invalid_request":       true,
+	"invalid_target":        true,
+	"invalid_client":        true,
+	"unauthorized_client":   true,
+	"access_denied":         true,
+	"invalid_subject_token": true,
+	"invalid_actor_token":   true,
+	"invalid_resource":      true,
+}
+
+// classifyExchangeError maps a non-2xx token-endpoint response to its
+// failure class: an OAuth error object with a request-scoped code (RFC 6749
+// §5.2 / RFC 8693 §3.3) is request-scoped; every other non-2xx — including
+// unrecognized codes, 5xx, and bodies without an error field — is
+// retryable.
+func classifyExchangeError(status int, body []byte) *exchangeError {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	code := ""
+	if err := json.Unmarshal(body, &payload); err == nil {
+		code = payload.Error
+	}
+	kind := exchangeErrRetryable
+	if requestScopedOAuthErrors[code] {
+		kind = exchangeErrRequestScoped
+	}
+	return &exchangeError{Kind: kind, Code: code, err: fmt.Errorf("token endpoint returned %d", status)}
 }
 
 // armRefresh schedules the pre-rotation re-exchange at expires_in −
@@ -655,6 +715,25 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 	}
 	tok, expiresIn, err := r.exchange(ec.cfg, subject)
 	if err != nil {
+		var xerr *exchangeError
+		if errors.As(err, &xerr) && xerr.Kind == exchangeErrRequestScoped {
+			// The STS refused THIS client/subject: retrying cannot
+			// recover. Drop the entry so dispatch refuses
+			// (configured-but-absent) — and never touch provider
+			// health/cooldown/breaker state (identity-level fault).
+			r.logger.Error("exchanged token refresh refused request-scoped; dropping the key so dispatch fails closed", "key", name, "code", xerr.Code, "err", err)
+			r.mu.Lock()
+			if ec.timer != nil {
+				ec.timer.Stop()
+			}
+			old := ec.current
+			delete(r.entries, name)
+			r.mu.Unlock()
+			for i := range old {
+				old[i] = 0
+			}
+			return
+		}
 		r.logger.Warn("exchanged token refresh failed; retrying", "key", name, "err", err)
 		r.retryRefresh(name, ec)
 		return
