@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1377,7 +1378,7 @@ func TestValidateStreamKeepaliveIntervalSeconds(t *testing.T) {
 	if len(errs) != 1 || !strings.Contains(errs[0], "86400") {
 		t.Errorf("keepalive interval above the 24h cap should be invalid, got: %v", errs)
 	}
-	huge := 9223372037 // time.Duration overflow scale (~2^63 ns in seconds)
+	huge := math.MaxInt // above the cap on every platform; on 64-bit this is the time.Duration overflow scale
 	errs = validateStreamKeepaliveIntervalSeconds(&huge)
 	if len(errs) != 1 {
 		t.Errorf("overflow-scale keepalive interval should be invalid, got: %v", errs)

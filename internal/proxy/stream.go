@@ -931,13 +931,20 @@ func ttftDispatchAtFor(attempt int, dispatchAt time.Time) time.Time {
 // first effective output regardless of whether this attempt measures TTFT
 // (review round 1, findings 1+2).
 func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *stream.SSETransformingReader, keepaliveStop func()) {
+	// The keepalive disable uses the operator's include-reasoning flag on
+	// EVERY install path (review round 2, finding 1): with
+	// ttft_include_reasoning set, a reasoning-only first frame stops
+	// emission on attempt 0 and must stop it on a continuation too — the
+	// "stops at the first effective output" contract is not
+	// path-dependent.
+	includeReasoning := gw != nil && gw.Config.Governance.TTFTIncludeReasoningFrames()
 	if gw == nil || (gw.LatencyTracker == nil && o.slowCall == nil) {
 		// Nothing to observe: no tracker to record into and no slow-call
 		// threshold to judge against. The keepalive disable still installs
 		// — emission policy never depends on latency observability
 		// (review round 1, finding 2).
 		if keepaliveStop != nil {
-			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, false)
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, includeReasoning)
 		}
 		return
 	}
@@ -953,12 +960,11 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 		// A continuation attempt still stops keepalive emission at its
 		// first effective output (review round 1, finding 1).
 		if keepaliveStop != nil {
-			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, false)
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, includeReasoning)
 		}
 		return
 	}
 	target, start := o.target, o.dispatchAt
-	includeReasoning := gw.Config.Governance.TTFTIncludeReasoningFrames()
 	signal := o.slowCall
 	tracker := gw.LatencyTracker
 	r.SetOnFirstEffectiveOutput(func() {

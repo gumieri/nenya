@@ -303,3 +303,67 @@ func (r *gapAfterFirstChunkReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 }
+
+// TestStreamKeepaliveContinuationReasoningFlagGated pins the
+// include-reasoning symmetry of the disable hook (review round 2,
+// finding 1): with ttft_include_reasoning set, a continuation attempt
+// whose first post-resume output frame is reasoning-only must stop
+// keepalive emission at THAT frame — the disable uses the operator flag
+// on every install path, never a hard-coded false, so the "stops at the
+// first effective output" contract is not path-dependent.
+func TestStreamKeepaliveContinuationReasoningFlagGated(t *testing.T) {
+	p := keepaliveChain(t, "http://127.0.0.1:1", nil) // knob unset
+	gw := p.Gateway()
+	gw.Config.Governance.TTFTIncludeReasoning = true
+
+	tr, _, stallR := p.setupTransformingReader(gw, transformReaderOpts{
+		target:    routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"},
+		agentName: "test-agent",
+		action:    upstreamAction{Resp: &http.Response{Body: io.NopCloser(&reasoningGapDoneReader{gap: 300 * time.Millisecond})}},
+		ctx:       context.Background(),
+	})
+	if stallR == nil {
+		t.Fatalf("fixture broken: stall reader not built (idle timeout disabled?)")
+	}
+	stallR.SetKeepaliveInterval(10 * time.Millisecond)
+
+	sc := bufio.NewScanner(tr)
+	sawReasoning := false
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.Contains(line, "reasoning_content") {
+			sawReasoning = true
+		}
+		if sawReasoning && strings.HasPrefix(line, ": keepalive") {
+			t.Fatalf("with ttft_include_reasoning set, a reasoning-only first frame must stop keepalive emission — frames kept flowing after it")
+		}
+	}
+	if !sawReasoning {
+		t.Fatalf("fixture broken: no reasoning frame reached the reader")
+	}
+	if err := stallR.Close(); err != nil {
+		t.Fatalf("stall reader close: %v", err)
+	}
+}
+
+// reasoningGapDoneReader emits a reasoning-only delta first (first-token
+// under ttft_include_reasoning), then blocks for the gap (ticks surface
+// here if the disable did not fire on the reasoning frame), then [DONE].
+type reasoningGapDoneReader struct {
+	gap  time.Duration
+	step int
+}
+
+func (r *reasoningGapDoneReader) Read(p []byte) (int, error) {
+	switch r.step {
+	case 0:
+		r.step++
+		return copy(p, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n"), nil
+	case 1:
+		r.step++
+		time.Sleep(r.gap)
+		return copy(p, "data: [DONE]\n\n"), nil
+	default:
+		return 0, io.EOF
+	}
+}
