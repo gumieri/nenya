@@ -532,11 +532,11 @@ func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Clie
 }
 
 // ClientForModel is the (provider, model) convenience form of ClientForTarget
-// for dispatch sites that carry no UpstreamTarget (responses dispatch and the
-// chat round-trip). The engine chain is NOT wired here yet:
-// pipeline.ClientResolver remains provider-only, so bouncer/judgment/
-// summarization engine calls keep the fleet client (tracked as a follow-up
-// work item).
+// for dispatch sites that carry no UpstreamTarget (responses dispatch, the
+// chat round-trip, and — NENYA-410 — the engine chain: pipeline.ClientResolver
+// takes (provider, model), so bouncer/judgment/summarization engine calls
+// select the reasoning-class headroom exactly like the chat/responses
+// dispatches).
 func (g *NenyaGateway) ClientForModel(providerName, model string) *http.Client {
 	return g.ClientForTarget(routing.UpstreamTarget{Provider: providerName, Model: model})
 }

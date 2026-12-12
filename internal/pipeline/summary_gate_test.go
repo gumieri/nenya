@@ -43,7 +43,7 @@ func newFidelityHarness(t *testing.T, fidelityBody string, status int, strict bo
 	}}
 	metrics := infra.NewMetrics()
 	judge, err := NewJudge(SummaryFidelityContract(), engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return gate.Client() },
+		ClientFor:    func(string, string) *http.Client { return gate.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      metrics,

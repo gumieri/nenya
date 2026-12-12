@@ -61,7 +61,7 @@ func (p *Proxy) summarizeMessages(ctx context.Context, gw *gateway.NenyaGateway,
 		Attempts:       sv.EffectiveMaxAttempts(),
 		Call: func(ctx context.Context, _ int) (string, error) {
 			return pipeline.CallEngineChain(
-				ctx, gw.ClientFor,
+				ctx, gw.ClientForModel,
 				gw.Config.Bouncer.Engine.ResolvedTargets, gw.Logger,
 				func(providerName string, headers http.Header) error {
 					return routing.InjectAPIKeyWithGateway(providerName, gw, headers)

@@ -39,7 +39,7 @@ func newScreenJudgeStub(t *testing.T, verdict string, status int) (*pipeline.Jud
 		Engine:   config.EngineConfig{Provider: "stub", Model: "judge", TimeoutSeconds: 2},
 	}}
 	judge, err := pipeline.NewJudge(pipeline.EgressScreenContract(), engine, pipeline.JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      infra.NewMetrics(),

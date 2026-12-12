@@ -36,7 +36,7 @@ func newRerankJudgeStub(t *testing.T, verdictsJSON string, status int) (*Judge, 
 		Engine:   config.EngineConfig{Provider: "stub", Model: "judge", TimeoutSeconds: 2},
 	}}
 	judge, err := NewJudge(TfidfRerankContract(), engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      infra.NewMetrics(),

@@ -144,7 +144,7 @@ func TestCallEngineChain_UsesClientResolver(t *testing.T) {
 		"good": srv.Client(),
 	}
 	var resolved []string
-	clientFor := func(providerName string) *http.Client {
+	clientFor := func(providerName, _ string) *http.Client {
 		resolved = append(resolved, providerName)
 		return clients[providerName]
 	}
