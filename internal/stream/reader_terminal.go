@@ -181,13 +181,8 @@ func (r *SSETransformingReader) classifyCleanEOF() {
 		// is not an empty-200 degradation signal.
 		slog.Debug("SSE scanner ended on an upstream error frame; no injection",
 			"has_transformer", r.transformer != nil)
-		// NENYA-205: the exfil guard's withheld last fragment must reach
-		// the client even on this ending — the error frame went out live,
-		// but a fragment withheld before it is still outstanding (the normal
-		// drain hooks fire at the raw terminal and at the finish cells,
-		// neither of which an error-terminal stream reached).
-		if held, heldOK := r.synthesizeHeldFlush(); heldOK {
-			r.buffer = r.appendSSEEvent(nil, held)
+		if tail := r.composeErrorTerminalTail(); len(tail) > 0 {
+			r.buffer = tail
 			r.pos = 0
 			r.lastLineBlank = true
 		}
@@ -347,6 +342,68 @@ func (r *SSETransformingReader) injectResponsesErrorBuffer(message, errorKind st
 			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: errMap, GatewayInjected: true})
 		}
 	}
+}
+
+// captureUpstreamErrorMessage records the LAST upstream error frame's
+// message (NENYA-407): the error-terminal classification forwards it
+// inside the gateway's structured retryable terminal, so the client
+// keeps the upstream's detail alongside the gateway classification.
+func (r *SSETransformingReader) captureUpstreamErrorMessage(parsed map[string]interface{}) {
+	if errObj, ok := parsed["error"].(map[string]any); ok {
+		if msg, ok := errObj["message"].(string); ok && msg != "" {
+			r.upstreamErrorMessage = msg
+		}
+		return
+	}
+	if msg, ok := parsed["message"].(string); ok && msg != "" {
+		r.upstreamErrorMessage = msg
+	}
+}
+
+// appendUpstreamErrorTerminal composes the NENYA-407 structured retryable
+// terminal for a chat passthrough error-terminal stream: the upstream's
+// message inside a gateway_error-typed object, the top-level error_kind
+// (provider_error — the retryable provider-fault kind the breaker
+// already charged), and the chat [DONE] sentinel.
+func (r *SSETransformingReader) appendUpstreamErrorTerminal(tail []byte) []byte {
+	msg := r.upstreamErrorMessage
+	if msg == "" {
+		msg = "upstream returned an error"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"error_kind": "provider_error",
+		"error": map[string]any{
+			"message": msg,
+			"type":    "gateway_error",
+		},
+	})
+	if err != nil {
+		return tail
+	}
+	tail = r.appendSSEEvent(tail, append([]byte("data: "), payload...))
+	return append(tail, "data: [DONE]\n\n"...)
+}
+
+// composeErrorTerminalTail composes an error-terminal stream's client
+// tail: the held exfil fragment first (NENYA-205 — the tail reaches the
+// client whatever the ending), then the NENYA-407 structured retryable
+// terminal for chat passthrough clients (converted and Responses-native
+// streams keep their transformer's client-format terminal — NENYA-346:
+// no chat-shaped frames on event-name-parsed streams). The appended
+// frame sets the injected flag: the exchange classifies as a provider
+// failure for the cache and auto-save gates (NENYA-27), and the frame is
+// never re-observed, so the upstream error's breaker charge is not
+// doubled. Empty when there is nothing to append.
+func (r *SSETransformingReader) composeErrorTerminalTail() []byte {
+	var tail []byte
+	if held, heldOK := r.synthesizeHeldFlush(); heldOK {
+		tail = r.appendSSEEvent(tail, held)
+	}
+	if r.transformer == nil && !r.sawResponsesFrame {
+		tail = r.appendUpstreamErrorTerminal(tail)
+		r.injectedError = true
+	}
+	return tail
 }
 
 // drainAfterScanDone returns any injected error buffer data before signaling

@@ -334,6 +334,13 @@ type SSETransformingReader struct {
 	// frames and streams that continue past an error.
 	sawErrorTerminal bool
 
+	// upstreamErrorMessage carries the message of the LAST upstream error
+	// frame seen (NENYA-407): the error-terminal classification forwards
+	// it inside the gateway's structured retryable terminal, so the
+	// client keeps the upstream's detail alongside the gateway
+	// classification. Empty when the frame carried no message.
+	upstreamErrorMessage string
+
 	// tailDrained/drainedTail memoize the transformer's held tail
 	// (NENYA-337): handleScannerDone drains before classifying, the
 	// composition paths emit the same bytes once.
@@ -787,6 +794,7 @@ func (r *SSETransformingReader) trackProgressLine(line []byte) {
 	// gating, injected terminal all keyed off the normal flags).
 	if IsStreamErrorPayload(parsed) || IsResponseFailedEvent(parsed) {
 		r.sawErrorTerminal = true
+		r.captureUpstreamErrorMessage(parsed)
 		return
 	}
 	if r.progressContent(parsed) {
