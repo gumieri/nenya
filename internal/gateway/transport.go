@@ -201,6 +201,10 @@ func buildProviderClients(baseTransport *http.Transport, providers map[string]*c
 			// the window the transport health-checks the connection with a
 			// ping, dropping half-open H2 connections before a request
 			// fails on them. Unset keeps the Go default (checks off).
+			// Fresh pointer on every clone: Transport.Clone copies the
+			// field shallowly, so an inherited *HTTP2Config would be shared
+			// with the base — always assign a new struct here, never
+			// mutate an inherited one.
 			transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: h2Ping}
 		}
 		policy.apply(transport)

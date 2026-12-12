@@ -721,7 +721,8 @@ type ProviderConfig struct {
 	// when no frame arrives within the window the transport sends a ping,
 	// detecting half-open H2 connections before a request fails on them.
 	// 0 = Go default (health checks off — current behavior). Capped at
-	// 86400 (24 hours) by validation. Disclosed scope correction (754306f6
+	// 3600 (1 hour, MaxH2PingTimeoutSeconds) by validation. Disclosed
+	// scope correction (754306f6
 	// slice 1): this toolchain's HTTP2Config exposes a single
 	// SendPingTimeout window (no separate read-idle field), so the
 	// authored two-knob design collapsed to one.
@@ -1011,6 +1012,12 @@ const DefaultIdleConnTimeoutSeconds = 90
 // default of 2 churns connections under bursty fan-out; 10 is the floor
 // every provider transport gets unless a provider raises it explicitly.
 const DefaultMaxIdleConnsPerHost = 10
+
+// MaxH2PingTimeoutSeconds caps h2_ping_timeout_seconds (754306f6). A
+// liveness window beyond an hour would functionally disable detection —
+// the point of the knob is to catch half-open connections promptly — so
+// the ping cap is deliberately tighter than the generic 24h timeout cap.
+const MaxH2PingTimeoutSeconds = 3600
 
 // EffectiveH2PingTimeout resolves the provider's HTTP/2 liveness
 // health-check window (http.HTTP2Config.SendPingTimeout): the configured

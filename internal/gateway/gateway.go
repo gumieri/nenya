@@ -1133,7 +1133,7 @@ func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
 		ExpectContinueTimeout: 1 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   10,
+		MaxIdleConnsPerHost:   config.DefaultMaxIdleConnsPerHost,
 	}
 }
 

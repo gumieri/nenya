@@ -1593,7 +1593,7 @@ func TestValidateProvidersRejectsBadH2AndPoolFloorKnobs(t *testing.T) {
 
 	overflow := map[string]*Provider{
 		"big": {
-			H2PingTimeoutSeconds: 86401,
+			H2PingTimeoutSeconds: 3601,
 			MaxIdleConnsPerHost:  1001,
 		},
 	}

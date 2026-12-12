@@ -1467,8 +1467,8 @@ func validateProviderTransportKnobs(name string, provider *Provider) []string {
 	if provider.H2PingTimeoutSeconds < 0 {
 		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds must be non-negative (0 = Go default), got %d", name, provider.H2PingTimeoutSeconds))
 	}
-	if provider.H2PingTimeoutSeconds > MaxTimeoutSeconds {
-		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds exceeds maximum allowed value (%d seconds / 24 hours), got %d", name, MaxTimeoutSeconds, provider.H2PingTimeoutSeconds))
+	if provider.H2PingTimeoutSeconds > MaxH2PingTimeoutSeconds {
+		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds exceeds maximum allowed value (%d seconds / 1 hour), got %d", name, MaxH2PingTimeoutSeconds, provider.H2PingTimeoutSeconds))
 	}
 	if provider.MaxIdleConnsPerHost < 0 {
 		errors = append(errors, fmt.Sprintf("providers[%q].max_idle_conns_per_host must be non-negative (0 = fleet default 10), got %d", name, provider.MaxIdleConnsPerHost))
