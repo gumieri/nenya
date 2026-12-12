@@ -1,14 +1,18 @@
 package oauth
 
-// Pins for the part-2a transport wiring (7915dcf5 slice 2). RED against the
-// pre-wiring tree at compile level — the Session API and the exported seal
-// key resolver do not exist yet (the slice-1 precedent for new-API pins);
-// after GREEN every pin gets its mutation (drop the behavior, watch the pin
-// go red, byte-identical restore).
+// Pins for the part-2a transport wiring (7915dcf5 slice 2), updated in
+// review round 1: the boot/reload fast path (EnsureAuthorized) is
+// NON-interactive and fails with ErrNeedsAuth; the interactive grant lives
+// in Authorize — the wiring runs it out of the boot-critical path with a
+// dedicated AuthorizeWaitTimeout window. Additional round-1 pins: DCR
+// registers the BOUND redirect, never retries a definitive 4xx, declares
+// the public-client auth method and honors the AS's negotiated one; a nil
+// HTTP client is refused; secret references resolve TrimSpace'd.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -20,6 +24,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nenya/internal/util"
 )
 
 // testAuthServer is a minimal authorization server: RFC 8414 metadata on
@@ -34,6 +40,15 @@ type testAuthServer struct {
 	authorizeQueries []url.Values
 	challenge        string
 	tokenBodies      int
+	// Round-1 knobs: registration override (status/body/response shape),
+	// the last registration REQUEST body, and the token endpoint's
+	// observed client authentication.
+	registerStatus   int
+	registerBody     string
+	registerResponse map[string]any
+	lastRegistration map[string]any
+	tokenHadBasic    bool
+	tokenBasicUser   string
 }
 
 func newTestAuthServer(t *testing.T) *testAuthServer {
@@ -65,8 +80,21 @@ func (a *testAuthServer) handle(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/register":
 		a.mu.Lock()
 		a.registrations++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		a.lastRegistration = body
+		status, rawBody, override := a.registerStatus, a.registerBody, a.registerResponse
 		a.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(rawBody))
+			return
+		}
+		if override != nil {
+			_ = json.NewEncoder(w).Encode(override)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"client_id":     "dyn-client-id",
 			"client_secret": "dyn-client-secret",
@@ -87,8 +115,11 @@ func (a *testAuthServer) handle(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, dest, http.StatusFound)
 	case r.URL.Path == "/token":
 		_ = r.ParseForm()
+		user, _, basic := r.BasicAuth()
 		a.mu.Lock()
 		a.tokenBodies++
+		a.tokenHadBasic = basic
+		a.tokenBasicUser = user
 		challenge := a.challenge
 		a.mu.Unlock()
 		if r.PostForm.Get("grant_type") != "authorization_code" || r.PostForm.Get("code") != "pin-code" {
@@ -168,39 +199,55 @@ func playOperator(t *testing.T, authorizeURL string) {
 	}
 }
 
+// runInteractive drives one full Authorize against the fixture AS: the
+// authorize URL surfaces through the operator hook, the browser visit
+// completes the loopback wait, and the grant settles.
+func runInteractive(t *testing.T, sess *Session) {
+	t.Helper()
+	urlCh := make(chan string, 1)
+	sess.cfg.OnAuthorizeURL = func(u string) { urlCh <- u }
+	errCh := make(chan error, 1)
+	go func() { errCh <- sess.Authorize(context.Background()) }()
+	select {
+	case u := <-urlCh:
+		playOperator(t, u)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no authorize URL surfaced")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+}
+
 // TestSessionEndToEndAuthorize pins the flow wiring end to end: discovery →
 // DCR (empty ClientID) → loopback authorize with PKCE S256 + anti-CSRF
 // state → code exchange (the fixture rejects a verifier/challenge mismatch)
-// → sealed-store persistence → bearer available for injection.
+// → sealed-store persistence → bearer available for injection. Round 1:
+// the interactive grant is Authorize — EnsureAuthorized is the
+// non-interactive fast path pinned separately.
 func TestSessionEndToEndAuthorize(t *testing.T) {
 	as := newTestAuthServer(t)
-	urlCh := make(chan string, 1)
-	sess, storePath := newTestSession(t, as, func(c *SessionConfig) {
-		c.OnAuthorizeURL = func(u string) { urlCh <- u }
-	})
-	errCh := make(chan error, 1)
-	go func() { errCh <- sess.EnsureAuthorized(context.Background()) }()
-
-	var authorizeURL string
-	select {
-	case authorizeURL = <-urlCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no authorize URL surfaced to the operator hook")
-	}
-	if !strings.HasPrefix(authorizeURL, as.ts.URL+"/authorize") {
-		t.Fatalf("authorize URL should target the AS: %s", authorizeURL)
-	}
-	playOperator(t, authorizeURL)
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("EnsureAuthorized: %v", err)
-	}
-	bearer, ok := sess.Bearer()
-	if !ok || bearer != "at-pin-123" {
+	sess, storePath := newTestSession(t, as, nil)
+	runInteractive(t, sess)
+	if bearer, ok := sess.Bearer(); !ok || bearer != "at-pin-123" {
 		t.Fatalf("bearer for injection: %q ok=%v", bearer, ok)
 	}
 	if as.registrationCount() != 1 {
 		t.Fatalf("an empty ClientID must register dynamically, DCR calls: %d", as.registrationCount())
+	}
+	// Finding 7: the registered redirect is the BOUND one — same host and
+	// path as the configured loopback redirect, but with the resolved
+	// listener port (never :0).
+	as.mu.Lock()
+	reg, ok := as.lastRegistration["redirect_uris"].([]any)
+	as.mu.Unlock()
+	if !ok || len(reg) != 1 {
+		t.Fatalf("registration must carry exactly one redirect_uri, got %v", reg)
+	}
+	registered, _ := reg[0].(string)
+	if !strings.HasPrefix(registered, "http://127.0.0.1:") || strings.Contains(registered, ":0/") ||
+		!strings.HasSuffix(registered, "/callback") {
+		t.Fatalf("the registered redirect must be the BOUND loopback URI, got %q", registered)
 	}
 	// Persistence: a fresh store instance over the same file returns the
 	// tokens under the session's server key.
@@ -226,23 +273,11 @@ func TestSessionEndToEndAuthorize(t *testing.T) {
 // endpoint, and its client_id reaches the authorize request.
 func TestSessionPreRegisteredClientSkipsDCR(t *testing.T) {
 	as := newTestAuthServer(t)
-	urlCh := make(chan string, 1)
 	sess, _ := newTestSession(t, as, func(c *SessionConfig) {
 		c.ClientID = "pre-registered-client"
 		c.ClientSecret = "pre-registered-secret"
-		c.OnAuthorizeURL = func(u string) { urlCh <- u }
 	})
-	errCh := make(chan error, 1)
-	go func() { errCh <- sess.EnsureAuthorized(context.Background()) }()
-	select {
-	case u := <-urlCh:
-		playOperator(t, u)
-	case <-time.After(5 * time.Second):
-		t.Fatal("no authorize URL surfaced")
-	}
-	if err := <-errCh; err != nil {
-		t.Fatalf("EnsureAuthorized: %v", err)
-	}
+	runInteractive(t, sess)
 	if _, ok := sess.Bearer(); !ok {
 		t.Fatal("a pre-registered client must complete the flow and expose the bearer")
 	}
@@ -251,35 +286,245 @@ func TestSessionPreRegisteredClientSkipsDCR(t *testing.T) {
 	}
 	as.mu.Lock()
 	q := len(as.authorizeQueries) > 0 && as.authorizeQueries[0].Get("client_id") == "pre-registered-client"
+	basic := as.tokenHadBasic
 	as.mu.Unlock()
 	if !q {
 		t.Fatal("the authorize request must carry the pre-registered client_id")
 	}
+	// Pre-registered + configured secret → client_secret_basic at the
+	// token endpoint (the operator-owned pair; DCR clients are pinned in
+	// TestDCRHonorsTokenEndpointAuthMethod).
+	if !basic {
+		t.Fatal("a pre-registered client with a secret must authenticate at the token endpoint")
+	}
 }
 
 // TestSessionFailClosedWithoutInteraction pins the no-degradation contract:
-// an armed session whose authorize URL is never visited completes with an
-// explicit error and NO bearer — never a silent unauthenticated shape.
+// an armed session whose store is empty and whose authorize URL is never
+// visited fails with ErrNeedsAuth on the fast path and exposes NO bearer —
+// never a silent unauthenticated shape.
 func TestSessionFailClosedWithoutInteraction(t *testing.T) {
 	as := newTestAuthServer(t)
 	sess, _ := newTestSession(t, as, func(c *SessionConfig) {
 		c.ClientID = "pre-registered-client"
 		c.OnAuthorizeURL = func(string) {} // the operator never visits
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-	defer cancel()
-	if err := sess.EnsureAuthorized(ctx); err == nil {
-		t.Fatal("an unvisited authorize flow must fail closed, not succeed")
+	if err := sess.EnsureAuthorized(context.Background()); !errors.Is(err, ErrNeedsAuth) {
+		t.Fatalf("an unvisited session must fail with ErrNeedsAuth, got %v", err)
 	}
 	if b, ok := sess.Bearer(); ok {
 		t.Fatalf("no bearer may exist without authorization, got %q", b)
 	}
 }
 
+// TestEnsureAuthorizedIsNonInteractive pins the boot/reload fast path
+// (review round 1, finding 1): with no stored tokens, EnsureAuthorized
+// fails with ErrNeedsAuth WITHOUT touching the network — no authorize page,
+// no listener — and Authorize carries the interactive completion; after the
+// grant, the fast path is a pure hit.
+func TestEnsureAuthorizedIsNonInteractive(t *testing.T) {
+	as := newTestAuthServer(t)
+	sess, _ := newTestSession(t, as, nil)
+	if err := sess.EnsureAuthorized(context.Background()); !errors.Is(err, ErrNeedsAuth) {
+		t.Fatalf("a bare session must fail with ErrNeedsAuth, got %v", err)
+	}
+	as.mu.Lock()
+	hits := len(as.authorizeQueries)
+	as.mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("the fast path must be network-free, authorize hits: %d", hits)
+	}
+
+	sess2, _ := newTestSession(t, as, nil)
+	runInteractive(t, sess2)
+	if err := sess2.EnsureAuthorized(context.Background()); err != nil {
+		t.Fatalf("post-grant fast path must succeed: %v", err)
+	}
+	if b, ok := sess2.Bearer(); !ok || b != "at-pin-123" {
+		t.Fatalf("bearer after the grant: %q ok=%v", b, ok)
+	}
+}
+
+// dcrStubServer is a discovery+registration stub for the retry-class and
+// auth-method pins: /register behaves per the given knobs, everything else
+// 404s (the flow never gets past registration in the 4xx/5xx cases).
+type dcrStubServer struct {
+	ts   *httptest.Server
+	mu   sync.Mutex
+	hits int
+}
+
+func newDCRStub(t *testing.T, status int, body string, response map[string]any) *dcrStubServer {
+	t.Helper()
+	s := &dcrStubServer{}
+	var addr string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 addr,
+			"authorization_endpoint": addr + "/authorize",
+			"token_endpoint":         addr + "/token",
+			"registration_endpoint":  addr + "/register",
+		})
+	})
+	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.hits++
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(response)
+	})
+	s.ts = httptest.NewServer(mux)
+	addr = s.ts.URL
+	t.Cleanup(s.ts.Close)
+	return s
+}
+
+func (s *dcrStubServer) hitCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hits
+}
+
+// newStubSession arms a session against an arbitrary server URL (used by
+// the DCR pins, whose stub is not a testAuthServer).
+func newStubSession(t *testing.T, serverURL string, client *http.Client) *Session {
+	t.Helper()
+	t.Setenv("NENYA_TEST_SEAL_KEY", strings.Repeat("s", 32))
+	key, err := ResolveSealKey(context.Background(), "env:NENYA_TEST_SEAL_KEY")
+	if err != nil {
+		t.Fatalf("seal key: %v", err)
+	}
+	store, err := OpenSealedTokenStore(filepath.Join(t.TempDir(), "tokens.enc"), key)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	sess, err := NewSession(SessionConfig{
+		ServerURL:      serverURL + "/mcp",
+		RedirectURI:    "http://127.0.0.1:0/callback",
+		Store:          store,
+		HTTPClient:     client,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnAuthorizeURL: func(string) {},
+	})
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	return sess
+}
+
+// TestDCRDefinitive4xxNotRetried pins the retry classification (review
+// round 1, finding 6): a definitive 4xx from the registration endpoint
+// surfaces the RFC 7591 error body and NEVER retries (PermanentError); a
+// 5xx stays transient and exhausts the standard retry budget.
+func TestDCRDefinitive4xxNotRetried(t *testing.T) {
+	stub := newDCRStub(t, http.StatusBadRequest,
+		`{"error":"invalid_redirect_uri","error_description":"loopback ports vary"}`, nil)
+	sess := newStubSession(t, stub.ts.URL, stub.ts.Client())
+	err := sess.Authorize(context.Background())
+	if err == nil {
+		t.Fatal("a 400 registration must fail the grant")
+	}
+	var pe *util.PermanentError
+	if !errors.As(err, &pe) {
+		t.Fatalf("a definitive 4xx must be permanent (never retried), got %v", err)
+	}
+	if !strings.Contains(err.Error(), "invalid_redirect_uri") {
+		t.Fatalf("the RFC 7591 error body must reach the operator, got %v", err)
+	}
+	if got := stub.hitCount(); got != 1 {
+		t.Fatalf("a definitive 4xx must not retry, registration attempts: %d", got)
+	}
+
+	stub503 := newDCRStub(t, http.StatusServiceUnavailable, "upstream overloaded", nil)
+	sess2 := newStubSession(t, stub503.ts.URL, stub503.ts.Client())
+	err2 := sess2.Authorize(context.Background())
+	if err2 == nil {
+		t.Fatal("a 503 registration must fail after the retry budget")
+	}
+	var pe2 *util.PermanentError
+	if errors.As(err2, &pe2) {
+		t.Fatalf("a 5xx stays transient (retryable), got %v", err2)
+	}
+	if got := stub503.hitCount(); got != 3 {
+		t.Fatalf("a transient 5xx must ride the standard retry budget, attempts: %d", got)
+	}
+}
+
+// TestDCRHonorsTokenEndpointAuthMethod pins the negotiated-method honor
+// (review round 1, finding 8): the DCR request declares the public-client
+// method; an AS that registers method none while issuing a secret gets an
+// exchange WITHOUT basic auth; an omitted response method defaults to
+// client_secret_basic per RFC 7591 §4 and the issued secret IS presented.
+func TestDCRHonorsTokenEndpointAuthMethod(t *testing.T) {
+	run := func(t *testing.T, respMethod string, wantBasic bool) {
+		resp := map[string]any{
+			"client_id":     "dyn-client-id",
+			"client_secret": "dyn-client-secret",
+		}
+		if respMethod != "" {
+			resp["token_endpoint_auth_method"] = respMethod
+		}
+		as := newTestAuthServer(t)
+		as.mu.Lock()
+		as.registerResponse = resp
+		as.mu.Unlock()
+		sess, _ := newTestSession(t, as, nil)
+		runInteractive(t, sess)
+
+		as.mu.Lock()
+		reqMethod, _ := as.lastRegistration["token_endpoint_auth_method"].(string)
+		hadBasic, basicUser := as.tokenHadBasic, as.tokenBasicUser
+		as.mu.Unlock()
+		if reqMethod != "none" {
+			t.Fatalf("the DCR request must declare the public-client method, got %q", reqMethod)
+		}
+		if hadBasic != wantBasic {
+			t.Fatalf("token-endpoint basic auth = %v, want %v", hadBasic, wantBasic)
+		}
+		if wantBasic && basicUser != "dyn-client-id" {
+			t.Fatalf("basic auth must carry the registered client_id, got %q", basicUser)
+		}
+	}
+	t.Run("none-strips-the-issued-secret", func(t *testing.T) { run(t, "none", false) })
+	t.Run("omitted-defaults-to-basic", func(t *testing.T) { run(t, "", true) })
+}
+
+// TestNewSessionRejectsNilHTTPClient pins the AGENTS §4 stance (review
+// round 1, finding 5): discovery, DCR and the exchange ride caller-owned
+// timeouts — there is no http.DefaultClient fallback.
+func TestNewSessionRejectsNilHTTPClient(t *testing.T) {
+	t.Setenv("NENYA_TEST_SEAL_KEY", strings.Repeat("s", 32))
+	key, err := ResolveSealKey(context.Background(), "env:NENYA_TEST_SEAL_KEY")
+	if err != nil {
+		t.Fatalf("seal key: %v", err)
+	}
+	store, err := OpenSealedTokenStore(filepath.Join(t.TempDir(), "tokens.enc"), key)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if _, err := NewSession(SessionConfig{
+		ServerURL:   "http://mcp.example/mcp",
+		RedirectURI: "http://127.0.0.1:0/callback",
+		Store:       store,
+		HTTPClient:  nil,
+	}); err == nil {
+		t.Fatal("a nil HTTPClient must be refused (caller-owned timeouts)")
+	}
+}
+
 // TestResolveSealKey pins the exported bounded resolver (part 2's NENYA-166
 // semantics for the OAuth seal key): env:/file: only — an inline value is
 // refused outright (it would sit in the config file beside the tokens it
-// seals) — resolved non-empty, bounded by ctx, fail-closed below 32 bytes.
+// seals) — resolved non-empty and TrimSpace'd (round 1, non-blocking:
+// identical semantics to the config package's provider_keys resolver),
+// bounded by ctx, fail-closed below 32 bytes.
 func TestResolveSealKey(t *testing.T) {
 	ctx := context.Background()
 
@@ -289,21 +534,41 @@ func TestResolveSealKey(t *testing.T) {
 		t.Fatalf("env reference: len=%d err=%v", len(key), err)
 	}
 
-	if _, err := ResolveSealKey(ctx, "env:NENYA_TEST_SEAL_KEY_MISSING"); err == nil {
+	if _, serr := ResolveSealKey(ctx, "env:NENYA_TEST_SEAL_KEY_MISSING"); serr == nil {
 		t.Fatal("a missing env resolution must fail closed")
 	}
 
 	t.Setenv("NENYA_TEST_SEAL_KEY_SHORT", strings.Repeat("s", 16))
-	if _, err := ResolveSealKey(ctx, "env:NENYA_TEST_SEAL_KEY_SHORT"); err == nil {
+	if _, serr := ResolveSealKey(ctx, "env:NENYA_TEST_SEAL_KEY_SHORT"); serr == nil {
 		t.Fatal("a sub-32-byte seal key must fail closed")
 	}
 
-	path := filepath.Join(t.TempDir(), "seal.key")
-	if err := os.WriteFile(path, []byte(strings.Repeat("f", 32)), 0600); err != nil {
-		t.Fatalf("write: %v", err)
+	// TrimSpace alignment: a padded env value AND a padded reference name
+	// resolve identically to the bare spelling.
+	t.Setenv("NENYA_TEST_SEAL_KEY_PADDED", "  "+strings.Repeat("p", 32)+"  ")
+	key, err = ResolveSealKey(ctx, "env: NENYA_TEST_SEAL_KEY_PADDED ")
+	if err != nil || len(key) != 32 {
+		t.Fatalf("padded env reference: len=%d err=%v", len(key), err)
 	}
-	if key, err := ResolveSealKey(ctx, "file:"+path); err != nil || len(key) != 32 {
+
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if werr := os.WriteFile(path, []byte(strings.Repeat("f", 32)), 0600); werr != nil {
+		t.Fatalf("write: %v", werr)
+	}
+	key, err = ResolveSealKey(ctx, "file:"+path)
+	if err != nil || len(key) != 32 {
 		t.Fatalf("file reference: len=%d err=%v", len(key), err)
+	}
+
+	// TrimSpace alignment: a file with surrounding whitespace resolves to
+	// the trimmed key, matching provider_keys semantics.
+	path2 := filepath.Join(t.TempDir(), "seal2.key")
+	if werr := os.WriteFile(path2, []byte("\n "+strings.Repeat("g", 32)+" \n"), 0600); werr != nil {
+		t.Fatalf("write: %v", werr)
+	}
+	key, err = ResolveSealKey(ctx, "file:"+path2)
+	if err != nil || len(key) != 32 {
+		t.Fatalf("padded file reference: len=%d err=%v", len(key), err)
 	}
 
 	if _, err := ResolveSealKey(ctx, "definitely-not-a-reference"); err == nil {

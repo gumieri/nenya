@@ -1,11 +1,14 @@
 package gateway
 
-// Pins for the part-2a OAuth wiring (7915dcf5 slice 2): an OAuth-armed
-// server whose secrets do not resolve is taken OUT of service — never
-// connected unauthenticated (NENYA-183's contract, the same fail-closed
-// shape as the header-reference gate). The binding proof is the mutation:
-// drop the arming gate in buildMCPClients and this pin goes red (the
-// server would construct with no credential).
+// Pins for the part-2a OAuth wiring (7915dcf5 slice 2, updated review
+// round 1): an OAuth-armed server whose secrets do not resolve is taken
+// OUT of service — never connected unauthenticated (NENYA-183's contract,
+// the same fail-closed shape as the header-reference gate) — and the
+// /statsz unavailable reason is sanitized (finding 10: the detail chain
+// carries secret-file paths and env names; it stays in the gateway log).
+// The binding proof is the mutation: drop the arming gate in
+// buildMCPClients and this pin goes red (the server would construct with
+// no credential).
 
 import (
 	"path/filepath"
@@ -35,13 +38,11 @@ func TestOAuthArmedServerUnresolvableSealKeyFailsClosed(t *testing.T) {
 	if !ok {
 		t.Fatalf("the server must be marked unavailable, got %v", unavailable)
 	}
-	if !containsOauthReason(reason) {
-		t.Fatalf("the unavailability reason must name the oauth arming failure, got %q", reason)
+	// Finding 10: the reason is the sanitized constant — no error chain,
+	// no secret-file paths, no env names on the unauthenticated surface.
+	if reason != mcpOAuthArmingFailure {
+		t.Fatalf("the unavailable reason must be the sanitized constant, got %q", reason)
 	}
-}
-
-func containsOauthReason(reason string) bool {
-	return len(reason) >= 6 && reason[:6] == "oauth:"
 }
 
 // TestOAuthArmedServerValidSecretsConstructsSession is the control: valid

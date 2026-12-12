@@ -36,7 +36,9 @@ func TestHTTPTransportBearerOverridesStaticHeader(t *testing.T) {
 		},
 		BearerToken: func() (string, bool) { return "at-pin-oauth", true },
 	})
-	tr.setHeaders(req)
+	if err := tr.setHeaders(req); err != nil {
+		t.Fatalf("setHeaders (armed): %v", err)
+	}
 	if got := req.Header.Get("Authorization"); got != "Bearer at-pin-oauth" {
 		t.Fatalf("the armed bearer must override the static credential, got %q", got)
 	}
@@ -49,7 +51,9 @@ func TestHTTPTransportBearerOverridesStaticHeader(t *testing.T) {
 		Headers: map[string]string{"Authorization": "Bearer static-configured"},
 	})
 	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://mcp.example/sse", nil)
-	plain.setHeaders(req2)
+	if err := plain.setHeaders(req2); err != nil {
+		t.Fatalf("setHeaders (nil hook): %v", err)
+	}
 	if got := req2.Header.Get("Authorization"); got != "Bearer static-configured" {
 		t.Fatalf("a nil hook must not touch the static credential, got %q", got)
 	}
@@ -122,6 +126,29 @@ func (fx *bearerFixture) seenAuths() []string {
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
 	return append([]string(nil), fx.auths...)
+}
+
+// TestTransportArmedHookWithoutTokenFailsClosed pins the round-1 finding 2
+// refusal: an ARMED hook that yields no token refuses the request outright
+// — the endpoint sees ZERO hits, and neither the handshake nor a message
+// POST degrades into a static or absent credential (NENYA-183). Recovery
+// re-authorization is the only way forward.
+func TestTransportArmedHookWithoutTokenFailsClosed(t *testing.T) {
+	fx, tr := newBearerFixture(t, func() (string, bool) { return "", false })
+	if err := tr.Connect(context.Background()); err == nil {
+		t.Fatal("an armed hook yielding no token must refuse the handshake")
+	}
+	if hits := len(fx.seenAuths()); hits != 0 {
+		t.Fatalf("the endpoint must see zero requests from an armed-but-unarmed transport, got %d", hits)
+	}
+
+	fx2, tr2 := newBearerFixture(t, func() (string, bool) { return "   ", true })
+	if err := tr2.Connect(context.Background()); err == nil {
+		t.Fatal("an armed hook yielding a blank token must refuse the handshake")
+	}
+	if hits := len(fx2.seenAuths()); hits != 0 {
+		t.Fatalf("a blank bearer must refuse too, endpoint hits: %d", hits)
+	}
 }
 
 // TestHTTPTransportBearerOnWire pins the injection through the real request

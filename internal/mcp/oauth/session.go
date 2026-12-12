@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,14 +16,26 @@ import (
 	"github.com/nenya/internal/util"
 )
 
-// authorizeWaitTimeout bounds the loopback wait for the operator's browser
-// to complete the authorization: the session fails closed after it (the
-// wiring logs the URL, so the operator can retry; 409/2b adds the needs_auth
-// state machinery around this).
-const authorizeWaitTimeout = 5 * time.Minute
+// AuthorizeWaitTimeout bounds the loopback wait for the operator's browser
+// to complete the authorization: the session fails closed after it. The
+// wiring grants the interactive grant a window of exactly this length —
+// it cannot ride the boot/reload context, which is bounded far shorter
+// (review round 1, finding 1); 409/2b adds the needs_auth state machinery
+// around this.
+const AuthorizeWaitTimeout = 5 * time.Minute
 
 // sealKeyMinBytes is the smallest acceptable seal key: an AES-256-GCM key.
 const sealKeyMinBytes = 32
+
+// ErrNeedsAuth reports that an OAuth-armed session holds NO usable tokens
+// and the interactive grant has not run. EnsureAuthorized — the boot/reload
+// fast path — returns it wrapped whenever the store is empty; the
+// completion is Session.Authorize, which the wiring runs OUT of the
+// boot-critical path with a dedicated AuthorizeWaitTimeout window (review
+// round 1, finding 1: a browser flow can never fit a bounded boot context).
+// Callers classify it with errors.Is; it never authorizes an
+// unauthenticated dispatch (NENYA-183's contract).
+var ErrNeedsAuth = errors.New("oauth: interactive authorization required")
 
 // SessionConfig arms one MCP server's OAuth session (7915dcf5 part 2a).
 // ServerURL is the protected resource whose host anchors discovery;
@@ -30,7 +43,9 @@ const sealKeyMinBytes = 32
 // (port 0 binds an ephemeral listener); Store persists the sealed tokens
 // keyed by ServerURL; OnAuthorizeURL surfaces the authorize URL before the
 // loopback wait (the production wiring logs it at WARN — the operator's
-// browser completes the flow).
+// browser completes the flow). HTTPClient is REQUIRED and carries
+// caller-owned timeouts (the wiring passes a bounded client), mirroring
+// tokenPOST's stance.
 type SessionConfig struct {
 	ServerURL      string
 	ClientID       string // pre-registered; empty → dynamic registration
@@ -47,7 +62,10 @@ type SessionConfig struct {
 // RFC 8414 discovery, dynamic client registration when no client_id is
 // pre-configured, sealed-token reuse, and — when the store holds no tokens —
 // the RFC 8252 loopback authorization-code flow with PKCE S256 and
-// anti-CSRF state. Slice boundary (409, part 2b): proactive refresh,
+// anti-CSRF state. The contract splits in two (review round 1, finding 1):
+// EnsureAuthorized is the NON-interactive fast path (stored tokens or
+// ErrNeedsAuth — it never blocks on the operator); Authorize carries the
+// interactive grant. Slice boundary (409, part 2b): proactive refresh,
 // single-flight refresh, dead-grant fencing and the needs_auth state
 // machine; a session whose tokens go stale mid-flight keeps serving
 // Bearer() until the transport's fail-closed 401 classification surfaces.
@@ -58,7 +76,8 @@ type Session struct {
 }
 
 // NewSession validates the armed configuration without touching the
-// network: discovery and authorization happen in EnsureAuthorized.
+// network: discovery and authorization happen in Authorize; the boot/reload
+// fast path is EnsureAuthorized.
 func NewSession(cfg SessionConfig) (*Session, error) {
 	if cfg.ServerURL == "" {
 		return nil, fmt.Errorf("oauth session requires the MCP server URL")
@@ -70,7 +89,10 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 		return nil, fmt.Errorf("oauth session requires the sealed token store")
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = http.DefaultClient
+		// No http.DefaultClient fallback (AGENTS §4): discovery, DCR and
+		// the exchange must ride caller-owned timeouts, the same stance
+		// tokenPOST takes.
+		return nil, fmt.Errorf("oauth session requires an HTTP client with caller-owned timeouts")
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -78,16 +100,24 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	return &Session{cfg: cfg}, nil
 }
 
-// EnsureAuthorized makes the session ready to serve bearer tokens: stored
-// tokens win (seal-key access is the operator's prior grant); otherwise the
-// flow runs — discovery, dynamic registration when needed, the loopback
-// authorize, the code exchange, the sealed save. It fails closed with an
-// explicit error when the flow cannot complete (no operator visit, AS
-// unreachable, exchange refused) — the transport must never degrade into an
-// unauthenticated request for an OAuth-armed server (NENYA-183's contract).
+// EnsureAuthorized makes the session ready to serve bearer tokens from
+// tokens ALREADY held: the in-memory copy wins, then the sealed store.
+// It never touches the network and never blocks on the operator — a bare
+// session returns ErrNeedsAuth wrapped (the interactive completion is
+// Authorize, which the wiring runs out of the boot-critical path with a
+// dedicated AuthorizeWaitTimeout window). A store the seal key cannot
+// open fails closed instead of silently proceeding to a fresh grant.
+// The ctx parameter is accepted for signature stability — 409/2b's
+// token revalidation will consume it.
 func (s *Session) EnsureAuthorized(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.ensureAuthorizedLocked()
+}
+
+// ensureAuthorizedLocked is the mutex-held body shared by the fast path
+// and the tail of Authorize. Callers hold s.mu.
+func (s *Session) ensureAuthorizedLocked() error {
 	if s.tokens != nil && s.tokens.AccessToken != "" {
 		return nil
 	}
@@ -99,23 +129,56 @@ func (s *Session) EnsureAuthorized(ctx context.Context) error {
 		// silently degrade into a fresh interactive grant: fail closed.
 		return fmt.Errorf("reading the sealed token store: %w", err)
 	}
+	return fmt.Errorf("%w: no stored tokens for %s; the interactive grant (Session.Authorize) has not run", ErrNeedsAuth, s.cfg.ServerURL)
+}
+
+// Authorize runs the full interactive grant: discovery, the loopback bind,
+// dynamic client registration when no client_id is pre-configured (against
+// the BOUND redirect, review round 1 finding 7), the PKCE-backed authorize
+// URL surfaced to the operator, the code await (bounded by
+// AuthorizeWaitTimeout and ctx — the caller owns the window), the exchange,
+// and the sealed save. It fails closed with an explicit error when the flow
+// cannot complete (no operator visit, AS unreachable, exchange refused) —
+// the transport must never degrade into an unauthenticated request for an
+// OAuth-armed server (NENYA-183's contract). The session mutex is held
+// across the whole flow: until 409/2b adds refresh, an in-flight grant
+// simply means no tokens exist to serve yet.
+func (s *Session) Authorize(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAuthorizedLocked(); err == nil {
+		return nil // tokens materialized since construction (reload race)
+	} else if !errors.Is(err, ErrNeedsAuth) {
+		return err // the store itself failed closed
+	}
 
 	meta, err := FetchServerMetadata(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
 	if err != nil {
 		return fmt.Errorf("oauth discovery for %s: %w", s.cfg.ServerURL, err)
 	}
+	// The loopback listener binds BEFORE dynamic registration so the
+	// registered redirect is the BOUND one (review round 1, finding 7):
+	// with a port-0 redirect, registering the configured URI and using the
+	// bound one at authorize/exchange time would rely on the AS granting
+	// RFC 8252 §7.3 port variance for the exchange too.
+	listener, err := StartLoopbackRedirect(s.cfg.RedirectURI)
+	if err != nil {
+		return fmt.Errorf("binding the loopback redirect listener: %w", err)
+	}
+	defer listener.Close()
+
 	clientID, clientSecret := s.cfg.ClientID, s.cfg.ClientSecret
 	if clientID == "" {
 		if meta.RegistrationEndpoint == "" {
 			return fmt.Errorf("no pre-registered client_id and the authorization server publishes no registration endpoint")
 		}
-		clientID, clientSecret, err = s.registerClient(ctx, meta)
+		clientID, clientSecret, err = s.registerClient(ctx, meta, listener.RedirectURI())
 		if err != nil {
 			return fmt.Errorf("dynamic client registration: %w", err)
 		}
 	}
 
-	tokens, err := s.runAuthorizeFlow(ctx, meta, clientID, clientSecret)
+	tokens, err := s.runAuthorizeFlow(ctx, listener, meta, clientID, clientSecret)
 	if err != nil {
 		return err
 	}
@@ -123,19 +186,13 @@ func (s *Session) EnsureAuthorized(ctx context.Context) error {
 	return nil
 }
 
-// runAuthorizeFlow carries the interactive half of the session: the
-// loopback bind, the PKCE-backed authorize URL (surfaced to the operator),
-// the code await, the exchange, and the sealed save. Extracted from
-// EnsureAuthorized for the complexity gate — the session pins bind it end
-// to end (TestSessionEndToEndAuthorize exercises every step; the
-// fail-closed pin exercises its error surface).
-func (s *Session) runAuthorizeFlow(ctx context.Context, meta *ServerMetadata, clientID, clientSecret string) (*StoredTokens, error) {
-	listener, err := StartLoopbackRedirect(s.cfg.RedirectURI)
-	if err != nil {
-		return nil, fmt.Errorf("binding the loopback redirect listener: %w", err)
-	}
-	defer listener.Close()
-
+// runAuthorizeFlow carries the interactive half of the session once the
+// listener is bound and the client identity settled: the PKCE-backed
+// authorize URL (surfaced to the operator), the code await, the exchange,
+// and the sealed save. Extracted from the authorize path for the complexity
+// gate — the session pins bind it end to end (TestSessionEndToEndAuthorize
+// exercises every step; the fail-closed pin exercises its error surface).
+func (s *Session) runAuthorizeFlow(ctx context.Context, listener *LoopbackRedirect, meta *ServerMetadata, clientID, clientSecret string) (*StoredTokens, error) {
 	verifier, err := NewCodeVerifier()
 	if err != nil {
 		return nil, fmt.Errorf("PKCE verifier: %w", err)
@@ -144,6 +201,12 @@ func (s *Session) runAuthorizeFlow(ctx context.Context, meta *ServerMetadata, cl
 	if err != nil {
 		return nil, fmt.Errorf("anti-CSRF state: %w", err)
 	}
+	// Scope fallback (review round 1, finding 9): an UNCONFIGURED scope set
+	// requests the AS's entire advertised scopes_supported. This is the
+	// owned choice — maximal grant in one consent, so an under-configured
+	// deployment still functions — and it is deliberately NOT narrowed
+	// silently: operators who want minimal scope set agents' scopes in
+	// config. 409/2b may revisit with per-server scope policy.
 	scopes := s.cfg.Scopes
 	if len(scopes) == 0 {
 		scopes = meta.ScopesSupported
@@ -159,7 +222,7 @@ func (s *Session) runAuthorizeFlow(ctx context.Context, meta *ServerMetadata, cl
 	s.cfg.Logger.Warn("MCP OAuth: visit the authorization URL to grant access",
 		"server", s.cfg.ServerURL, "authorize_url", authorizeURL)
 
-	code, err := listener.AwaitCode(ctx, state, authorizeWaitTimeout)
+	code, err := listener.AwaitCode(ctx, state, AuthorizeWaitTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("awaiting the authorization code (the flow must complete in a browser): %w", err)
 	}
@@ -176,13 +239,21 @@ func (s *Session) runAuthorizeFlow(ctx context.Context, meta *ServerMetadata, cl
 
 // registerClient runs the RFC 7591 dynamic registration round-trip: the
 // only outbound dispatch slice 2 adds, so it carries the standard transient
-// retry (AGENTS §8).
-func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata) (string, string, error) {
+// retry (AGENTS §8). redirectURI is the BOUND loopback redirect (finding 7).
+// The request declares the public-client auth method (PKCE carries the
+// proof); the RESPONSE's negotiated token_endpoint_auth_method is honored
+// (finding 8) — an AS that registers method "none" while issuing a secret
+// gets an exchange WITHOUT basic auth, and an omitted method defaults to
+// client_secret_basic per RFC 7591 §4. A definitive 4xx (anything but 429)
+// is PermanentError: the AS refused THIS registration and retrying it
+// cannot help (review round 1, finding 6).
+func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata, redirectURI string) (string, string, error) {
 	req := RegistrationRequest{
-		ClientName:    "nenya-mcp-gateway",
-		RedirectURIs:  []string{s.cfg.RedirectURI},
-		GrantTypes:    []string{"authorization_code", "refresh_token"},
-		ResponseTypes: []string{"code"},
+		ClientName:              "nenya-mcp-gateway",
+		RedirectURIs:            []string{redirectURI},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: DefaultAuthMethod,
 	}
 	body, err := req.Marshal()
 	if err != nil {
@@ -190,7 +261,7 @@ func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata) (str
 	}
 	var resp *RegistrationResponse
 	err = util.DoWithRetry(ctx, 3, func() error {
-		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, meta.RegistrationEndpoint, strings.NewReader(string(body)))
+		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, meta.RegistrationEndpoint, bytes.NewReader(body))
 		if rerr != nil {
 			return rerr
 		}
@@ -201,17 +272,36 @@ func (s *Session) registerClient(ctx context.Context, meta *ServerMetadata) (str
 		}
 		defer func() { _ = httpResp.Body.Close() }()
 		if httpResp.StatusCode < 200 || httpResp.StatusCode > 299 {
-			return fmt.Errorf("registration endpoint answered %d", httpResp.StatusCode)
+			raw, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<16))
+			detail := singleLine(string(raw))
+			if detail == "" {
+				detail = "(no body)"
+			}
+			serr := fmt.Errorf("registration endpoint answered %d: %s", httpResp.StatusCode, detail)
+			if httpResp.StatusCode >= 400 && httpResp.StatusCode < 500 && httpResp.StatusCode != http.StatusTooManyRequests {
+				return &util.PermanentError{Err: serr}
+			}
+			return serr
 		}
 		raw, rerr := io.ReadAll(io.LimitReader(httpResp.Body, 1<<16))
 		if rerr != nil {
 			return rerr
 		}
-		resp, err = ParseRegistrationResponse(raw)
-		return err
+		resp, rerr = ParseRegistrationResponse(raw)
+		return rerr
 	})
 	if err != nil {
 		return "", "", err
+	}
+	// Honor the negotiated method (RFC 7591 §4: omitted → client_secret_basic).
+	method := resp.TokenEndpointAuthMethod
+	if method == "" {
+		method = "client_secret_basic"
+	}
+	if method == "none" {
+		// The AS registered a public client: the secret, if one was issued
+		// alongside, is NOT presented at the token endpoint.
+		resp.ClientSecret = ""
 	}
 	return resp.ClientID, resp.ClientSecret, nil
 }
@@ -240,23 +330,25 @@ func ResolveSealKey(ctx context.Context, ref string) ([]byte, error) {
 // value is refused outright: it would sit in the config file beside the
 // material it protects) to its non-empty resolved bytes, bounded by ctx (a
 // blocking FIFO takes the deadline instead of wedging the wiring; the read
-// goroutine is documented fire-and-forget). The wiring re-resolves on every
-// session construction, so config reloads stay continuous (409/2b adds the
-// explicit reload-continuity guard).
+// goroutine is documented fire-and-forget). Values are TrimSpace'd on both
+// spellings, matching the config package's provider_keys resolver so one
+// reference resolves identically everywhere (review round 1, non-blocking).
+// The wiring re-resolves on every session construction, so config reloads
+// stay continuous (409/2b adds the explicit reload-continuity guard).
 func ResolveSecretRef(ctx context.Context, ref string) (string, error) {
 	switch {
 	case strings.HasPrefix(ref, "env:"):
-		name := strings.TrimPrefix(ref, "env:")
+		name := strings.TrimSpace(strings.TrimPrefix(ref, "env:"))
 		if name == "" {
 			return "", fmt.Errorf("secret env reference carries no variable name")
 		}
-		value := os.Getenv(name)
+		value := strings.TrimSpace(os.Getenv(name))
 		if value == "" {
 			return "", fmt.Errorf("secret %s resolves to an empty value", ref)
 		}
 		return value, nil
 	case strings.HasPrefix(ref, "file:"):
-		path := strings.TrimPrefix(ref, "file:")
+		path := strings.TrimSpace(strings.TrimPrefix(ref, "file:"))
 		if path == "" {
 			return "", fmt.Errorf("secret file reference carries no path")
 		}
@@ -280,7 +372,7 @@ func ResolveSecretRef(ctx context.Context, ref string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("reading the secret file %s: %w", path, err)
 		}
-		value := strings.TrimRight(string(data), "\r\n")
+		value := strings.TrimSpace(string(data))
 		if value == "" {
 			return "", fmt.Errorf("secret file %s resolves to an empty value", ref)
 		}
@@ -302,4 +394,11 @@ func sealKeyBytes(value, source string) ([]byte, error) {
 		return nil, fmt.Errorf("seal key %s resolves to %d bytes, below the %d-byte AES-256 floor", source, len(value), sealKeyMinBytes)
 	}
 	return []byte(value), nil
+}
+
+// singleLine collapses an AS error body onto one bounded line, so the
+// payload reaches logs and unavailable reasons without forging log lines
+// or flooding them (review round 1, finding 6).
+func singleLine(s string) string {
+	return truncateRuneSafe(strings.Join(strings.Fields(s), " "), maxErrorBytes)
 }

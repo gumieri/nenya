@@ -1582,11 +1582,14 @@ func buildMCPClients(cfg config.Config, secrets *config.SecretsConfig, logger *s
 			// same contract as the header resolution above. A seal key or
 			// client secret that does not resolve takes the server out of
 			// service; connecting unauthenticated is never an option.
-			session, err := buildMCPOAuthSession(cfg, *serverCfg.OAuth, serverCfg.URL, secrets, logger)
+			session, err := buildMCPOAuthSession(cfg, *serverCfg.OAuth, serverCfg.URL, logger)
 			if err != nil {
 				logger.Error("MCP server OAuth configuration failed to arm, refusing to connect",
 					"server", name, "err", err)
-				unavailable[name] = "oauth: " + err.Error()
+				// Finding 10: /statsz is unauthenticated — the sanitized
+				// reason only; the detailed chain (secret-file paths, env
+				// names) stays in the gateway log.
+				unavailable[name] = mcpOAuthArmingFailure
 				continue
 			}
 			oauthSession = session
@@ -1885,19 +1888,17 @@ func (g *NenyaGateway) MCPUnavailableSnapshot() map[string]string {
 // buildMCPOAuthSession arms one server's OAuth session (7915dcf5 part 2a):
 // the seal key and the pre-registered client secret resolve HERE, on every
 // boot and reload — secret references (env:/file: only, never inline),
-// bounded by the governance resolution timeout, fail-closed. A vanished or
-// undersized key takes the server out of service (the caller skips the
-// client) instead of degrading the credential; the client secret, when
-// configured, must ride the same reference discipline. The session's HTTP
-// client carries its own per-request bound, so discovery, DCR and the code
-// exchange cannot hang the boot on a dead authorization server; the
-// operator wait is bounded by the authorize step itself.
-func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL string, secrets *config.SecretsConfig, logger *slog.Logger) (*oauth.Session, error) {
-	timeoutSecs := 2 // NENYA-166's default
-	if cfg.Governance.SecretResolutionTimeoutSeconds != nil {
-		timeoutSecs = *cfg.Governance.SecretResolutionTimeoutSeconds
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSecs)*time.Second)
+// bounded by cfg.EffectiveSecretResolutionTimeout (review round 1,
+// finding 3: the config package's nil-safe default+cap helper, not a
+// re-implementation), fail-closed. A vanished or undersized key takes the
+// server out of service (the caller skips the client) instead of degrading
+// the credential; the client secret, when configured, must ride the same
+// reference discipline. The session's HTTP client carries its own
+// per-request bound, so discovery, DCR and the code exchange cannot hang
+// the boot on a dead authorization server; the interactive grant runs out
+// of the boot-critical path with its own window (review round 1, finding 1).
+func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL string, logger *slog.Logger) (*oauth.Session, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.EffectiveSecretResolutionTimeout())
 	defer cancel()
 	if o.TokenStorePath == "" {
 		return nil, fmt.Errorf("token_store_path is required when OAuth is enabled")
@@ -1935,6 +1936,56 @@ func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL 
 		Logger:         logger,
 		OnAuthorizeURL: nil, // the session logs the authorize URL at WARN
 	})
+}
+
+// mcpOAuthArmingFailure is the sanitized /statsz unavailable reason for an
+// OAuth-armed server whose arming failed (review round 1, finding 10):
+// /statsz is unauthenticated, so the detailed chain — which carries
+// secret-file paths and env variable names — stays in the gateway log.
+const mcpOAuthArmingFailure = "oauth arming failed (details in the gateway log)"
+
+// spawnOAuthInteractiveGrant completes an OAuth-armed server's first grant
+// out of the boot-critical path (7915dcf5 review round 1, finding 1): the
+// boot/reload context is bounded far below the operator's browser visit,
+// so the grant rides a dedicated AuthorizeWaitTimeout window derived from
+// context.Background — a documented fire-and-forget-with-bound goroutine.
+// Lifecycle: ends on the grant, on the timeout, or at process exit (the
+// loopback listener closes with the process); a concurrent reload
+// supersedes it — the sealed store is shared by path, so the new gateway's
+// boot fast path store-hits the granted tokens. On success the client is
+// connected and its tools populate live (per-request injection reads the
+// client; the tool registry registers exactly as the boot path would). On
+// failure the server's status records why.
+func (g *NenyaGateway) spawnOAuthInteractiveGrant(name string, client *mcp.Client, logger *slog.Logger) {
+	go func() {
+		actx, cancel := context.WithTimeout(context.Background(), oauth.AuthorizeWaitTimeout)
+		defer cancel()
+		fail := func(stage string, err error) {
+			logger.Error("MCP OAuth interactive grant failed", "server", name, "stage", stage, "err", err)
+			g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+			g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+		}
+		if err := client.AuthorizeInteractive(actx); err != nil {
+			fail("authorize", err)
+			return
+		}
+		if err := client.Initialize(actx); err != nil {
+			fail("connect", err)
+			return
+		}
+		toolsCtx, toolsCancel := context.WithTimeout(actx, 15*time.Second)
+		tools, err := client.RefreshTools(toolsCtx)
+		toolsCancel()
+		if err != nil {
+			fail("tools/list", err)
+			return
+		}
+		g.MCPToolIndex.Register(name, tools)
+		g.SetMCPServerStatus(name, MCPServerStatusOK, nil)
+		g.Metrics.RecordMCPServerStatus(name, MCPServerStatusOK)
+		logger.Info("MCP server authorized interactively",
+			"server", name, "tools", len(tools))
+	}()
 }
 
 // missingRequiredHeader reports the first declared header that carries no
@@ -1989,6 +2040,21 @@ func (g *NenyaGateway) buildMCPToolIndex(ctx context.Context, logger *slog.Logge
 		err := client.Initialize(initCtx)
 		cancel()
 		if err != nil {
+			if errors.Is(err, oauth.ErrNeedsAuth) {
+				// Review round 1, finding 1: the interactive grant can
+				// never fit a bounded boot context (New runs under the
+				// 60s startup budget). The fast path reported needs_auth,
+				// so the grant runs OUT of the boot-critical path with a
+				// dedicated window — the URL prints at WARN for the
+				// operator, and a successful grant connects the client
+				// and populates its tools live (injection reads the
+				// client per request). Status stays discovering until
+				// the grant settles; 409/2b adds the needs_auth state.
+				logger.Warn("MCP server requires an interactive OAuth grant; running it out of band",
+					"server", name)
+				g.spawnOAuthInteractiveGrant(name, client, logger)
+				continue
+			}
 			if errors.Is(err, mcp.ErrAuthRejected) {
 				// A declared/expected credential was refused: record it so a
 				// request selecting this server fails closed (NENYA-183)

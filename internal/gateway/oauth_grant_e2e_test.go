@@ -1,0 +1,297 @@
+package gateway
+
+// Pin for the review round 1 finding 1 fix (7915dcf5): an OAuth-armed
+// server with NO stored tokens cannot complete a browser grant inside the
+// boot context (New runs under the 60s startup budget). The boot must
+// therefore (a) NOT fail the server, (b) NOT block on the operator, and
+// (c) complete the grant OUT of the boot-critical path with a dedicated
+// window: the authorize page is visited automatically here (the fixture
+// AS consents and follows the code redirect itself), and the client ends
+// up connected with its tools live — injection reads the client per
+// request, so a late-authorized server serves tools without any gateway
+// mutation. Mutations that make this pin red: treating ErrNeedsAuth as a
+// plain boot failure (status failed, tools never arrive), or dropping the
+// out-of-band spawn.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nenya/config"
+	mcp "github.com/nenya/internal/mcp"
+	"github.com/nenya/internal/mcp/oauth"
+)
+
+// grantFixture is one server wearing two hats: the OAuth authorization
+// server (discovery, DCR, auto-consenting authorize, PKCE-verified token
+// endpoint) and the MCP endpoint (legacy SSE handshake + JSON-RPC POSTs).
+// It records authorize visits so the pin can prove the out-of-band grant
+// actually ran.
+type grantFixture struct {
+	server *httptest.Server
+
+	mu          sync.Mutex
+	authHits    int
+	challenge   string
+	registrBody map[string]any
+	pushCh      chan mcp.Response
+}
+
+func newGrantFixture(t *testing.T) *grantFixture {
+	t.Helper()
+	fx := &grantFixture{pushCh: make(chan mcp.Response, 8)}
+	var msgURL string
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/.well-known/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 fx.server.URL,
+			"authorization_endpoint": fx.server.URL + "/authorize",
+			"token_endpoint":         fx.server.URL + "/token",
+			"registration_endpoint":  fx.server.URL + "/register",
+			"scopes_supported":       []string{"mcp"},
+		})
+	})
+	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		fx.mu.Lock()
+		fx.registrBody = body
+		fx.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"client_id":     "gw-dyn-client",
+			"client_secret": "gw-dyn-secret",
+		})
+	})
+	mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		fx.mu.Lock()
+		fx.authHits++
+		fx.challenge = q.Get("code_challenge")
+		fx.mu.Unlock()
+		if q.Get("response_type") != "code" || q.Get("client_id") == "" ||
+			q.Get("code_challenge") == "" || q.Get("state") == "" || q.Get("redirect_uri") == "" {
+			http.Error(w, "bad authorize request", http.StatusBadRequest)
+			return
+		}
+		// Auto-consent: the fixture operator visits the code URL itself,
+		// completing the session's loopback AwaitCode.
+		dest := q.Get("redirect_uri") + "?code=gw-code&state=" + url.QueryEscape(q.Get("state"))
+		resp, err := http.Get(dest)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		fx.mu.Lock()
+		challenge := fx.challenge
+		fx.mu.Unlock()
+		if r.PostForm.Get("code") != "gw-code" {
+			http.Error(w, "bad token request", http.StatusBadRequest)
+			return
+		}
+		// PKCE binding: the exchange verifier must hash to the authorize
+		// challenge — the grant cannot be minted from a replayed code.
+		if oauthChallengeS256(r.PostForm.Get("code_verifier")) != challenge {
+			http.Error(w, "pkce mismatch", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "at-gw-e2e",
+			"refresh_token": "rt-gw-e2e",
+			"token_type":    "bearer",
+			"expires_in":    3600,
+		})
+	})
+	mux.HandleFunc("/mcp/sse", func(w http.ResponseWriter, r *http.Request) {
+		// The legacy transport appends /sse to a path base (the resource
+		// URL /mcp), so the endpoint event is served here.
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		_, _ = fmt.Fprintf(w, "event: endpoint\ndata: {\"endpoint\":%q}\n\n", msgURL)
+		flusher.Flush()
+		for {
+			select {
+			case resp := <-fx.pushCh:
+				encoded, _ := json.Marshal(resp)
+				_, _ = fmt.Fprintf(w, "data:%s\n\n", encoded)
+				flusher.Flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
+	})
+	mux.HandleFunc("/message", func(w http.ResponseWriter, r *http.Request) {
+		var req mcp.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid JSON-RPC", http.StatusBadRequest)
+			return
+		}
+		if strings.HasPrefix(req.Method, "notifications/") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		switch req.Method {
+		case "initialize":
+			fx.pushCh <- mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{
+				"protocolVersion": "2025-03-26",
+				"serverInfo":      map[string]any{"name": "gw-e2e", "version": "0.0.1"},
+			}}
+		case "tools/list":
+			fx.pushCh <- mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{
+				"tools": []map[string]any{
+					{"name": "ping", "inputSchema": map[string]any{"type": "object"}},
+				},
+			}}
+		default:
+			fx.pushCh <- mcp.Response{JSONRPC: mcp.JSONRPCVersion2, ID: req.ID, Result: map[string]any{}}
+		}
+	})
+
+	fx.server = httptest.NewServer(mux)
+	t.Cleanup(fx.server.Close)
+	msgURL = fx.server.URL + "/message"
+	return fx
+}
+
+func (fx *grantFixture) authorizeHits() int {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	return fx.authHits
+}
+
+// oauthChallengeS256 re-exports the PKCE binding check for the fixture; a
+// thin alias so the pin reads like the flow it pins.
+func oauthChallengeS256(verifier string) string {
+	return oauth.ChallengeS256(verifier)
+}
+
+// TestBuildMCPToolIndexNeedsAuthGrantsOutOfBand pins the review round 1
+// finding 1 fix end to end.
+func TestBuildMCPToolIndexNeedsAuthGrantsOutOfBand(t *testing.T) {
+	fx := newGrantFixture(t)
+	t.Setenv("NENYA_TEST_GW_GRANT_KEY", strings.Repeat("z", 32))
+	cfg := testConfig()
+	cfg.MCPServers = map[string]config.MCPServerConfig{
+		"srv": {
+			URL:       fx.server.URL + "/mcp",
+			Transport: "sse",
+			OAuth: &config.MCPOAuthConfig{
+				Enabled:        true,
+				SealKey:        "env:NENYA_TEST_GW_GRANT_KEY",
+				TokenStorePath: filepath.Join(t.TempDir(), "tokens.enc"),
+				RedirectURI:    "http://127.0.0.1:0/callback",
+			},
+		},
+	}
+	logs := &captureBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	clients, unavailable := buildMCPClients(cfg, testSecrets(), logger)
+	if _, ok := clients["srv"]; !ok {
+		t.Fatalf("the armed server must construct, unavailable: %v", unavailable)
+	}
+	// LIFO teardown: the client's transport must close BEFORE the fixture
+	// server's active-connection wait drains (the SSE reader only exits on
+	// client disconnect — the bearer-pin cleanup lesson).
+	t.Cleanup(func() { _ = clients["srv"].Close() })
+	gw := &NenyaGateway{
+		MCPClients:   clients,
+		MCPToolIndex: mcp.NewToolRegistry(),
+		Logger:       logger,
+	}
+
+	// Boot: the fast path reports needs_auth; the server is NOT failed and
+	// the grant spawns out of band.
+	gw.buildMCPToolIndex(context.Background(), logger)
+	if entry, seen := gw.MCPServerStatus("srv"); !seen || entry.Status != MCPServerStatusDiscovering {
+		t.Fatalf("boot must leave a needs_auth server discovering (the grant is running), got %+v seen=%v", entry, seen)
+	}
+
+	// The operator reads the authorize URL from the WARN log and visits it
+	// (the production loop: URL at WARN → browser → loopback code).
+	var authorizeURL string
+	opDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(opDeadline) {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if i := strings.Index(line, "authorize_url="); i >= 0 {
+				// slog quotes values containing special characters —
+				// strip the surrounding quotes before visiting.
+				authorizeURL = strings.Trim(strings.TrimSpace(line[i+len("authorize_url="):]), `"`)
+			}
+		}
+		if authorizeURL != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if authorizeURL == "" {
+		t.Fatalf("the out-of-band grant never surfaced the authorize URL; logs: %s", logs.String())
+	}
+	browser := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := browser.Get(authorizeURL)
+	if err != nil {
+		t.Fatalf("operator visit: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// The grant settles: authorized → connected → tools live.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		entry, seen := gw.MCPServerStatus("srv")
+		if seen && entry.Status == MCPServerStatusOK && len(clients["srv"].ListTools()) > 0 {
+			// The full chain ran: authorize page, DCR, PKCE exchange,
+			// MCP handshake, tools.
+			if fx.authorizeHits() == 0 {
+				t.Fatal("the out-of-band grant must have visited the authorize endpoint")
+			}
+			if len(gw.MCPToolIndex.AllRoutes()) == 0 {
+				t.Fatal("the granted server's tools must register in the tool index")
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	entry, _ := gw.MCPServerStatus("srv")
+	t.Fatalf("the out-of-band grant never settled: status=%+v tools=%d lastError=%q",
+		entry, len(clients["srv"].ListTools()), entry.LastError)
+}
+
+// captureBuffer is a concurrency-safe log sink: the wiring's WARN stream
+// doubles as the operator's terminal in this pin.
+type captureBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *captureBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *captureBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}

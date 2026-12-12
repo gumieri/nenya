@@ -49,10 +49,13 @@ type RegistrationRequest struct {
 }
 
 // RegistrationResponse is the RFC 7591 §3.2 response subset: a client
-// identifier is mandatory; the secret is optional (public clients).
+// identifier is mandatory; the secret is optional (public clients). The
+// negotiated token_endpoint_auth_method is honored at the exchange
+// (review round 1, finding 8): "none" strips the issued secret.
 type RegistrationResponse struct {
-	ClientID              string `json:"client_id"`
-	ClientSecret          string `json:"client_secret,omitempty"`
-	ClientIDIssuedAt      int64  `json:"client_id_issued_at,omitempty"`
-	ClientSecretExpiresAt int64  `json:"client_secret_expires_at,omitempty"`
+	ClientID                string `json:"client_id"`
+	ClientSecret            string `json:"client_secret,omitempty"`
+	ClientIDIssuedAt        int64  `json:"client_id_issued_at,omitempty"`
+	ClientSecretExpiresAt   int64  `json:"client_secret_expires_at,omitempty"`
+	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method,omitempty"`
 }

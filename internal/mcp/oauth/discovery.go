@@ -78,12 +78,13 @@ const metadataFetchTimeout = 10 * time.Second
 // returns the first valid metadata document. Non-200 and undecodable
 // responses fall through to the next candidate; the LAST error is
 // returned when every candidate fails. A nil client means
-// http.DefaultClient. Transient transport failures retry the whole
+// http.DefaultClient (NewSession refuses a nil client, so this is only a
+// library-level tolerance). Transient transport failures retry the whole
 // candidate pass once on ANY failure (transport errors, non-200s,
-// undecodable bodies — the classification split is a part-2
-// refinement; AGENTS §8 puts this fetch class under transient retry,
-// and the oauth leaf now imports util, so the standing upgrade is
-// swapping this local retry for util.DoWithRetry).
+// undecodable bodies — the classification split is a part-2 refinement;
+// AGENTS §8 puts this fetch class under transient retry, and the local
+// bounded pass-retry satisfies it — a util.DoWithRetry refactor here is a
+// deferred cleanup, NOT something the util import already did).
 func FetchServerMetadata(ctx context.Context, client *http.Client, serverURL string) (*ServerMetadata, error) {
 	if client == nil {
 		client = http.DefaultClient

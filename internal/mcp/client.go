@@ -156,13 +156,31 @@ func (c *Client) currentTransport() Transport {
 	return c.transport
 }
 
+// AuthorizeInteractive runs the armed session's full interactive grant
+// (7915dcf5 part 2a, review round 1 finding 1): discovery, dynamic
+// registration, the loopback authorize with PKCE, the exchange, the sealed
+// save. It is the wiring's out-of-boot recovery path for a server whose
+// store held no tokens at boot (Initialize's fast path fails with
+// oauth.ErrNeedsAuth there); the caller owns the operator window — the
+// session bounds the browser wait to oauth.AuthorizeWaitTimeout. A client
+// without an armed session refuses.
+func (c *Client) AuthorizeInteractive(ctx context.Context) error {
+	if c.cfg.OAuth == nil {
+		return fmt.Errorf("oauth is not armed for this client")
+	}
+	return c.cfg.OAuth.Authorize(ctx)
+}
+
 func (c *Client) Initialize(ctx context.Context) error {
 	if c.cfg.OAuth != nil {
 		// 7915dcf5 part 2a: authorize BEFORE the transport connects — an
 		// OAuth-armed server must never dispatch unauthenticated
-		// (NENYA-183's fail-closed contract). The caller's ctx bounds the
-		// operator wait; a flow that cannot complete fails the connect and
-		// the server is skipped, never half-credentialled.
+		// (NENYA-183's fail-closed contract). EnsureAuthorized is the
+		// NON-interactive fast path (review round 1, finding 1): stored
+		// tokens win, an empty store fails with ErrNeedsAuth and the
+		// wiring completes the grant interactively OUT of the
+		// boot-critical path (Client.AuthorizeInteractive). Either way
+		// the transport connects only with a usable credential.
 		if err := c.cfg.OAuth.EnsureAuthorized(ctx); err != nil {
 			return fmt.Errorf("oauth: %w", err)
 		}
