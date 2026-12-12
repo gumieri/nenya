@@ -41,8 +41,9 @@ jobs:
         # subpackage has no test files of its own and would profile at 0%).
         # -count=1 bypasses the test-result cache: setup-go's GOCACHE
         # restore can otherwise re-serve a stale PASS for code whose
-        # inputs changed outside the cache key (1fb208f4 — the CI twin of
-        # the mise quality-gate change, 18ced8d9).
+        # inputs changed outside the cache key (1fb208f4 — the CI twin
+        # of the mise quality-gate fix, upstream commit 76e955d, re-applied
+        # on this vehicle).
         run: go test ./... -count=1 -race -coverpkg=./... -coverprofile=coverage.out -timeout 5m
 
       - name: Dead-code ratchet (NENYA-334)
