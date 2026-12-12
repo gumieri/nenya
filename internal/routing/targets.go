@@ -808,7 +808,7 @@ func (a *AgentState) buildTarget(ctx context.Context, opts TargetBuildOpts, m co
 		URL:             p,
 		Model:           m.Model,
 		Format:          resolveTargetFormat(m.Model, &m, catalog),
-		CoolKey:         opts.AgentName + ":" + m.Provider + ":" + m.Model,
+		CoolKey:         opts.AgentName + ":" + m.Provider + ":" + util.CanonicalModelKey(m.Model),
 		Provider:        m.Provider,
 		MaxOutput:       maxOut,
 		MaxContext:      maxCtx,

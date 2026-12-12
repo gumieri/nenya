@@ -1,6 +1,9 @@
 package util
 
-import "unicode/utf8"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // RuneSafeTruncate caps s at max bytes, cutting on a UTF-8 rune boundary so
 // the result is always valid UTF-8 (a raw byte slice would split multi-byte
@@ -28,4 +31,15 @@ func RuneSafeTruncate(s string, max int) string {
 // cannot disagree (Gateway Hardening II, 7db825aa).
 func IsSystemChatRole(role string) bool {
 	return role == "system" || role == "developer"
+}
+
+// CanonicalModelKey canonicalizes a model identifier for BOOKKEEPING keys
+// only — breaker/cooldown/backoff state (NENYA-395): surrounding space is
+// trimmed and the identifier is lower-cased, so spelling variants of one
+// model (an explicit config entry vs a catalog/registry-expanded twin)
+// share one circuit and one account-pool lock instead of splitting both.
+// The result is never dispatched: upstream requests always carry the
+// verbatim spelling.
+func CanonicalModelKey(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
 }

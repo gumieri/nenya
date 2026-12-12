@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/util"
 )
 
 // SelectedAccount is the immutable snapshot returned by account selection:
@@ -158,6 +159,13 @@ func (p *AccountPool) SelectAccountExcluding(ctx context.Context, model string, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// NENYA-395: pool bookkeeping keys (ModelLocks/ModelBackoffLevels and
+	// the availability gates) are canonical — spelling variants of one
+	// model (explicit config entry vs catalog/registry-expanded twin)
+	// share one lock instead of splitting it. The DISPATCH spelling is
+	// untouched: this key never reaches the wire.
+	model = util.CanonicalModelKey(model)
+
 	now := time.Now()
 	available := p.availabilityMask(model, now, exclude)
 
@@ -213,6 +221,8 @@ func (p *AccountPool) SelectAccountExcluding(ctx context.Context, model string, 
 func (p *AccountPool) SelectAccountByID(ctx context.Context, accountID, model string) (*SelectedAccount, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	model = util.CanonicalModelKey(model) // NENYA-395: canonical bookkeeping keys
 
 	now := time.Now()
 
@@ -274,6 +284,8 @@ func (p *AccountPool) ApplyError(accountID string, status int, message string) e
 func (p *AccountPool) ApplyErrorForModel(accountID, model string, status int, message string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	model = util.CanonicalModelKey(model) // NENYA-395: canonical bookkeeping keys
 
 	account := p.findAccount(accountID)
 	if account == nil {
@@ -391,6 +403,8 @@ func (p *AccountPool) AccountSnapshot(accountID string) *config.ProviderAccount 
 func (p *AccountPool) LockModel(accountID, model string, until time.Time) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	model = util.CanonicalModelKey(model) // NENYA-395: canonical bookkeeping keys
 
 	account := p.findAccount(accountID)
 	if account == nil {
