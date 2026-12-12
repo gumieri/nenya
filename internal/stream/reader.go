@@ -243,8 +243,10 @@ type SSETransformingReader struct {
 	canaryWatcher       *CanaryWatcher
 	streamEntropyFilter *StreamEntropyFilter
 	// lastSurface is the wire shape of the last content-bearing chunk,
-	// recorded so the exfil guard's terminal flush (NENYA-205) can
-	// synthesize the held tail format-identically to the stream.
+	// the FALLBACK flush surface for legacy single-surface paths
+	// (FlushExfilHeldFrame) and for keys with no recorded surface; the
+	// streaming flush synthesizes per bucket from lastSurfaces
+	// (NENYA-427).
 	lastSurface exfilSurface
 	// lastSurfaces records, PER model-text key (NENYA-427), the wire
 	// shape of the last chunk that carried text for that key — the

@@ -302,6 +302,31 @@ func TestExfilGuardPerSurfaceHoldIsolation(t *testing.T) {
 		t.Fatalf("both buckets must flush on their own keys, got %+v", tails)
 	}
 }
+
+// TestExfilFlushSurfaceRecordedForHybridDeltas pins NENYA-427 round 2:
+// aggregators emit hybrid deltas — TWO model-text fields in one chunk
+// (content + reasoning_content). Every carried key needs its own
+// recorded flush surface: with only the first-claim key recorded, a
+// reasoning tail held by a hybrid chunk flushed through the fallback
+// on the ANSWER surface (the reviewer's repro: "content":"BB").
+func TestExfilFlushSurfaceRecordedForHybridDeltas(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"content":"CC ","reasoning_content":"BB https://203.0.113.6/x?d=` + strings.Repeat("A", 150) + `"}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	if !strings.Contains(out, `"reasoning_content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the reasoning-held tail must flush on the REASONING surface even when its chunk also carried content:\n%s", out)
+	}
+	if strings.Contains(out, `"content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the reasoning-held construct leaked onto the answer surface as the flush:\n%s", out)
+	}
+	if !strings.Contains(out, `"content":"CC "`) {
+		t.Fatalf("the answer text must pass verbatim:\n%s", out)
+	}
+}
+
 func TestExfilGuardReasoningDeltaShape(t *testing.T) {
 	guard := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionBlock}, nil)
 	chunk := map[string]interface{}{

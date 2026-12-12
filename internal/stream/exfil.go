@@ -644,6 +644,95 @@ type exfilSurface struct {
 	hasIndex  bool
 }
 
+// exfilSurfacesOf enumerates EVERY model-text surface a chunk carries
+// (NENYA-427 round 2): aggregators emit hybrid deltas — content and
+// reasoning_content in one chunk — and each carried key needs its own
+// recorded flush surface, or the terminal flush synthesizes a bucket's
+// tail on the wrong wire shape. Same claim predicate as exfilSurfaceOf,
+// extended to all keys; the first shape with claims wins (a chunk never
+// mixes wire shapes).
+func exfilSurfacesOf(parsed map[string]interface{}) []exfilSurface {
+	if out := exfilDeltaSurfaces(parsed); len(out) > 0 {
+		return out
+	}
+	if out := exfilResponsesSurface(parsed); len(out) > 0 {
+		return out
+	}
+	if out := exfilOpenAISurfaces(parsed); len(out) > 0 {
+		return out
+	}
+	return exfilGeminiSurfaces(parsed)
+}
+
+// exfilDeltaSurfaces claims every non-empty model-text field of a
+// top-level delta (the Anthropic-shaped converted surface).
+func exfilDeltaSurfaces(parsed map[string]interface{}) []exfilSurface {
+	delta, ok := parsed["delta"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	var out []exfilSurface
+	idx, hasIdx := parsed["index"].(float64)
+	for _, key := range exfilContentKeys {
+		if text, ok := delta[key].(string); ok && text != "" {
+			s := exfilSurface{anthropic: true, key: key}
+			if hasIdx {
+				s.index, s.hasIndex = int(idx), true
+			}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// exfilResponsesSurface claims the Responses-format top-level string
+// delta (NENYA-346); function-call argument deltas are never claimed
+// (responsesArgsDelta — the assembler + tool-args guards own those).
+func exfilResponsesSurface(parsed map[string]interface{}) []exfilSurface {
+	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
+		return []exfilSurface{{responses: true, key: "delta"}}
+	}
+	return nil
+}
+
+// exfilOpenAISurfaces claims every non-empty model-text field of the
+// first choice's delta (the OpenAI chunk surface).
+func exfilOpenAISurfaces(parsed map[string]interface{}) []exfilSurface {
+	choices, ok := parsed["choices"].([]interface{})
+	if !ok || len(choices) == 0 {
+		return nil
+	}
+	choice, ok := choices[0].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	delta, ok := choice["delta"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	var out []exfilSurface
+	for _, key := range exfilContentKeys {
+		if text, ok := delta[key].(string); ok && text != "" {
+			out = append(out, exfilSurface{key: key})
+		}
+	}
+	return out
+}
+
+// exfilGeminiSurfaces claims the Gemini-native text parts.
+func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
+	for _, rawPart := range geminiParts(parsed) {
+		part, ok := rawPart.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if text, ok := part["text"].(string); ok && text != "" {
+			return []exfilSurface{{gemini: true, key: "text"}}
+		}
+	}
+	return nil
+}
+
 // exfilSurfaceOf inspects a parsed chunk for the surface
 // extractExfilContent reads from. A delta/choices surface is claimed only
 // when text was actually read from it (the same predicate

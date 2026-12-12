@@ -378,7 +378,7 @@ func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content
 
 // forEachDeltaKey applies fn (with the field's key) to every named
 // string field of one delta object, writing rewrites back in place (see
-// forEachDeltaTextPart for the contract).
+// forEachDeltaTextPartKey for the contract).
 func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	for _, key := range keys {
 		if text, ok := delta[key].(string); ok && text != "" {
