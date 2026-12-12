@@ -47,7 +47,7 @@ func TestEngineChainResolvesReasoningHeadroomClient(t *testing.T) {
 	var fleetServed, reasoningServed atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"REDACTED"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`)
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"summarized body"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`)
 	}))
 	defer up.Close()
 
