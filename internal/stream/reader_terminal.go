@@ -51,8 +51,15 @@ func (r *SSETransformingReader) handleScannerDone() {
 		r.classifyCleanEOF()
 		r.err = io.EOF
 	case bufio.ErrTooLong:
+		// NENYA-434 kind choice: the trigger is an UPSTREAM pathology —
+		// the provider emitted an SSE line beyond the scanner's maximum
+		// buffer — so the injected terminal blames provider_error, not
+		// internal_error (which operators read as a gateway bug). The
+		// gateway-side sibling guard ("transformed output exceeded
+		// maximum size", reader.go) keeps internal_error deliberately:
+		// that limit is the gateway's own transformer bound.
 		slog.Warn("SSE scanner error: line too long, injecting gateway_error")
-		r.injectErrorBuffer("upstream SSE line exceeded maximum scanner buffer", "internal_error")
+		r.injectErrorBuffer("upstream SSE line exceeded maximum scanner buffer", "provider_error")
 		r.err = r.scanner.Err()
 	default:
 		slog.Warn("SSE scanner error", "err", r.scanner.Err())
@@ -395,19 +402,22 @@ func (r *SSETransformingReader) appendUpstreamErrorTerminal(tail []byte) []byte 
 // tail: the held exfil fragment first (NENYA-205 — the tail reaches the
 // client whatever the ending), then the NENYA-407 structured retryable
 // terminal for chat passthrough clients. Converted (transformer) and
-// Responses-native streams keep their wire exactly as the upstream
-// produced it — for an error frame that is the RAW frame (the
-// transformer does not convert error frames), carried unclassified: a
-// recorded limitation (NENYA-407 review, M4), unchanged by NENYA-407,
-// which deliberately scopes the synthesized terminal to streams whose
-// client format is unambiguous. The proxy gates cache and auto-save on
-// EndedOnErrorTerminal, so the failed converted stream is still never
-// cached or auto-saved. A continuation-armed reader (suppressCutError)
-// gets no synthesized terminal at all: the raw error frame is the last
-// upstream word and the stream stays cut-classified for
-// tryContinueStream (review round 1, M3) — synthesizing would deliver
-// gateway_error + [DONE] and then append a fresh continuation stream
-// after the sentinel.
+// Responses-native streams keep their upstream frames unconverted — for
+// an error frame that is the RAW frame (the transformer does not
+// convert error frames), carried unclassified: a recorded limitation
+// (NENYA-407 review, M4), unchanged by NENYA-407, which deliberately
+// scopes the synthesized terminal to streams whose client format is
+// unambiguous. "Unconverted" is about the upstream FRAMES only — the
+// composed tail itself remains a gateway addition (held fragment,
+// synthesized terminal; NENYA-434 doc fix: the earlier "exactly as the
+// upstream produced it" overstated). The proxy gates cache and
+// auto-save on EndedOnErrorTerminal, so the failed converted stream is
+// still never cached or auto-saved. A continuation-armed reader
+// (suppressCutError) gets no synthesized terminal at all: the raw
+// error frame is the last upstream word and the stream stays
+// cut-classified for tryContinueStream (review round 1, M3) —
+// synthesizing would deliver gateway_error + [DONE] and then append a
+// fresh continuation stream after the sentinel.
 func (r *SSETransformingReader) composeErrorTerminalTail() []byte {
 	var tail []byte
 	if held, heldOK := r.synthesizeHeldFlush(); heldOK {

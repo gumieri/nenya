@@ -612,11 +612,18 @@ func mapErrorKind(errType ErrorType) infra.ErrorKind {
 // a mid-stream terminal must instead go through a writer that re-arms the
 // client-stall deadline (writeSSEError/writeStallSSE/writeBlockedSSEPayload),
 // otherwise the deadline left armed by the last streamed chunk drops it.
+// NENYA-434: the structured error_kind rides at the payload's TOP level,
+// joining NENYA-406's in-band terminal convention (the reader's injected
+// gateway_error frames and the stall/timeout frames carry it there — one
+// shape for clients that classify terminals programmatically). The nested
+// error.error_kind stays: it is the shipped shape existing clients read;
+// the hoist is additive.
 func writeGatewayStreamError(w http.ResponseWriter, statusCode int, errType ErrorType, message string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(statusCode)
 	errPayload := map[string]any{
+		"error_kind": string(mapErrorKind(errType)),
 		"error": map[string]any{
 			"message":    message,
 			"type":       string(errType),
