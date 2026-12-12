@@ -181,9 +181,14 @@ func (t *KeyUsageTracker) Snapshot() map[string]interface{} {
 		if u.dayStamp != stamp {
 			dayTokens = 0
 		}
+		dayOutput := u.dayOutput
+		if u.dayStamp != stamp {
+			dayOutput = 0
+		}
 		keys[name] = map[string]int{
 			"rpm_count":  u.rpmCount,
 			"day_tokens": dayTokens,
+			"day_output": dayOutput,
 		}
 	}
 	providers := make(map[string]interface{}, len(t.prov))

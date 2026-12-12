@@ -596,4 +596,186 @@ func TestIdentityOutputCeilingClampsDispatch(t *testing.T) {
 			t.Errorf("upstream must never see a budget-denied request, dispatched %d times", calls.Load())
 		}
 	})
+
+	// Round-1 MINOR-3, premise corrected by the pin's own RED evidence:
+	// the dispatched body carries NO newer spelling at all — the gateway's
+	// harness payload normalization (NENYA-186) dedups duplicate cap
+	// spellings to the canonical max_tokens before dispatch, closing the
+	// "executor honors the newer spelling" escape structurally. The pin
+	// guards that canonical outcome.
+	t.Run("both spellings normalize to the canonical clamp", func(t *testing.T) {
+		up, body, calls := captureUpstream(t)
+		p, _ := budgetChainProxy(t, []config.ProviderConfig{
+			{URL: up.URL, AuthStyle: "none"},
+		}, config.ApiKey{
+			Token:                     "budget-key-token-1234567890",
+			MaxOutputTokensPerRequest: 100,
+		}, 600, 10_000_000)
+
+		rec := send(t, p, reqBody(`"max_tokens":5000,"max_completion_tokens":3000,`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var dispatched map[string]any
+		if err := json.Unmarshal([]byte(body()), &dispatched); err != nil {
+			t.Fatalf("upstream body not JSON: %v (%q)", err, body())
+		}
+		// Disclosed premise correction (round-1 MINOR-3): the RED run showed
+		// dispatched max_completion_tokens = <nil> — the gateway's own
+		// harness payload normalization (NENYA-186) dedups duplicate cap
+		// spellings to the canonical max_tokens BEFORE dispatch, so the
+		// "executor honors the newer spelling" escape cannot arise through
+		// this gateway. The pin asserts the canonical outcome.
+		if got := dispatched["max_tokens"]; got != float64(100) {
+			t.Errorf("dispatched max_tokens = %v, want the identity ceiling 100", got)
+		}
+		if _, present := dispatched["max_completion_tokens"]; present {
+			t.Errorf("duplicate cap spellings must normalize to the canonical max_tokens (NENYA-186), dispatched max_completion_tokens = %v", dispatched["max_completion_tokens"])
+		}
+		if calls.Load() != 1 {
+			t.Errorf("upstream dispatched %d times, want 1", calls.Load())
+		}
+	})
+
+	// Round-1 MINOR-2: the reservation must reflect the ACTUAL output bound
+	// — for an absent-cap client the wire bound is the target's declared
+	// max (the gateway never invents a cap, so the ceiling cannot bind),
+	// NOT the ceiling. RED behavioral: the reservation wrongly min-chains
+	// the ceiling pre-fix, so daily 1500 admits a declared-2000 bound.
+	t.Run("absent cap reserves the declared bound", func(t *testing.T) {
+		up, _, calls := captureUpstream(t)
+		p, _ := identityChainProxy(t, up.URL, config.ApiKey{
+			Token:                     "budget-key-token-1234567890",
+			MaxOutputTokensPerRequest: 1000,
+			MaxOutputTokensPerDay:     1500,
+		}, 2000)
+
+		rec := send(t, p, reqBody(""))
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("absent cap on a declared-2000 target must reserve 2000 and deny at daily 1500, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "key_budget") {
+			t.Errorf("denial must name the closed key_budget vocabulary: %s", rec.Body.String())
+		}
+		if calls.Load() != 0 {
+			t.Errorf("upstream must never see a budget-denied request, dispatched %d times", calls.Load())
+		}
+	})
+
+	t.Run("absent cap within declared bound is served", func(t *testing.T) {
+		up, _, calls := captureUpstream(t)
+		p, _ := identityChainProxy(t, up.URL, config.ApiKey{
+			Token:                     "budget-key-token-1234567890",
+			MaxOutputTokensPerRequest: 1000,
+			MaxOutputTokensPerDay:     2500,
+		}, 2000)
+
+		rec := send(t, p, reqBody(""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("reservation 2000 fits daily 2500, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if calls.Load() != 1 {
+			t.Errorf("upstream dispatched %d times, want 1", calls.Load())
+		}
+	})
+}
+
+// identityChainProxy mirrors budgetChainProxy but declares the agent model's
+// max_output, so the reservation's declared-cap path is exercisable.
+func identityChainProxy(t *testing.T, upstreamURL string, key config.ApiKey, maxOutput int) (*Proxy, *gateway.NenyaGateway) {
+	t.Helper()
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(600)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(10_000_000)
+	cfg.Bouncer.Enabled = config.PtrTo(false)
+	cfg.Governance.MaxRetryAttempts = 1
+	cfg.Providers = map[string]config.ProviderConfig{
+		"p1": {URL: upstreamURL, AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {Strategy: "fallback", Models: []config.AgentModel{{Provider: "p1", Model: "test-model", MaxOutput: maxOutput}}},
+	}
+	key.Name = "budget-key"
+	key.Roles = []string{"user"}
+	key.Enabled = true
+	secrets := &config.SecretsConfig{
+		ClientToken: "identity-pin-client-token-0123456789",
+		ApiKeys:     map[string]config.ApiKey{"budget-key": key},
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p := &Proxy{}
+	p.StoreGateway(gw)
+	return p, gw
+}
+
+// TestAdmitMCPIdentityCeilings pins the MCP-route admission (round 1
+// MAJOR-1): the MCP branch returns before newRetryLoop, so both ceilings
+// must be applied at the branch — the payload is CLAMPED (visible even on
+// the denial path, since the clamp precedes the charge), the daily output
+// charge denies in the loop's own SSE 429 shape (NENYA-188 parity), and an
+// admitted request carries the clamped cap into the loop's shared payload
+// map (the loop re-marshals it per iteration). RED as symbol-absent
+// (disclosed compile RED): the admission function does not exist pre-fix.
+func TestAdmitMCPIdentityCeilings(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	t.Cleanup(up.Close)
+	p, gw := budgetChainProxy(t, []config.ProviderConfig{{URL: up.URL, AuthStyle: "none"}}, config.ApiKey{
+		Token:                     "budget-key-token-1234567890",
+		MaxOutputTokensPerRequest: 100,
+		MaxOutputTokensPerDay:     1,
+	}, 600, 10_000_000)
+	key := &config.ApiKey{
+		Name:                      "budget-key",
+		Token:                     "budget-key-token-1234567890",
+		Roles:                     []string{"user"},
+		Enabled:                   true,
+		MaxOutputTokensPerRequest: 100,
+		MaxOutputTokensPerDay:     1,
+	}
+	_ = p
+
+	t.Run("denial clamps then refuses in SSE 429", func(t *testing.T) {
+		req := &chatRequest{
+			Payload:     map[string]any{"model": "test-agent", "max_tokens": float64(5000), "messages": []any{map[string]any{"role": "user", "content": "tell me a fairly long story about dragons and castles and their keepers"}}},
+			ModelName:   "test-agent",
+			HasMCPTools: true,
+		}
+		rec := httptest.NewRecorder()
+		allowed := admitMCPIdentityCeilings(gw, rec, req, key)
+		if allowed {
+			t.Fatal("daily output 1 cannot admit a 100-token reservation")
+		}
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "key_budget") {
+			t.Errorf("denial must name the closed key_budget vocabulary: %s", rec.Body.String())
+		}
+		if got := req.Payload["max_tokens"]; got != 100 {
+			t.Errorf("the clamp must precede the charge (reservation reads the clamped payload), payload max_tokens = %v", got)
+		}
+	})
+
+	t.Run("admitted request carries the clamped cap", func(t *testing.T) {
+		key2 := *key
+		key2.MaxOutputTokensPerDay = 10_000
+		req := &chatRequest{
+			Payload:     map[string]any{"model": "test-agent", "max_tokens": float64(5000), "messages": []any{map[string]any{"role": "user", "content": "tell me a fairly long story about dragons and castles and their keepers"}}},
+			ModelName:   "test-agent",
+			HasMCPTools: true,
+		}
+		rec := httptest.NewRecorder()
+		if !admitMCPIdentityCeilings(gw, rec, req, &key2) {
+			t.Fatalf("daily 10000 must admit a 100-token reservation: %d %s", rec.Code, rec.Body.String())
+		}
+		if got := req.Payload["max_tokens"]; got != 100 {
+			t.Errorf("admitted request must carry the clamped cap into the loop's shared payload, max_tokens = %v", got)
+		}
+	})
 }

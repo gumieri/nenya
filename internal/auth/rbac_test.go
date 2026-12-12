@@ -569,9 +569,11 @@ func TestAdminSurfacePermissionSweep(t *testing.T) {
 		{"POST", "/v1/a2a", true, true, false},
 		{"POST", "/v1/files", true, true, false},
 		{"GET", "/v1/files", true, true, false},
+		{"GET", "/v1/files/file-1", true, true, false},
 		{"DELETE", "/v1/files/file-1", true, true, false},
 		{"POST", "/v1/batches", true, true, false},
 		{"GET", "/v1/batches", true, true, false},
+		{"GET", "/v1/batches/batch-1", true, true, false},
 		{"GET", "/proxy/upstream/anything", true, true, false},
 		{"POST", "/proxy/upstream/anything", true, true, false},
 		{"GET", "/healthz", true, true, true},
@@ -601,5 +603,30 @@ func TestAdminSurfacePermissionSweep(t *testing.T) {
 				t.Errorf("%s: %s %s: got %v want %v", r.name, s.method, s.path, got, want)
 			}
 		}
+	}
+}
+
+// TestAuthorizeEndpointAllowedEndpointsOverride pins the allowlist axis
+// (round 1 NIT-2): a non-admin key with allowed_endpoints set is judged by
+// the allowlist ALONE (AuthorizeEndpoint short-circuits the role matrix
+// when the list is non-empty), while an admin role precedes the allowlist
+// and stays unrestricted. GREEN-by-design coverage — disclosed: the RED
+// would be a semantics change, which this pin makes a conscious decision.
+func TestAuthorizeEndpointAllowedEndpointsOverride(t *testing.T) {
+	restricted := &config.ApiKey{Name: "restricted", Token: "allowlist-pin-token-0123456789", Roles: []string{"user"}, Enabled: true,
+		AllowedEndpoints: []string{"GET /v1/models"}}
+	if !AuthorizeEndpoint(restricted, "GET", "/v1/models") {
+		t.Error("allowlisted endpoint must be allowed for a non-admin key")
+	}
+	if AuthorizeEndpoint(restricted, "POST", "/v1/chat/completions") {
+		t.Error("non-allowlisted endpoint must be denied even for a role that would allow it")
+	}
+	if AuthorizeEndpoint(restricted, "GET", "/healthz") {
+		t.Error("a non-allowlisted read-only surface must be denied under an allowlist")
+	}
+	admin := &config.ApiKey{Name: "admin", Token: "allowlist-pin-token-0123456789", Roles: []string{"admin"}, Enabled: true,
+		AllowedEndpoints: []string{"GET /v1/models"}}
+	if !AuthorizeEndpoint(admin, "POST", "/v1/chat/completions") {
+		t.Error("admin precedes the allowlist and stays unrestricted")
 	}
 }

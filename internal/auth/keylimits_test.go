@@ -138,4 +138,16 @@ func TestKeyUsageTracker_DailyOutputBudget(t *testing.T) {
 	if !tr.ChargeKeyOutputTokens("k", 1000, 0) {
 		t.Fatal("non-positive reservation must be a no-op allow")
 	}
+	// Round-1 MINOR-1: the output counter must be operator-visible in the
+	// snapshot (/statsz) — a ceiling whose denials cannot be observed
+	// cannot be debugged. RED behavioral: the snapshot lacks day_output
+	// pre-fix.
+	snap := tr.Snapshot()
+	keysSnap, ok := snap["keys"].(map[string]interface{})["k"].(map[string]int)
+	if !ok {
+		t.Fatal("snapshot must expose per-key entries")
+	}
+	if keysSnap["day_output"] != 1000 {
+		t.Fatalf("snapshot day_output = %d, want 1000 (600+400 fit; the rolled day recharged 1000)", keysSnap["day_output"])
+	}
 }

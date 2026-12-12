@@ -978,13 +978,15 @@ func reserveKeyBudget(gw *gateway.NenyaGateway, key *config.ApiKey, tokenCount i
 
 // reserveKeyOutputBudget charges the request's effective output against the
 // key's per-identity daily OUTPUT ceiling (issue 72939dae) beside
-// reserveKeyBudget's total-token charge. The reservation is the effective
-// output min-chain (client cap / model cap, NENYA-179) clamped by the key's
-// per-request ceiling; an unknown output (no usable caps anywhere) reserves
-// the ceiling itself — the same conservative doctrine that bounds worst-case
-// spend by the configured limit. Non-refundable, charged once per logical
-// request (the caller latches). Denial reuses the closed key_budget
-// vocabulary; the Warn log distinguishes the output ceiling for operators.
+// reserveKeyBudget's total-token charge. The reservation reflects the
+// ACTUAL output bound (round-1 MINOR-2): the ceiling when the clamp binds
+// (a usable client cap above it), the client cap when within it, and the
+// target's declared max when no cap is sent — the ceiling cannot bind what
+// it does not clamp, so an uncapped request reserves its declared bound
+// rather than silently shrinking to the ceiling. Non-refundable, charged
+// once per logical request (the caller latches). Denial reuses the closed
+// key_budget vocabulary; the Warn log distinguishes the output ceiling for
+// operators.
 func reserveKeyOutputBudget(gw *gateway.NenyaGateway, key *config.ApiKey, payload map[string]any, targets []routing.UpstreamTarget) (string, bool) {
 	if key == nil || key.MaxOutputTokensPerDay <= 0 {
 		return "", false
@@ -994,7 +996,13 @@ func reserveKeyOutputBudget(gw *gateway.NenyaGateway, key *config.ApiKey, payloa
 		declared = targets[0].MaxOutput
 	}
 	reservation := util.EffectiveOutputTokens(payload, declared)
-	if ceiling := key.MaxOutputTokensPerRequest; ceiling > 0 && (reservation <= 0 || ceiling < reservation) {
+	if ceiling := key.MaxOutputTokensPerRequest; ceiling > 0 && util.EffectiveOutputTokens(payload, 0) > ceiling {
+		// The clamp binds the wire (a usable client cap above the ceiling):
+		// the output bound becomes the ceiling itself. Without a usable
+		// client cap the bound stays the target's declared max — the
+		// ceiling cannot bind what it does not clamp (round-1 MINOR-2), so
+		// the reservation keeps the declared figure instead of silently
+		// shrinking to the ceiling.
 		reservation = ceiling
 	}
 	if reservation <= 0 {
@@ -1040,7 +1048,11 @@ func clampIdentityOutputCeiling(gw *gateway.NenyaGateway, payload map[string]any
 
 // clampCapParam clamps the one payload param that holds the usable client
 // cap — the ceiling only applies to the spelling that carried it — and logs
-// the clamp for operators. Returns whether it clamped.
+// the clamp for operators. Returns whether it clamped. Duplicate spellings
+// need no second clamp here: the harness payload normalization (NENYA-186)
+// dedups them to the canonical max_tokens before dispatch (round-1 MINOR-3,
+// closed structurally — pinned by the both-spellings subtest observing no
+// newer spelling in the dispatched body).
 func clampCapParam(gw *gateway.NenyaGateway, payload map[string]any, param string, clientCap int, key *config.ApiKey) bool {
 	raw, ok := payload[param]
 	if !ok {
@@ -1056,6 +1068,33 @@ func clampCapParam(gw *gateway.NenyaGateway, payload map[string]any, param strin
 			"param", param,
 			"client_cap", clientCap,
 			"identity_ceiling", key.MaxOutputTokensPerRequest)
+	}
+	return true
+}
+
+// admitMCPIdentityCeilings applies the per-identity output ceilings on the
+// MCP dispatch branch (issue 72939dae, round-1 MAJOR-1): the MCP branch
+// returns before newRetryLoop, so the clamp runs here on the SHARED payload
+// map (the MCP loop re-marshals it per iteration, so the clamp propagates
+// to every turn) and the daily output reservation is charged here with the
+// same NENYA-188 denial shape the loop itself uses (always SSE, typed 429,
+// closed key_budget vocabulary). The clamp precedes the charge so the
+// reservation reads the clamped payload. Returns false when denied (the
+// response is already written).
+func admitMCPIdentityCeilings(gw *gateway.NenyaGateway, w http.ResponseWriter, req *chatRequest, key *config.ApiKey) bool {
+	clampIdentityOutputCeiling(gw, req.Payload, key)
+	if reason, denied := reserveKeyOutputBudget(gw, key, req.Payload, req.Targets); denied {
+		if gw.Metrics != nil {
+			gw.Metrics.IncAuthDenials(apiKeyName(key), reason)
+		}
+		if gw.Logger != nil {
+			gw.Logger.Warn("MCP request rejected: identity output budget exhausted",
+				"agent", req.AgentName,
+				"reason", reason,
+				"api_key", apiKeyName(key))
+		}
+		writeGatewayStreamError(w, http.StatusTooManyRequests, infra.ErrorTypeRateLimit, "Token budget exhausted ("+reason+")")
+		return false
 	}
 	return true
 }

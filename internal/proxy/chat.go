@@ -1491,6 +1491,15 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 	gw.Metrics.RecordGatewayProcessing(r.Method, infra.NormalizeMetricPath(r.URL.Path), time.Since(gwStart))
 
 	if req.HasMCPTools {
+		// Identity output ceilings (issue 72939dae, round-1 MAJOR-1): the
+		// MCP branch returns before the chat retry loop, so the clamp and
+		// the daily output charge run here — the clamp lands on the shared
+		// payload map (the loop re-marshals it per iteration) and the
+		// charge is once per logical request with the loop's own NENYA-188
+		// denial shape.
+		if !admitMCPIdentityCeilings(gw, w, req, apiKey) {
+			return
+		}
 		mcpproxy.ForwardToUpstreamWithMCP(p.mcpHost(), gw, w, r, forwardOptions{
 			Targets:          req.Targets,
 			Payload:          req.Payload,
