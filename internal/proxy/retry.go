@@ -398,8 +398,9 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 		// the failover unconditionally. failReasonStream's lenient case
 		// gates on build-time target.Cooling — false for a target
 		// charged during THIS sweep — so lenient sticky blocked an
-		// empty-stream sweep despite a healthy sibling (the client got
-		// the empty stream relayed as a handled completion).
+		// empty-stream sweep despite a healthy sibling (the pin's
+		// pre-fix wire: the exhausted 503, provider_error "All upstream
+		// targets exhausted").
 		rl.lastFailReason = failReason5xx
 		rl.ctxLogger.Warn("empty stream from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)

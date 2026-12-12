@@ -596,8 +596,10 @@ func TestStickyLenientEmptyStreamFailsOver(t *testing.T) {
 		dispatchesA.Add(1)
 		// Headers-only 200: the head probe's empty-stream shape. The
 		// probe fails over only a ZERO-byte body (n==0) — a [DONE]-only
-		// body is scanned bytes that the bootstrap hold flushes as a
-		// delivered prefix (post-commit, no failover attempt).
+		// body is scanned bytes the direct probe relays via its
+		// prefixedReadCloser as a delivered prefix (post-commit, no
+		// failover attempt; bootstrap is disabled in this fixture —
+		// MinimalConfig leaves StreamBootstrapBufferBytes at 0).
 		w.Header().Set("Content-Type", "text/event-stream")
 	}))
 	t.Cleanup(srvA.Close)
