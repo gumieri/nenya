@@ -1573,3 +1573,152 @@ func TestReloadRemovedKeyRevertsOnNewGateway(t *testing.T) {
 		t.Fatalf("the old gateway must keep serving its own exchanged view during the drain window, got ok=%v %q", ok1, got1)
 	}
 }
+
+// ---- slice 7a pins (review round 1: m1 clamp, m3 delay cap, m2 wipes, n3 knob) ----
+
+// TestExchangeHostileExpiresInDoesNotHammer (m1): a hostile expires_in
+// (~9.2e18) must not overflow time.Duration into a negative expiry — that
+// drove armRefresh's 1s floor and a 1 Hz re-exchange loop for process
+// life. The lifetime is clamped, the token is served, and the endpoint is
+// hit exactly once.
+func TestExchangeHostileExpiresInDoesNotHammer(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"clamped-token","token_type":"access_token","expires_in":9223372036854775807}`))
+		_ = n
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ec); err != nil {
+		t.Fatalf("initial exchange with a hostile expires_in must succeed: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	mu.Lock()
+	h := hits
+	mu.Unlock()
+	if h != 1 {
+		t.Fatalf("a clamped lifetime must not fire refreshes, got %d endpoint hits", h)
+	}
+	reg.mu.Lock()
+	until := time.Until(ec.expiresAt)
+	reg.mu.Unlock()
+	if until <= 24*time.Hour {
+		t.Fatalf("the clamped expiry must stay far in the future, got %v", until)
+	}
+}
+
+// TestRefreshDelayCapsPreRotation (m3): the pre-rotation window is capped
+// at half the observed lifetime — a token whose lifetime is shorter than
+// the configured window cannot drive a 1 Hz re-exchange loop.
+func TestRefreshDelayCapsPreRotation(t *testing.T) {
+	cases := []struct {
+		name     string
+		lifetime time.Duration
+		pre      time.Duration
+		want     time.Duration
+	}{
+		{"lifetime equal to the window is capped at half", 3600 * time.Second, 3600 * time.Second, 1800 * time.Second},
+		{"tiny lifetime caps the window", 2 * time.Second, 3600 * time.Second, time.Second},
+		{"normal window untouched", 3600 * time.Second, 60 * time.Second, 3540 * time.Second},
+		{"lifetime below the window refreshes at half-life", time.Second, 60 * time.Second, 500 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := refreshDelay(tc.lifetime, tc.pre); got != tc.want {
+				t.Fatalf("refreshDelay(%v, %v) = %v, want %v", tc.lifetime, tc.pre, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStopAllAndDropWipeCredentialBuffers (m2): destroying an entry — via
+// stopAll or the request-scoped dropEntry — must wipe the short-lived
+// token AND the explicit subject bytes, consistent with the wipe-on-swap
+// discipline (live short-lived credentials must not survive teardown in
+// heap memory).
+func TestStopAllAndDropWipeCredentialBuffers(t *testing.T) {
+	allZero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	newSeededEntry := func() (*exchangeRegistry, *exchangedCredential) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"wiped-token","token_type":"access_token","expires_in":3600}`))
+		}))
+		reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+		reg.mu.Lock()
+		reg.configuredKeys["sts"] = true
+		reg.mu.Unlock()
+		ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}
+		if err := reg.register("sts", ec); err != nil {
+			t.Fatalf("seed exchange: %v", err)
+		}
+		return reg, ec
+	}
+	reg1, ec1 := newSeededEntry()
+	reg1.stopAll()
+	if !allZero(ec1.current) || !allZero(ec1.subjectStatic) {
+		t.Fatalf("stopAll must wipe the token and subject buffers (current zero=%v, subject zero=%v)", allZero(ec1.current), allZero(ec1.subjectStatic))
+	}
+	reg2, ec2 := newSeededEntry()
+	reg2.dropEntry("sts", ec2)
+	if !allZero(ec2.current) || !allZero(ec2.subjectStatic) {
+		t.Fatalf("dropEntry must wipe the token and subject buffers (current zero=%v, subject zero=%v)", allZero(ec2.current), allZero(ec2.subjectStatic))
+	}
+}
+
+// TestExchangeSendsConfiguredSubjectTokenType (n3): the exchange form
+// carries the CONFIGURED subject_token_type (enabling JWT-subject STS
+// exchanges); unset keeps the RFC-8693 access_token default.
+func TestExchangeSendsConfiguredSubjectTokenType(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		sent = append(sent, r.Form.Get("subject_token_type"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	// Configured: the JWT-subject URN must ride the form.
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, SubjectTokenType: "urn:ietf:params:oauth:token-type:jwt"}, subjectStatic: []byte("s")}
+	if err := reg.register("sts", ec); err != nil {
+		t.Fatalf("configured-subject_token_type exchange: %v", err)
+	}
+	// Default: unset keeps the access_token URN.
+	ec2 := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("s")}
+	if err := reg.register("sts2", ec2); err != nil {
+		t.Fatalf("default exchange: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 2 {
+		t.Fatalf("expected two exchanges, got %d", len(sent))
+	}
+	if sent[0] != "urn:ietf:params:oauth:token-type:jwt" {
+		t.Fatalf("the configured subject_token_type must ride the form, got %q", sent[0])
+	}
+	if sent[1] != "urn:ietf:params:oauth:token-type:access_token" {
+		t.Fatalf("an unset subject_token_type must default to the access_token URN, got %q", sent[1])
+	}
+}

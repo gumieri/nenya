@@ -469,6 +469,21 @@ func (r *exchangeRegistry) lookup(name string) ([]byte, bool) {
 	return out, true
 }
 
+// exchangeTokenFor resolves the injected credential for an exchanged key
+// (the single guarded seam, review round 1 n1): (token, true, true) when
+// the key is exchange-configured and seeded; (nil, false, true) when
+// configured-but-absent (seed in flight, dropped, refused — callers MUST
+// refuse and never fall to the subject, GHSA-vjv9); (nil, false, false)
+// when the key is not exchange-configured (the caller's own fallback
+// chain applies). Nil-receiver safe.
+func (r *exchangeRegistry) exchangeTokenFor(name string) ([]byte, bool, bool) {
+	if !r.configured(name) {
+		return nil, false, false
+	}
+	tok, ok := r.lookup(name)
+	return tok, ok, true
+}
+
 // owned reports whether name still maps to ec — called with r.mu held. A
 // refresh that raced a reconcile replacement (or teardown) must not mutate,
 // delete, or re-arm against an entry that is no longer its own.
@@ -489,15 +504,26 @@ func (r *exchangeRegistry) stopAll() {
 		if ec.timer != nil {
 			ec.timer.Stop()
 		}
+		// Wipe-on-destroy (review round 1, m2): the short-lived token and
+		// an explicit subject must not survive teardown in heap memory.
+		for i := range ec.current {
+			ec.current[i] = 0
+		}
+		for i := range ec.subjectStatic {
+			ec.subjectStatic[i] = 0
+		}
 	}
 	r.mu.Unlock()
 	r.cancel()
 }
 
 // register performs the initial exchange for one key and arms the
-// pre-rotation refresh timer. On failure the key is simply absent from the
-// registry — the key provider lookup falls through to the fail-closed
-// refusal (never an ambient fallback, GHSA-vjv9).
+// pre-rotation refresh timer, marking the key exchange-configured (the
+// shadowing guarantee holds BY CONSTRUCTION, review round 1 n1: an entry
+// exists only for an exchange-configured key, so the single
+// exchangeTokenFor seam is total). On failure the key is simply absent
+// from the registry — the key provider lookup falls through to the
+// fail-closed refusal (never an ambient fallback, GHSA-vjv9).
 func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error {
 	subject, ok := ec.subjectCredential()
 	if !ok || len(subject) == 0 {
@@ -508,6 +534,7 @@ func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error 
 		return err
 	}
 	r.mu.Lock()
+	r.configuredKeys[name] = true
 	ec.current = tok
 	ec.expiresAt = time.Now().Add(expiresIn)
 	r.entries[name] = ec
@@ -531,7 +558,9 @@ func (r *exchangeRegistry) exchange(cfg config.ProviderKeyExchangeConfig, subjec
 	form := url.Values{}
 	form.Set("grant_type", grantType)
 	form.Set("subject_token", string(subject))
-	form.Set("subject_token_type", "urn:ietf:params:oauth:token-type:access_token")
+	// subject_token_type asserts the presented subject's type (n3): the
+	// configured RFC-8693 URN wins; unset keeps the access_token default.
+	form.Set("subject_token_type", subjectTokenTypeFormValue(cfg.SubjectTokenType))
 	if cfg.Scopes != "" {
 		form.Set("scope", cfg.Scopes)
 	}
@@ -578,7 +607,32 @@ func (r *exchangeRegistry) exchange(cfg config.ProviderKeyExchangeConfig, subjec
 	if payload.ExpiresIn <= 0 {
 		return nil, 0, fmt.Errorf("token endpoint returned no positive expires_in")
 	}
-	return []byte(payload.AccessToken), time.Duration(payload.ExpiresIn) * time.Second, nil
+	// Overflow guard (review round 1, m1): see clampExpiresIn — a hostile
+	// expires_in must not wrap time.Duration into a 1 Hz refresh loop.
+	expiresIn := clampExpiresIn(payload.ExpiresIn)
+	return []byte(payload.AccessToken), time.Duration(expiresIn) * time.Second, nil
+}
+
+// clampExpiresIn bounds a token-endpoint lifetime to MaxInt64/time.Second
+// seconds (~292y): a hostile expires_in (~9.2e18) would wrap
+// time.Duration into a negative value — expiresAt in the past,
+// armRefresh's 1s floor, a 1 Hz re-exchange loop for process life
+// (review round 1, m1; repo overflow-prevention guideline §7).
+func clampExpiresIn(seconds int64) int64 {
+	if seconds > int64(math.MaxInt64)/int64(time.Second) {
+		return int64(math.MaxInt64) / int64(time.Second)
+	}
+	return seconds
+}
+
+// subjectTokenTypeFormValue resolves the RFC-8693 subject_token_type form
+// value: the configured URN wins; unset keeps the access_token default
+// (review round 1, n3).
+func subjectTokenTypeFormValue(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	return "urn:ietf:params:oauth:token-type:access_token"
 }
 
 // exchangeErrorKind classifies a token-exchange failure for the refresh
@@ -656,12 +710,25 @@ func (r *exchangeRegistry) armRefresh(name string, ec *exchangedCredential) {
 		r.mu.Unlock()
 		return
 	}
-	delay := time.Until(ec.expiresAt) - pre
+	delay := refreshDelay(time.Until(ec.expiresAt), pre)
+	ec.timer = time.AfterFunc(delay, func() { r.refresh(name, ec) })
+	r.mu.Unlock()
+}
+
+// refreshDelay computes the next pre-rotation refresh delay for a token
+// with the given remaining lifetime and pre-rotation window. The window is
+// capped at half the observed lifetime so a token whose lifetime is
+// shorter than the configured window cannot drive a 1 Hz re-exchange
+// loop (review round 1, m3). A non-positive delay floors at 1s.
+func refreshDelay(lifetime, pre time.Duration) time.Duration {
+	if pre > lifetime/2 {
+		pre = lifetime / 2
+	}
+	delay := lifetime - pre
 	if delay <= 0 {
 		delay = time.Second
 	}
-	ec.timer = time.AfterFunc(delay, func() { r.refresh(name, ec) })
-	r.mu.Unlock()
+	return delay
 }
 
 // refresh re-exchanges one key before expiry: a failure logs and arms a
@@ -717,7 +784,7 @@ func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
 
 // dropEntry removes an entry with the detached-identity guard: a no-op when
 // the entry was replaced mid-flight (the live entry is not ours to drop).
-// The replaced token buffer is wiped. Called from the request-scoped
+// The token and subject buffers are wiped. Called from the request-scoped
 // refresh-failure path.
 func (r *exchangeRegistry) dropEntry(name string, ec *exchangedCredential) {
 	r.mu.Lock()
@@ -730,10 +797,14 @@ func (r *exchangeRegistry) dropEntry(name string, ec *exchangedCredential) {
 		ec.timer.Stop()
 	}
 	old := ec.current
+	subject := ec.subjectStatic
 	delete(r.entries, name)
 	r.mu.Unlock()
 	for i := range old {
 		old[i] = 0
+	}
+	for i := range subject {
+		subject[i] = 0
 	}
 }
 
@@ -806,14 +877,11 @@ func exchangeCredentialFromConfig(xc config.ProviderKeyExchangeConfig, name stri
 func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider, registry *exchangeRegistry) func(providerName string) ([]byte, bool) {
 	return func(providerName string) ([]byte, bool) {
 		if registry != nil {
-			if registry.configured(providerName) {
+			if tok, found, configured := registry.exchangeTokenFor(providerName); configured {
 				// A configured exchanged key NEVER falls back to its
 				// static-table subject: serve the exchanged token or
 				// refuse (GHSA-vjv9 — the subject is never injected).
-				return registry.lookup(providerName)
-			}
-			if tok, ok := registry.lookup(providerName); ok {
-				return tok, true
+				return tok, found
 			}
 		}
 		if sm != nil && providerKeyTokens != nil {
@@ -2816,15 +2884,11 @@ func (g *NenyaGateway) AgentHasMCPServer(agentName, serverName string) bool {
 
 func (g *NenyaGateway) GetProviderAPIKey(providerName string) ([]byte, bool) {
 	// A configured exchanged key serves the exchanged token or REFUSES —
-	// never the SecureMem subject (GHSA-vjv9).
-	if g.exchangeReg.configured(providerName) {
-		tok, ok := g.exchangeReg.lookup(providerName)
-		return tok, ok
-	}
-	// Exchanged credentials shadow the static table (issue d2e00e40): the
-	// injected value is always the short-lived token, never the subject.
-	if tok, ok := g.exchangeReg.lookup(providerName); ok {
-		return tok, true
+	// never the SecureMem subject (GHSA-vjv9); exchange state shadows the
+	// static table (issue d2e00e40): the injected value is always the
+	// short-lived token, never the subject.
+	if tok, found, configured := g.exchangeReg.exchangeTokenFor(providerName); configured {
+		return tok, found
 	}
 	if g.SecureMem != nil {
 		g.tokMu.RLock()
@@ -2957,16 +3021,11 @@ func (g *NenyaGateway) selectPreferredAccountKey(ctx context.Context, providerNa
 // whether a key was found.
 func (g *NenyaGateway) GetProviderAPIKeyForModel(ctx context.Context, providerName, model string) ([]byte, string, bool) {
 	// A configured exchanged key serves the exchanged token or REFUSES —
-	// never an account's subject credential (GHSA-vjv9).
-	if g.exchangeReg.configured(providerName) {
-		tok, ok := g.exchangeReg.lookup(providerName)
-		return tok, "", ok
-	}
-	// Exchanged credentials shadow account selection too (issue d2e00e40):
-	// the injected value is the short-lived token; accounts hold only the
-	// subject credential, which must never be injected directly.
-	if tok, ok := g.exchangeReg.lookup(providerName); ok {
-		return tok, "", true
+	// never an account's subject credential (GHSA-vjv9); exchange state
+	// shadows account selection too (issue d2e00e40): accounts hold only
+	// the subject credential, which must never be injected directly.
+	if tok, found, configured := g.exchangeReg.exchangeTokenFor(providerName); configured {
+		return tok, "", found
 	}
 	if g.AccountManager != nil {
 		if key, accountID, ok := g.selectAccountKey(ctx, providerName, model); ok {

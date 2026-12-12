@@ -1919,6 +1919,16 @@ func validateProviderKeyExchange(secrets *SecretsConfig) []string {
 		return nil
 	}
 	var errs []string
+	// subject_token_type is restricted to the five RFC-8693 token-type
+	// URNs (n3 — JWT-subject STS exchanges stay configurable, junk is
+	// rejected at boot).
+	validSubjectTokenTypes := map[string]bool{
+		"urn:ietf:params:oauth:token-type:access_token": true,
+		"urn:ietf:params:oauth:token-type:jwt":          true,
+		"urn:ietf:params:oauth:token-type:id_token":     true,
+		"urn:ietf:params:oauth:token-type:saml1":        true,
+		"urn:ietf:params:oauth:token-type:saml2":        true,
+	}
 	for name, xc := range secrets.ProviderKeyExchange {
 		if _, hasKey := secrets.ProviderKeys[name]; !hasKey && xc.Subject == "" {
 			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: no provider_keys entry and no explicit subject — the subject credential source is unknown", name))
@@ -1934,6 +1944,9 @@ func validateProviderKeyExchange(secrets *SecretsConfig) []string {
 		}
 		if xc.PreRotationSeconds > 3600 {
 			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: pre_rotation_seconds exceeds the 3600 cap — refresh would fire over an hour early", name))
+		}
+		if xc.SubjectTokenType != "" && !validSubjectTokenTypes[xc.SubjectTokenType] {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: subject_token_type must be an RFC-8693 token-type URN, got %q", name, xc.SubjectTokenType))
 		}
 	}
 	return errs

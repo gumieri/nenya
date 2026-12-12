@@ -2068,6 +2068,11 @@ type ProviderKeyExchangeConfig struct {
 	// RequestedTokenType is the RFC-8693 requested_token_type (defaults to
 	// urn:ietf:params:oauth:token-type:access_token).
 	RequestedTokenType string `json:"requested_token_type,omitempty"`
+	// SubjectTokenType is the RFC-8693 subject_token_type assertion about
+	// the presented subject (defaults to
+	// urn:ietf:params:oauth:token-type:access_token; validation restricts
+	// the value to the five RFC-8693 token-type URNs).
+	SubjectTokenType string `json:"subject_token_type,omitempty"`
 	// PreRotationSeconds is how long before expiry the refresh exchange
 	// fires (the pre-rotation window, agent-router #2886). Default 60;
 	// capped at 3600 by validation.

@@ -1456,3 +1456,37 @@ func TestValidateProviderKeyExchange(t *testing.T) {
 		t.Errorf("pre-rotation above the 3600 cap must be rejected, got: %v", errs)
 	}
 }
+
+// TestValidateProviderKeyExchangeSubjectTokenType pins the n3 knob:
+// subject_token_type accepts the five RFC-8693 token-type URNs (enabling
+// JWT-subject STS exchanges) and rejects anything else.
+func TestValidateProviderKeyExchangeSubjectTokenType(t *testing.T) {
+	validURNs := []string{
+		"urn:ietf:params:oauth:token-type:access_token",
+		"urn:ietf:params:oauth:token-type:jwt",
+		"urn:ietf:params:oauth:token-type:id_token",
+		"urn:ietf:params:oauth:token-type:saml1",
+		"urn:ietf:params:oauth:token-type:saml2",
+	}
+	for _, urn := range validURNs {
+		doc := &SecretsConfig{
+			ProviderKeys: map[string]string{"sts": "file:/tmp/subject"},
+			ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+				"sts": {TokenEndpoint: "https://sts.example.com/token", SubjectTokenType: urn},
+			},
+		}
+		if errs := validateProviderKeyExchange(doc); len(errs) != 0 {
+			t.Errorf("valid subject_token_type %q rejected: %v", urn, errs)
+		}
+	}
+	junk := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "file:/tmp/subject"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", SubjectTokenType: "Bearer"},
+		},
+	}
+	errs := validateProviderKeyExchange(junk)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "subject_token_type") {
+		t.Errorf("a non-URN subject_token_type must be rejected with a subject_token_type message, got: %v", errs)
+	}
+}
