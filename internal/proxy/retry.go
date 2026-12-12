@@ -193,6 +193,14 @@ type retryLoop struct {
 	// lastFailReason classifies the most recent target failure for the
 	// sticky_provider failover gate (NENYA-18); reset before each dispatch.
 	lastFailReason failReason
+	// chargedThisSweep records that at least one CHARGED-class failure
+	// (5xx / dispatch / stream-head transport — real provider faults)
+	// happened during this sweep (d130a9c1 / NENYA-433):
+	// stickyAllowsFailover's lenient case consults it so a mid-sweep
+	// charge passes the gate on real health state instead of the
+	// build-time Cooling snapshot. Set beside each charged reason
+	// assignment; never reset — one retryLoop per request is one sweep.
+	chargedThisSweep bool
 	// keyBudgetCharged ensures the per-key daily token budget is charged
 	// once per request, not per failover attempt (NENYA-20).
 	keyBudgetCharged bool
@@ -314,6 +322,7 @@ func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, ac
 func (rl *retryLoop) handleErrorActionOutcome(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
 	if action.Resp.StatusCode >= http.StatusInternalServerError {
 		rl.lastFailReason = failReason5xx
+		rl.chargedThisSweep = true // a provider-fault 5xx charges the breaker
 	} else {
 		rl.lastFailReason = failReason4xx
 	}
@@ -345,6 +354,7 @@ func (rl *retryLoop) handleResumeAction(action upstreamAction) actionOutcome {
 		return actionOutcome{handled: true}
 	}
 	rl.lastFailReason = failReasonDispatch
+	rl.chargedThisSweep = true // a network failure charges via recordNetworkError
 	if action.SkipReason == "provider_budget" {
 		rl.providerBudgetSkipped = true
 	}
@@ -402,6 +412,7 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 		// pre-fix wire: the exhausted 503, provider_error "All upstream
 		// targets exhausted").
 		rl.lastFailReason = failReason5xx
+		rl.chargedThisSweep = true // the charged empty stream is a provider fault (NENYA-411)
 		rl.ctxLogger.Warn("empty stream from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
 		return actionOutcome{retryable: true}
@@ -410,6 +421,7 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 		// Transport-level failure before any stream bytes: fail over; on the
 		// last target Exhausted() surfaces the error.
 		rl.lastFailReason = failReasonStream
+		rl.chargedThisSweep = true // the head site charges the breaker for a transport error
 		rl.lastStreamErr = result.Err
 		rl.ctxLogger.Warn("stream read error from upstream, trying next target",
 			"err", result.Err, "model", target.Model, "provider", target.Provider)
@@ -992,7 +1004,11 @@ func (rl *retryLoop) stickyAllowsFailover(reason failReason, target routing.Upst
 			// may serve the same request, so the sticky gate allows it.
 			return true
 		case failReasonDispatch, failReasonStream:
-			return target.Cooling
+			// d130a9c1 (NENYA-433): a charge DURING this sweep is real
+			// provider-fault evidence — the build-time Cooling snapshot
+			// is stale for a mid-sweep charge, so the charged sweep
+			// passes the gate on real health state.
+			return target.Cooling || rl.chargedThisSweep
 		default:
 			return false
 		}
