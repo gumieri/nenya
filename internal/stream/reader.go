@@ -1087,7 +1087,7 @@ func (r *SSETransformingReader) Read(p []byte) (int, error) {
 	}
 
 	if r.discarding && !errors.Is(r.err, ErrTransformedSizeExceeded) {
-		r.injectErrorBuffer("transformed output exceeded maximum size")
+		r.injectErrorBuffer("transformed output exceeded maximum size", "internal_error")
 		r.err = ErrTransformedSizeExceeded
 		return r.Read(p)
 	}

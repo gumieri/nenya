@@ -221,6 +221,7 @@ func writeStreamThroughTerminator(tap *liveTap, kind infra.ErrorKind, message st
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{
+		"error_kind": string(kind),
 		"error": map[string]any{
 			"message":    message,
 			"type":       "gateway_error",

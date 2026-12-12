@@ -52,7 +52,7 @@ func (r *SSETransformingReader) handleScannerDone() {
 		r.err = io.EOF
 	case bufio.ErrTooLong:
 		slog.Warn("SSE scanner error: line too long, injecting gateway_error")
-		r.injectErrorBuffer("upstream SSE line exceeded maximum scanner buffer")
+		r.injectErrorBuffer("upstream SSE line exceeded maximum scanner buffer", "internal_error")
 		r.err = r.scanner.Err()
 	default:
 		slog.Warn("SSE scanner error", "err", r.scanner.Err())
@@ -199,7 +199,7 @@ func (r *SSETransformingReader) classifyCleanEOF() {
 		}
 		slog.Warn("SSE scanner ended without [DONE] marker and no content, injecting gateway_error",
 			"has_transformer", r.transformer != nil)
-		r.injectErrorBuffer("upstream stream ended without [DONE]")
+		r.injectErrorBuffer("upstream stream ended without [DONE]", "provider_error")
 	default:
 		if r.suppressCutError {
 			slog.Debug("SSE scanner ended without [DONE] mid-generation, cut error suppressed for continuation",
@@ -210,7 +210,7 @@ func (r *SSETransformingReader) classifyCleanEOF() {
 		slog.Warn("SSE scanner ended without [DONE] marker mid-generation, injecting gateway_error",
 			"has_transformer", r.transformer != nil,
 			"saw_content", r.sawContent)
-		r.injectErrorBuffer("upstream stream ended without [DONE]")
+		r.injectErrorBuffer("upstream stream ended without [DONE]", "provider_error")
 	}
 }
 
@@ -247,21 +247,26 @@ func (r *SSETransformingReader) injectDoneOnly() {
 }
 
 // injectErrorBuffer creates a gateway_error SSE event + [DONE] and places it
-// in r.buffer so the client receives the error before EOF. A nil-transformer
+// in r.buffer so the client receives the error before EOF. The structured
+// error_kind rides at the payload's top level (NENYA-406: the error
+// taxonomy's programmatic diagnostics field — the dominant in-band
+// terminal convention in this repo carries it there, e.g. the
+// stall/timeout frames). A nil-transformer
 // passthrough that carried Responses-format frames instead gets a
 // Responses-native error event (injectResponsesErrorBuffer) — a chat-shaped
 // payload plus a stray [DONE] would land on a stream the client parses by
 // event name (NENYA-346). The gate is ANY Responses frame (not just text
 // deltas): a stream cut before its first text delta — or one that only
 // streamed argument deltas — is still Responses-format to its client.
-func (r *SSETransformingReader) injectErrorBuffer(message string) {
+func (r *SSETransformingReader) injectErrorBuffer(message, errorKind string) {
 	if r.transformer == nil && r.sawResponsesFrame {
-		r.injectResponsesErrorBuffer(message)
+		r.injectResponsesErrorBuffer(message, errorKind)
 		return
 	}
 	r.injectedError = true
 	slog.Warn("injecting gateway_error into stream", "message", message, "sawDone", r.sawDone)
 	errPayload, err := json.Marshal(map[string]any{
+		"error_kind": errorKind,
 		"error": map[string]any{
 			"message": message,
 			"type":    "gateway_error",
@@ -269,7 +274,7 @@ func (r *SSETransformingReader) injectErrorBuffer(message string) {
 	})
 	if err != nil {
 		slog.Error("failed to marshal error payload", "error", err, "message", message)
-		errPayload = []byte(`{"error":{"message":"internal error","type":"gateway_error"}}`)
+		errPayload = []byte(`{"error_kind":"internal_error","error":{"message":"internal error","type":"gateway_error"}}`)
 	}
 	held, heldOK := r.synthesizeHeldFlush()
 	var buf []byte
@@ -287,7 +292,7 @@ func (r *SSETransformingReader) injectErrorBuffer(message string) {
 		var errMap map[string]any
 		if err := json.Unmarshal(errPayload, &errMap); err != nil {
 			slog.Error("failed to unmarshal error payload for observer", "error", err)
-			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error"}, GatewayInjected: true})
+			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error", "error_kind": errorKind}, GatewayInjected: true})
 		} else {
 			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: errMap, GatewayInjected: true})
 		}
@@ -298,19 +303,22 @@ func (r *SSETransformingReader) injectErrorBuffer(message string) {
 // nil-transformer passthrough that carried Responses-format frames
 // (NENYA-346): `event: error` + a typed data payload, no [DONE] — a
 // chat-shaped gateway_error payload plus a stray [DONE] data line would
-// corrupt a stream the client parses by event name. The held exfil tail
-// composes ahead of the frame (NENYA-205: the tail reaches the client
-// whatever the ending).
-func (r *SSETransformingReader) injectResponsesErrorBuffer(message string) {
+// corrupt a stream the client parses by event name. The structured
+// error_kind rides in the payload (NENYA-406: programmatic diagnostics
+// parity with the chat terminal). The held exfil tail composes ahead of
+// the frame (NENYA-205: the tail reaches the client whatever the
+// ending).
+func (r *SSETransformingReader) injectResponsesErrorBuffer(message, errorKind string) {
 	r.injectedError = true
 	slog.Warn("injecting gateway_error into responses stream", "message", message)
 	errPayload, err := json.Marshal(map[string]any{
-		"type":    "error",
-		"code":    "gateway_error",
-		"message": message,
+		"type":       "error",
+		"code":       "gateway_error",
+		"message":    message,
+		"error_kind": errorKind,
 	})
 	if err != nil {
-		errPayload = []byte(`{"type":"error","code":"gateway_error","message":"internal error"}`)
+		errPayload = []byte(`{"type":"error","code":"gateway_error","message":"internal error","error_kind":"internal_error"}`)
 	}
 	held, heldOK := r.synthesizeHeldFlush()
 	var buf []byte
@@ -334,7 +342,7 @@ func (r *SSETransformingReader) injectResponsesErrorBuffer(message string) {
 		var errMap map[string]any
 		if err := json.Unmarshal(errPayload, &errMap); err != nil {
 			slog.Error("failed to unmarshal error payload for observer", "error", err)
-			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error"}, GatewayInjected: true})
+			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error", "error_kind": errorKind}, GatewayInjected: true})
 		} else {
 			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: errMap, GatewayInjected: true})
 		}
