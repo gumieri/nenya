@@ -23,6 +23,7 @@ import (
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/local"
 	"github.com/nenya/internal/mcp"
+	"github.com/nenya/internal/mcp/oauth"
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/pseudonym"
 	"github.com/nenya/internal/routing"
@@ -1575,6 +1576,21 @@ func buildMCPClients(cfg config.Config, secrets *config.SecretsConfig, logger *s
 			unavailable[name] = "missing required header " + missing
 			continue
 		}
+		var oauthSession *oauth.Session
+		if serverCfg.OAuth != nil && serverCfg.OAuth.Enabled {
+			// 7915dcf5 part 2a: arm the OAuth session fail-closed — the
+			// same contract as the header resolution above. A seal key or
+			// client secret that does not resolve takes the server out of
+			// service; connecting unauthenticated is never an option.
+			session, err := buildMCPOAuthSession(cfg, *serverCfg.OAuth, serverCfg.URL, secrets, logger)
+			if err != nil {
+				logger.Error("MCP server OAuth configuration failed to arm, refusing to connect",
+					"server", name, "err", err)
+				unavailable[name] = "oauth: " + err.Error()
+				continue
+			}
+			oauthSession = session
+		}
 		client := mcp.NewClient(mcp.ClientConfig{
 			Name:              "nenya",
 			URL:               serverCfg.URL,
@@ -1583,6 +1599,7 @@ func buildMCPClients(cfg config.Config, secrets *config.SecretsConfig, logger *s
 			RequestTimeout:    time.Duration(serverCfg.Timeout) * time.Second,
 			KeepAliveInterval: time.Duration(serverCfg.KeepAliveInterval) * time.Second,
 			Logger:            logger,
+			OAuth:             oauthSession,
 		})
 		clients[name] = client
 	}
@@ -1863,6 +1880,61 @@ func (g *NenyaGateway) MCPUnavailableSnapshot() map[string]string {
 		}
 	}
 	return out
+}
+
+// buildMCPOAuthSession arms one server's OAuth session (7915dcf5 part 2a):
+// the seal key and the pre-registered client secret resolve HERE, on every
+// boot and reload — secret references (env:/file: only, never inline),
+// bounded by the governance resolution timeout, fail-closed. A vanished or
+// undersized key takes the server out of service (the caller skips the
+// client) instead of degrading the credential; the client secret, when
+// configured, must ride the same reference discipline. The session's HTTP
+// client carries its own per-request bound, so discovery, DCR and the code
+// exchange cannot hang the boot on a dead authorization server; the
+// operator wait is bounded by the authorize step itself.
+func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL string, secrets *config.SecretsConfig, logger *slog.Logger) (*oauth.Session, error) {
+	timeoutSecs := 2 // NENYA-166's default
+	if cfg.Governance.SecretResolutionTimeoutSeconds != nil {
+		timeoutSecs = *cfg.Governance.SecretResolutionTimeoutSeconds
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSecs)*time.Second)
+	defer cancel()
+	if o.TokenStorePath == "" {
+		return nil, fmt.Errorf("token_store_path is required when OAuth is enabled")
+	}
+	if o.RedirectURI == "" {
+		return nil, fmt.Errorf("redirect_uri is required when OAuth is enabled")
+	}
+	if o.ClientSecret != "" && o.ClientID == "" {
+		return nil, fmt.Errorf("client_secret requires a pre-registered client_id")
+	}
+	sealKey, err := oauth.ResolveSealKey(ctx, o.SealKey)
+	if err != nil {
+		return nil, fmt.Errorf("seal key: %w", err)
+	}
+	clientSecret := ""
+	if o.ClientSecret != "" {
+		resolved, serr := oauth.ResolveSecretRef(ctx, o.ClientSecret)
+		if serr != nil {
+			return nil, fmt.Errorf("client secret: %w", serr)
+		}
+		clientSecret = resolved
+	}
+	store, err := oauth.OpenSealedTokenStore(o.TokenStorePath, sealKey)
+	if err != nil {
+		return nil, fmt.Errorf("token store: %w", err)
+	}
+	return oauth.NewSession(oauth.SessionConfig{
+		ServerURL:      serverURL,
+		ClientID:       o.ClientID,
+		ClientSecret:   clientSecret,
+		Scopes:         o.Scopes,
+		RedirectURI:    o.RedirectURI,
+		Store:          store,
+		HTTPClient:     &http.Client{Timeout: 15 * time.Second},
+		Logger:         logger,
+		OnAuthorizeURL: nil, // the session logs the authorize URL at WARN
+	})
 }
 
 // missingRequiredHeader reports the first declared header that carries no

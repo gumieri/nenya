@@ -18,9 +18,13 @@
 //
 // PART-2 TRACKING: the config references (oauth.seal_key,
 // oauth.client_secret) do NOT resolve in part 1 — they are
-// load-time-validated as env:/file: references only. Part 2 adds the
-// exported bounded resolver (NENYA-166 LoadSecretsBounded semantics)
-// and the ServeContinuityIssues reload-continuity guard for them.
+// load-time-validated as env:/file: references only. Part 2a added the
+// exported bounded resolver (NENYA-166 LoadSecretsBounded semantics —
+// ResolveSecretRef / ResolveSealKey, re-resolved on every session
+// construction, so a reload picks up rotated keys and a vanished key
+// fails the server closed). Part 2b (409, the credential lifecycle)
+// adds the explicit ServeContinuityIssues-style reload-REJECTION guard
+// alongside the credential state it guards.
 package oauth
 
 // ServerMetadata is the subset of RFC 8414 §2 authorization-server

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/mcp/oauth"
 )
 
 const ClientVersion = "0.1.0"
@@ -74,6 +75,12 @@ type ClientConfig struct {
 	IdleTimeout       time.Duration
 	KeepAliveInterval time.Duration
 	Logger            *slog.Logger
+	// OAuth, when armed (7915dcf5 part 2a), drives the upstream
+	// authorization flow for this server: Initialize authorizes BEFORE the
+	// transport connects (fail closed — an armed server never dispatches
+	// unauthenticated, NENYA-183), and the session's bearer rides every
+	// transport request. Nil = plain header auth only.
+	OAuth *oauth.Session
 }
 
 // transportConfig builds the TransportConfig shared by every transport
@@ -88,7 +95,17 @@ func (c *Client) transportConfig() TransportConfig {
 		IdleTimeout:       c.cfg.IdleTimeout,
 		KeepAliveInterval: c.cfg.KeepAliveInterval,
 		Logger:            c.logger,
+		BearerToken:       c.oauthBearer(),
 	}
+}
+
+// oauthBearer maps the armed session's bearer into the transport hook; nil
+// when OAuth is not armed (the pre-wiring wire, byte for byte).
+func (c *Client) oauthBearer() func() (string, bool) {
+	if c.cfg.OAuth == nil {
+		return nil
+	}
+	return c.cfg.OAuth.Bearer
 }
 
 // newTransport builds the transport for this client's configuration. The
@@ -140,6 +157,16 @@ func (c *Client) currentTransport() Transport {
 }
 
 func (c *Client) Initialize(ctx context.Context) error {
+	if c.cfg.OAuth != nil {
+		// 7915dcf5 part 2a: authorize BEFORE the transport connects — an
+		// OAuth-armed server must never dispatch unauthenticated
+		// (NENYA-183's fail-closed contract). The caller's ctx bounds the
+		// operator wait; a flow that cannot complete fails the connect and
+		// the server is skipped, never half-credentialled.
+		if err := c.cfg.OAuth.EnsureAuthorized(ctx); err != nil {
+			return fmt.Errorf("oauth: %w", err)
+		}
+	}
 	tr := c.currentTransport()
 	if err := tr.Connect(ctx); err != nil {
 		c.markGoneIfRemoved(err)

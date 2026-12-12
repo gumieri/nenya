@@ -229,9 +229,7 @@ func (t *StreamableTransport) post(ctx context.Context, reqBytes []byte) (*http.
 			// mark permanent so the retry helper surfaces it immediately.
 			return nil, &util.PermanentError{Err: fmt.Errorf("creating POST request: %w", reqErr)}
 		}
-		for k, v := range t.cfg.Headers {
-			httpReq.Header.Set(k, v)
-		}
+		applyTransportHeaders(httpReq, t.cfg)
 		if sid := t.sessionID(); sid != "" {
 			httpReq.Header.Set("Mcp-Session-Id", sid)
 		}
@@ -468,9 +466,7 @@ func (t *StreamableTransport) Close() error {
 		t.cfg.Logger.Debug("MCP streamable session delete skipped", "err", err)
 		return nil //nolint:nilerr // best-effort teardown
 	}
-	for k, v := range t.cfg.Headers {
-		req.Header.Set(k, v)
-	}
+	applyTransportHeaders(req, t.cfg)
 	req.Header.Set("Mcp-Session-Id", sid)
 	resp, err := t.httpClient.Do(req)
 	if err != nil {

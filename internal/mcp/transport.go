@@ -54,6 +54,29 @@ type TransportConfig struct {
 	IdleTimeout       time.Duration
 	KeepAliveInterval time.Duration
 	Logger            *slog.Logger
+	// BearerToken, when armed (7915dcf5 part 2a), supplies the OAuth
+	// access token stamped on EVERY outgoing MCP request — the legacy SSE
+	// handshake, the message POSTs, and the streamable POST/DELETE. The
+	// hook overrides a static Authorization header: for an OAuth-armed
+	// server the token IS the credential (NENYA-183 — an armed server
+	// must not degrade into a static or absent credential). Nil = plain
+	// header auth only, byte-identical to the pre-wiring wire.
+	BearerToken func() (string, bool)
+}
+
+// applyTransportHeaders stamps the configured static headers and — when
+// armed — the OAuth bearer onto an outgoing MCP request. Shared by the
+// legacy HTTP+SSE transport (setHeaders) and the streamable transport
+// (POST/DELETE) so the injection cannot drift between wire shapes.
+func applyTransportHeaders(req *http.Request, cfg TransportConfig) {
+	for k, v := range cfg.Headers {
+		req.Header.Set(k, v)
+	}
+	if cfg.BearerToken != nil {
+		if tok, ok := cfg.BearerToken(); ok && tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 }
 
 func (c *TransportConfig) setDefaults() {
@@ -884,9 +907,7 @@ func (t *HTTPTransport) Close() error {
 }
 
 func (t *HTTPTransport) setHeaders(req *http.Request) {
-	for k, v := range t.cfg.Headers {
-		req.Header.Set(k, v)
-	}
+	applyTransportHeaders(req, t.cfg)
 	req.Header.Set("Accept", "application/json, text/event-stream")
 }
 
