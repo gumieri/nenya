@@ -1353,7 +1353,8 @@ func TestValidateMCPToolStabilityTTL(t *testing.T) {
 }
 
 // TestValidateStreamKeepaliveIntervalSeconds pins the client-facing SSE
-// keepalive knob: nil/0 = off, negative rejected (issue 9ded4c57).
+// keepalive knob: nil/0 = off, negative rejected, above-cap rejected
+// (issue 9ded4c57).
 func TestValidateStreamKeepaliveIntervalSeconds(t *testing.T) {
 	if errs := validateStreamKeepaliveIntervalSeconds(nil); len(errs) != 0 {
 		t.Errorf("nil (off) got errors: %v", errs)
@@ -1366,5 +1367,19 @@ func TestValidateStreamKeepaliveIntervalSeconds(t *testing.T) {
 	errs := validateStreamKeepaliveIntervalSeconds(&neg)
 	if len(errs) != 1 || !strings.Contains(errs[0], "stream_keepalive_interval_seconds") {
 		t.Errorf("negative keepalive interval should be invalid, got: %v", errs)
+	}
+	max := 86400
+	if errs = validateStreamKeepaliveIntervalSeconds(&max); len(errs) != 0 {
+		t.Errorf("keepalive interval at the 24h cap should be valid, got: %v", errs)
+	}
+	over := 86401
+	errs = validateStreamKeepaliveIntervalSeconds(&over)
+	if len(errs) != 1 || !strings.Contains(errs[0], "86400") {
+		t.Errorf("keepalive interval above the 24h cap should be invalid, got: %v", errs)
+	}
+	huge := 9223372037 // time.Duration overflow scale (~2^63 ns in seconds)
+	errs = validateStreamKeepaliveIntervalSeconds(&huge)
+	if len(errs) != 1 {
+		t.Errorf("overflow-scale keepalive interval should be invalid, got: %v", errs)
 	}
 }

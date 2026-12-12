@@ -1296,7 +1296,13 @@ type ServerConfig struct {
 	// the first effective output; a keepalive write re-arms the per-write
 	// client deadline deliberately, so client_stalled then means the client
 	// cannot receive even keepalives, while upstream silence stays bounded
-	// by the stall reader's own timer. Negative is rejected at load.
+	// by the stall reader's own timer. Emission requires
+	// governance.stream_idle_timeout_seconds > 0 (the frame rides the
+	// upstream stall reader; with stall detection disabled the knob is
+	// silently inert) and applies to the /v1/chat/completions and
+	// /v1/messages streaming routes only — /v1/responses and /proxy/* SSE
+	// are not armed. Negative or values above 86400 (24h) are rejected at
+	// load.
 	StreamKeepaliveIntervalSeconds *int `json:"stream_keepalive_interval_seconds,omitempty"`
 }
 

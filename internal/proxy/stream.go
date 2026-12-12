@@ -882,7 +882,19 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 		})
 	}
 
-	setupTTFTRecorder(gw, o, transformingReader)
+	// The client-facing keepalive stops at the first effective output,
+	// wired to the reader's own signal — NOT the TTFT recorder's install
+	// conditions: a continuation attempt builds a fresh stall reader
+	// (o.reuse nil) and skips TTFT (zero dispatch instant), so a disable
+	// chained into the TTFT callback via o.reuse would never reach it
+	// (review round 1, findings 1+2). The closure hands the attempt's
+	// effective stall reader to the hook.
+	keepaliveStop := func() {
+		if stallR != nil {
+			stallR.DisableKeepalive()
+		}
+	}
+	setupTTFTRecorder(gw, o, transformingReader, keepaliveStop)
 
 	return transformingReader, contentBuilder, stallR
 }
@@ -912,12 +924,21 @@ func ttftDispatchAtFor(attempt int, dispatchAt time.Time) time.Time {
 // an empty delta, a block close or a role-only handshake; reasoning frames only
 // when the operator opts in), and the elapsed time since the dispatch is recorded
 // per (model, provider) for /statsz and as nenya_ttft_seconds. A zero dispatch
-// instant (see ttftDispatchAtFor) makes it a no-op; a nil tracker still observes
-// the signal when a slow-call threshold is configured.
-func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *stream.SSETransformingReader) {
+// instant (see ttftDispatchAtFor) makes the clock a no-op; a nil tracker still
+// observes the signal when a slow-call threshold is configured. keepaliveStop,
+// when non-nil, is composed into the first-output hook on EVERY install path
+// (including the two skip paths): the client-facing SSE keepalive stops at the
+// first effective output regardless of whether this attempt measures TTFT
+// (review round 1, findings 1+2).
+func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *stream.SSETransformingReader, keepaliveStop func()) {
 	if gw == nil || (gw.LatencyTracker == nil && o.slowCall == nil) {
 		// Nothing to observe: no tracker to record into and no slow-call
-		// threshold to judge against.
+		// threshold to judge against. The keepalive disable still installs
+		// — emission policy never depends on latency observability
+		// (review round 1, finding 2).
+		if keepaliveStop != nil {
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, false)
+		}
 		return
 	}
 	if o.dispatchAt.IsZero() {
@@ -929,6 +950,11 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 			gw.Logger.Debug("skipping TTFT measurement: no dispatch instant",
 				"model", o.target.Model, "provider", o.target.Provider)
 		}
+		// A continuation attempt still stops keepalive emission at its
+		// first effective output (review round 1, finding 1).
+		if keepaliveStop != nil {
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, false)
+		}
 		return
 	}
 	target, start := o.target, o.dispatchAt
@@ -936,11 +962,11 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 	signal := o.slowCall
 	tracker := gw.LatencyTracker
 	r.SetOnFirstEffectiveOutput(func() {
-		// The first effective output passed: the client-facing SSE
-		// keepalive's "before first token" scope is over — stop emitting
-		// on later upstream gaps (issue 9ded4c57).
-		if o.reuse != nil {
-			o.reuse.SetKeepaliveEnabled(false)
+		if keepaliveStop != nil {
+			// The first effective output passed: the client-facing SSE
+			// keepalive's "before first token" scope is over — stop
+			// emitting on later upstream gaps (issue 9ded4c57).
+			keepaliveStop()
 		}
 		elapsed := time.Since(start)
 		signal.observe(elapsed)

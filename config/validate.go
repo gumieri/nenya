@@ -1924,13 +1924,19 @@ func validateStreamStallTimeoutSeconds(v *int) []string {
 }
 
 // validateStreamKeepaliveIntervalSeconds pins the client-facing SSE
-// keepalive knob (issue 9ded4c57): nil/0 = off, negative rejected.
+// keepalive knob (issue 9ded4c57): nil/0 = off, negative rejected, capped
+// at 86400 (24h) — the time.Duration conversion at request time would
+// overflow int64 nanoseconds above that scale and silently disable the
+// knob instead of failing validation (review round 1, finding 5).
 func validateStreamKeepaliveIntervalSeconds(v *int) []string {
 	if v == nil {
 		return nil
 	}
 	if *v < 0 {
 		return []string{fmt.Sprintf("server.stream_keepalive_interval_seconds must be non-negative (set to 0 to disable the keepalive), got %d", *v)}
+	}
+	if *v > 86400 {
+		return []string{fmt.Sprintf("server.stream_keepalive_interval_seconds exceeds maximum allowed value (86400 seconds / 24 hours), got %d", *v)}
 	}
 	return nil
 }

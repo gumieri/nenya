@@ -14,8 +14,9 @@ package proxy
 // receive even keepalives, while upstream silence stays bounded by the stall
 // reader's own timer. P3 is GREEN pre-implementation by construction
 // (nothing is emitted at all) and binds the first-output gating mutation;
-// P4 is an implementation-level unit pin, disclosed. Fixture delays dwarf
-// the 1s interval (no wall-clock phase dependence).
+// P4 is an implementation-level unit pin, disclosed. Fixture delays exceed
+// the 1s interval by a 1.4s service margin (no wall-clock phase dependence);
+// widen the margin if a loaded runner flakes.
 
 import (
 	"bufio"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/routing"
 )
 
 // keepaliveStreamUpstream returns an SSE upstream that writes headers
@@ -231,4 +233,73 @@ type stallingWriter struct{}
 
 func (w *stallingWriter) Write(p []byte) (int, error) {
 	return 0, os.ErrDeadlineExceeded
+}
+
+// TestStreamKeepaliveContinuationAttemptGated pins the disable wiring on the
+// continuation shape (review round 1, findings 1+2): a continuation attempt
+// builds a FRESH stall reader (attemptStall nil → new reader armed inside
+// setupTransformingReader) and skips the TTFT recorder (zero dispatch
+// instant), so a disable chained into the TTFT callback via o.reuse never
+// reaches it — emission policy must instead ride the reader's own
+// first-effective-output signal with the attempt's stall reader handed to
+// the hook. Seam disclosed: the pin reproduces the attempt>0 opts shape
+// faithfully (reuse nil, zero dispatchAt, fresh armed reader) without
+// re-driving the full re-dispatch loop; the knob is unset in config so the
+// production arm site no-ops (SetKeepaliveInterval returns before its
+// once-guard for d<=0) and the pin arms a short interval on the returned
+// reader itself.
+func TestStreamKeepaliveContinuationAttemptGated(t *testing.T) {
+	p := keepaliveChain(t, "http://127.0.0.1:1", nil) // knob unset
+	gw := p.Gateway()
+
+	tr, _, stallR := p.setupTransformingReader(gw, transformReaderOpts{
+		target:    routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"},
+		agentName: "test-agent",
+		action:    upstreamAction{Resp: &http.Response{Body: io.NopCloser(&gapAfterFirstChunkReader{gap: 300 * time.Millisecond})}},
+		ctx:       context.Background(),
+	})
+	if stallR == nil {
+		t.Fatalf("fixture broken: stall reader not built (idle timeout disabled?)")
+	}
+	stallR.SetKeepaliveInterval(10 * time.Millisecond)
+
+	sc := bufio.NewScanner(tr)
+	sawData := false
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data:") {
+			sawData = true
+		}
+		if sawData && strings.HasPrefix(line, ": keepalive") {
+			t.Fatalf("continuation attempt: keepalive must stop at the first effective output — frames kept flowing after data")
+		}
+	}
+	if !sawData {
+		t.Fatalf("fixture broken: no data line reached the reader")
+	}
+	if err := stallR.Close(); err != nil {
+		t.Fatalf("stall reader close: %v", err)
+	}
+}
+
+// gapAfterFirstChunkReader emits one output-bearing SSE chunk, then blocks
+// for the gap (keepalive ticks surface here if the disable failed to wire),
+// then the [DONE] terminator.
+type gapAfterFirstChunkReader struct {
+	gap  time.Duration
+	step int
+}
+
+func (r *gapAfterFirstChunkReader) Read(p []byte) (int, error) {
+	switch r.step {
+	case 0:
+		r.step++
+		return copy(p, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"), nil
+	case 1:
+		r.step++
+		time.Sleep(r.gap)
+		return copy(p, "data: [DONE]\n\n"), nil
+	default:
+		return 0, io.EOF
+	}
 }
