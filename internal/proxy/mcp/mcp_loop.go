@@ -1466,8 +1466,25 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 	// NENYA-153: a served slow call counts as a breaker failure instead of a
 	// success, so a provider that answers-but-takes-minutes stops pooling
 	// traffic. Only a response the gateway actually serves records an outcome.
-	h.RecordBufferedOutcome(gw, target, agentName, action.DispatchAt, bodyReadAt, cooldownDuration)
+	recordServedBufferedOutcome(h, gw, buf, target, agentName, action.DispatchAt, bodyReadAt, cooldownDuration)
 	return buf, nil
+}
+
+// recordServedBufferedOutcome resolves the breaker outcome of a served
+// buffered round (HandleBufferedStream's tail). A content-then-cut
+// response — data frames in hand, no recognized terminal (74407b84) —
+// counts nenya_stream_interrupts_total{reason="buffered_truncation"}
+// and charges NOTHING (the operator's NENYA-419 decision: truncated =
+// no charge): the half-open probe slot the dispatch consumed is
+// released instead, so a truncated exchange can no longer close a
+// half-open circuit as a success.
+func recordServedBufferedOutcome(h Host, gw *gateway.NenyaGateway, buf *BufferedSSE, target routing.UpstreamTarget, agentName string, dispatchAt, bodyReadAt time.Time, cooldown time.Duration) {
+	if buf.Interrupted() {
+		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, "buffered_truncation")
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		return
+	}
+	h.RecordBufferedOutcome(gw, target, agentName, dispatchAt, bodyReadAt, cooldown)
 }
 
 // applyExfilToBufferedSSE runs the egress guard over each model-text

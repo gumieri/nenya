@@ -436,7 +436,7 @@ func HandleStreamThrough(h Host, ctx context.Context, action UpstreamAction, tar
 	// (a charged failure must never be wiped by a success record; blocked
 	// and empty are frames==0-only, and an MCP-first spliced round is
 	// served with zero forwarded frames by design).
-	if bodyReadAt := time.Now(); tap.err == nil && !buf.StreamError && !buf.ExfilBlocked && !buf.CanaryBlocked && !buf.EmptyResponse {
+	if bodyReadAt := time.Now(); tap.err == nil && !buf.StreamError && !buf.ExfilBlocked && !buf.CanaryBlocked && !buf.EmptyResponse && !buf.Interrupted() {
 		h.RecordBufferedOutcome(gw, target, agentName, action.DispatchAt, bodyReadAt, cooldownDuration)
 	}
 	return buf, nil
@@ -463,6 +463,14 @@ func (t *liveTap) applyRoundOutcome(h Host, gw *gateway.NenyaGateway, buf *Buffe
 			// already has it on the wire — charge the failure (NENYA-153)
 			// but the sweep cannot retry what was committed.
 			gw.AgentState.RecordFailure(target, cooldownDuration)
+		}
+		if buf.Interrupted() {
+			// 74407b84: a committed content-then-cut round is detected and
+			// counted; it charges nothing (NENYA-419: truncated = no
+			// charge), so the probe slot the dispatch consumed is released
+			// instead of being resolved by a success that never happened.
+			gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, "buffered_truncation")
+			gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 		}
 		return
 	}
@@ -495,6 +503,14 @@ func (t *liveTap) applyRoundOutcome(h Host, gw *gateway.NenyaGateway, buf *Buffe
 		gw.AgentState.RecordFailure(target, cooldownDuration)
 		gw.Logger.Warn("empty stream-through response from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
+	}
+	if buf.Interrupted() {
+		// 74407b84: content-then-cut on the never-forwarded path — counted
+		// and charged nothing (NENYA-419); the probe slot is released here
+		// and HandleStreamThrough's outcome record skips the buffer via the
+		// same check.
+		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, "buffered_truncation")
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 	}
 }
 

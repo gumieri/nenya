@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
@@ -66,5 +67,69 @@ func TestBufferedRefusalOutcomeSkipsHealth(t *testing.T) {
 	// Non-refusal body: nil outcome so HandleUpstreamError's cascade runs.
 	if out := bufferedRefusalOutcome(gw, target, 500, []byte(`{"error":"upstream exploded"}`), cancel); out != nil {
 		t.Fatalf("a non-refusal body must return nil, got %+v", out)
+	}
+}
+
+// TestTruncatedBufferedExchangeRecordsNoSuccess pins 74407b84: a
+// content-then-cut buffered SSE round — data frames in hand, no
+// recognized terminal — must count nenya_stream_interrupts_total and
+// record NO breaker outcome (the operator's NENYA-419 decision:
+// truncated = no charge), so a half-open circuit can no longer close on
+// a truncated exchange. FailureThreshold=2 makes the success observable
+// through the streak: failure → truncated round → failure must OPEN the
+// circuit; the pre-fix success reset the streak so the second failure
+// left it closed. RED note: compile-absent pre-fix — the
+// recordServedBufferedOutcome helper did not exist; the two wiring
+// sites are review-verified.
+func TestTruncatedBufferedExchangeRecordsNoSuccess(t *testing.T) {
+	cfg := &config.Config{}
+	agents := map[string]config.AgentConfig{"case": {FailureThreshold: 2}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	metrics := infra.NewMetrics()
+	gw := &gateway.NenyaGateway{
+		Config:     *cfg,
+		Logger:     logger,
+		Stats:      infra.NewUsageTracker(),
+		Metrics:    metrics,
+		AgentState: routing.NewAgentStateWithConfig(logger, metrics, nil, agents),
+	}
+	target := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "case:mcp"}
+	cooldown := time.Minute
+	truncated := &BufferedSSE{
+		RawBytes:   []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n"),
+		HasContent: true,
+		Model:      "test-model",
+	}
+	gw.AgentState.RecordFailure(target, cooldown)
+	recordServedBufferedOutcome(nil, gw, truncated, target, "case", time.Time{}, time.Now(), cooldown)
+	gw.AgentState.RecordFailure(target, cooldown)
+	if gw.AgentState.CB.Allow(target.CoolKey) {
+		t.Fatal("a truncated buffered exchange must not record a success (a streak reset would keep the circuit closed)")
+	}
+	var prom bytes.Buffer
+	gw.Metrics.WritePrometheus(&prom)
+	if !strings.Contains(prom.String(), `nenya_stream_interrupts_total{model="test-model", provider="prov", reason="buffered_truncation"}`) {
+		t.Fatalf("the truncation is not counted:\n%s", prom.String())
+	}
+
+	// Terminal evidence classes: a recognized marker means NOT interrupted.
+	terminated := &BufferedSSE{RawBytes: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n"), HasContent: true}
+	if terminated.Interrupted() {
+		t.Fatal("a [DONE]-terminated buffer is not interrupted")
+	}
+	anthropic := &BufferedSSE{RawBytes: []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), HasContent: true}
+	if anthropic.Interrupted() {
+		t.Fatal("a message_stop-terminated buffer is not interrupted")
+	}
+	gemini := &BufferedSSE{RawBytes: []byte("data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"), HasContent: true}
+	if gemini.Interrupted() {
+		t.Fatal("a finishReason-terminated buffer is not interrupted")
+	}
+	if !truncated.Interrupted() {
+		t.Fatal("a content-then-cut buffer is interrupted")
+	}
+	empty := &BufferedSSE{EmptyResponse: true}
+	if empty.Interrupted() {
+		t.Fatal("an empty buffer classifies on its own path")
 	}
 }

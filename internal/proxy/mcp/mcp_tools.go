@@ -45,6 +45,38 @@ func (b *BufferedSSE) UsageChunk() map[string]interface{} {
 	return chunks[len(chunks)-1]
 }
 
+// Interrupted reports whether the buffered SSE response carried content
+// (data frames with text or tool calls) but ended without any
+// recognized terminal marker — the buffered equivalent of the streaming
+// path's content-then-cut (74407b84): OpenAI's `data: [DONE]`, the
+// Anthropic `message_stop` event, the Responses terminal events, or any
+// finish-reason marker (Gemini-native streams end on a final-chunk
+// finishReason without an explicit terminal frame). Error, empty, and
+// policy-blocked buffers classify on their own paths and are never
+// Interrupted.
+func (b *BufferedSSE) Interrupted() bool {
+	if b == nil || b.EmptyResponse || b.ExfilBlocked || b.CanaryBlocked || b.StreamError {
+		return false
+	}
+	if !b.HasContent && len(b.ToolCalls) == 0 {
+		return false
+	}
+	for _, marker := range [][]byte{
+		[]byte("data: [DONE]"),
+		[]byte("event: message_stop"),
+		[]byte(`"type":"message_stop"`),
+		[]byte(`"type":"response.completed"`),
+		[]byte(`"type":"response.failed"`),
+		[]byte(`"finishReason"`),
+		[]byte(`"finish_reason"`),
+	} {
+		if bytes.Contains(b.RawBytes, marker) {
+			return false
+		}
+	}
+	return true
+}
+
 // UsageChunks parses RawBytes ONCE (cached) and returns every data chunk
 // carrying a usage object in order — the shared scan behind UsageChunk and
 // UsageTotals, which previously each walked and unmarshaled the same lines
