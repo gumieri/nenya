@@ -45,36 +45,47 @@ func (b *BufferedSSE) UsageChunk() map[string]interface{} {
 	return chunks[len(chunks)-1]
 }
 
-// Interrupted reports whether the buffered SSE response carried content
-// (data frames with text or tool calls) but ended without any
-// recognized terminal marker — the buffered equivalent of the streaming
-// path's content-then-cut (74407b84): OpenAI's `data: [DONE]`, the
-// Anthropic `message_stop` event, the Responses terminal events, or any
-// finish-reason marker (Gemini-native streams end on a final-chunk
-// finishReason without an explicit terminal frame). Error, empty, and
-// policy-blocked buffers classify on their own paths and are never
-// Interrupted.
+// Interrupted reports whether the buffered SSE response carried data
+// frames but ended without any recognized terminal marker — the
+// buffered equivalent of the streaming path's content-then-cut
+// (74407b84). Terminal evidence: the accumulator's parsed FinishReason
+// (set only from a non-empty finish_reason — the null that canonical
+// OpenAI-compat chunks carry on EVERY intermediate chunk never counts,
+// round-2), the SSE terminal lines ("data: [DONE]" in its spaced and
+// compact spellings, "event: message_stop"), and the Responses terminal
+// events. Error, empty, and policy-blocked buffers classify on their
+// own paths and are never Interrupted. Evidence-free cuts (data frames
+// with no extractable content or tool calls, no terminal evidence) ARE
+// Interrupted: a cut with no usable payload must not record a success
+// either (round-2).
 func (b *BufferedSSE) Interrupted() bool {
 	if b == nil || b.EmptyResponse || b.ExfilBlocked || b.CanaryBlocked || b.StreamError {
 		return false
 	}
-	if !b.HasContent && len(b.ToolCalls) == 0 {
+	if b.FinishReason != "" {
 		return false
 	}
-	for _, marker := range [][]byte{
-		[]byte("data: [DONE]"),
-		[]byte("event: message_stop"),
-		[]byte(`"type":"message_stop"`),
-		[]byte(`"type":"response.completed"`),
-		[]byte(`"type":"response.failed"`),
-		[]byte(`"finishReason"`),
-		[]byte(`"finish_reason"`),
-	} {
-		if bytes.Contains(b.RawBytes, marker) {
+	for _, line := range strings.Split(string(b.RawBytes), "\n") {
+		switch strings.TrimSpace(line) {
+		case "data: [DONE]", "data:[DONE]", "event: message_stop":
 			return false
 		}
 	}
+	if bytes.Contains(b.RawBytes, []byte(`"message_stop"`)) ||
+		bytes.Contains(b.RawBytes, []byte(`"response.completed"`)) ||
+		bytes.Contains(b.RawBytes, []byte(`"response.failed"`)) {
+		return false
+	}
 	return true
+}
+
+// servedOutcomeEligible reports whether a buffered round served to the
+// client may resolve the breaker outcome: error, blocked, empty, and
+// interrupted buffers resolve on their own paths instead (74407b84
+// round-2: named predicate so HandleStreamThrough's guard and
+// applyRoundOutcome's tail cannot drift).
+func (b *BufferedSSE) servedOutcomeEligible() bool {
+	return !b.StreamError && !b.ExfilBlocked && !b.CanaryBlocked && !b.EmptyResponse && !b.Interrupted()
 }
 
 // UsageChunks parses RawBytes ONCE (cached) and returns every data chunk

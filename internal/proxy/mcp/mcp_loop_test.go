@@ -96,7 +96,7 @@ func TestTruncatedBufferedExchangeRecordsNoSuccess(t *testing.T) {
 	target := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "case:mcp"}
 	cooldown := time.Minute
 	truncated := &BufferedSSE{
-		RawBytes:   []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n"),
+		RawBytes:   []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}\n\n"),
 		HasContent: true,
 		Model:      "test-model",
 	}
@@ -112,24 +112,34 @@ func TestTruncatedBufferedExchangeRecordsNoSuccess(t *testing.T) {
 		t.Fatalf("the truncation is not counted:\n%s", prom.String())
 	}
 
-	// Terminal evidence classes: a recognized marker means NOT interrupted.
-	terminated := &BufferedSSE{RawBytes: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n"), HasContent: true}
-	if terminated.Interrupted() {
-		t.Fatal("a [DONE]-terminated buffer is not interrupted")
-	}
+	// Terminal evidence truth table (round-2): the accumulator's parsed
+	// FinishReason (null-skipped), the SSE terminal lines in both [DONE]
+	// spellings, message_stop, and the Responses terminals mark
+	// termination; a cut — with or without extractable content, including
+	// canonical finish_reason:null-carrying chunks — with no terminal
+	// evidence is Interrupted.
+	terminatedDONE := &BufferedSSE{RawBytes: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n"), HasContent: true}
+	terminatedCompact := &BufferedSSE{RawBytes: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata:[DONE]\n\n"), HasContent: true}
+	terminatedStop := &BufferedSSE{RawBytes: []byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"), FinishReason: "stop", HasContent: true}
 	anthropic := &BufferedSSE{RawBytes: []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), HasContent: true}
-	if anthropic.Interrupted() {
-		t.Fatal("a message_stop-terminated buffer is not interrupted")
-	}
-	gemini := &BufferedSSE{RawBytes: []byte("data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"), HasContent: true}
-	if gemini.Interrupted() {
-		t.Fatal("a finishReason-terminated buffer is not interrupted")
-	}
-	if !truncated.Interrupted() {
-		t.Fatal("a content-then-cut buffer is interrupted")
-	}
-	empty := &BufferedSSE{EmptyResponse: true}
-	if empty.Interrupted() {
-		t.Fatal("an empty buffer classifies on its own path")
+	responses := &BufferedSSE{RawBytes: []byte("data: {\"type\":\"response.completed\"}\n\n"), HasContent: true}
+	evidenceFreeCut := &BufferedSSE{RawBytes: []byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")}
+	for _, tc := range []struct {
+		name string
+		buf  *BufferedSSE
+		want bool
+	}{
+		{"DONE-terminated", terminatedDONE, false},
+		{"compact-DONE-terminated", terminatedCompact, false},
+		{"finish_reason-stop-terminated", terminatedStop, false},
+		{"message_stop-terminated", anthropic, false},
+		{"response.completed-terminated", responses, false},
+		{"canonical-null-carrying-cut", truncated, true},
+		{"evidence-free-cut", evidenceFreeCut, true},
+		{"empty-classifies-own-path", &BufferedSSE{EmptyResponse: true}, false},
+	} {
+		if got := tc.buf.Interrupted(); got != tc.want {
+			t.Fatalf("%s: Interrupted = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

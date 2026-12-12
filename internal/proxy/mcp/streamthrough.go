@@ -436,7 +436,7 @@ func HandleStreamThrough(h Host, ctx context.Context, action UpstreamAction, tar
 	// (a charged failure must never be wiped by a success record; blocked
 	// and empty are frames==0-only, and an MCP-first spliced round is
 	// served with zero forwarded frames by design).
-	if bodyReadAt := time.Now(); tap.err == nil && !buf.StreamError && !buf.ExfilBlocked && !buf.CanaryBlocked && !buf.EmptyResponse && !buf.Interrupted() {
+	if bodyReadAt := time.Now(); tap.err == nil && buf.servedOutcomeEligible() {
 		h.RecordBufferedOutcome(gw, target, agentName, action.DispatchAt, bodyReadAt, cooldownDuration)
 	}
 	return buf, nil
