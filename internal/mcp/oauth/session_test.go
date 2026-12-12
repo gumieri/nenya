@@ -54,6 +54,10 @@ type testAuthServer struct {
 	// tokenBodies so code exchanges don't blur the single-flight counts).
 	refreshMode  string
 	refreshCalls int
+	// onInvalidGrant fires inside the invalid_grant branch (the
+	// stale-generation clobber pin uses it to land a sibling's fresh
+	// grant deterministically mid-round-trip).
+	onInvalidGrant func()
 }
 
 func newTestAuthServer(t *testing.T) *testAuthServer {
@@ -144,6 +148,9 @@ func (a *testAuthServer) handle(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch mode {
 			case "invalid_grant":
+				if a.onInvalidGrant != nil {
+					a.onInvalidGrant()
+				}
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"grant revoked"}`))
 			case "server_error":
@@ -451,8 +458,9 @@ func TestAuthorizeSingleFlightPerServer(t *testing.T) {
 // seedStore builds a session whose sealed store ALREADY carries tokens
 // for the fixture server (the refresh pins' starting state): the fast
 // path serves them without any grant, exactly as a post-2a boot with a
-// warm store does.
-func seedStore(t *testing.T, as *testAuthServer, tokens StoredTokens) *Session {
+// warm store does. The store is returned for pins that need to share
+// the path across sessions (restart / stale-generation pins).
+func seedStore(t *testing.T, as *testAuthServer, tokens StoredTokens) (*Session, *SealedTokenStore) {
 	t.Helper()
 	t.Setenv("NENYA_TEST_SEAL_KEY", strings.Repeat("s", 32))
 	key, err := ResolveSealKey(context.Background(), "env:NENYA_TEST_SEAL_KEY")
@@ -484,7 +492,7 @@ func seedStore(t *testing.T, as *testAuthServer, tokens StoredTokens) *Session {
 	if err := sess.EnsureAuthorized(context.Background()); err != nil {
 		t.Fatalf("seed EnsureAuthorized: %v", err)
 	}
-	return sess
+	return sess, store
 }
 
 // TestRefreshSingleFlightServesStale pins 409's coordination contract:
@@ -496,7 +504,7 @@ func seedStore(t *testing.T, as *testAuthServer, tokens StoredTokens) *Session {
 // shape is for the first grant only).
 func TestRefreshSingleFlightServesStale(t *testing.T) {
 	as := newTestAuthServer(t)
-	sess := seedStore(t, as, StoredTokens{AccessToken: "at-stale-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	sess, _ := seedStore(t, as, StoredTokens{AccessToken: "at-stale-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
 	if b, ok := sess.Bearer(); !ok || b != "at-stale-1" {
 		t.Fatalf("seeded bearer: %q ok=%v", b, ok)
 	}
@@ -536,7 +544,7 @@ func TestRefreshInvalidGrantFences(t *testing.T) {
 	as.mu.Lock()
 	as.refreshMode = "invalid_grant"
 	as.mu.Unlock()
-	sess := seedStore(t, as, StoredTokens{AccessToken: "at-still-valid", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	sess, _ := seedStore(t, as, StoredTokens{AccessToken: "at-still-valid", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
 	if err := sess.Refresh(context.Background()); !errors.Is(err, ErrGrantFenced) {
 		t.Fatalf("invalid_grant must fence with ErrGrantFenced, got %v", err)
 	}
@@ -565,7 +573,7 @@ func TestRefreshTransientFailureKeepsCredential(t *testing.T) {
 	as.mu.Lock()
 	as.refreshMode = "server_error"
 	as.mu.Unlock()
-	sess := seedStore(t, as, StoredTokens{AccessToken: "at-keep-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	sess, _ := seedStore(t, as, StoredTokens{AccessToken: "at-keep-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
 	if err := sess.Refresh(context.Background()); err == nil || errors.Is(err, ErrGrantFenced) {
 		t.Fatalf("a transient refresh failure must not fence, got %v", err)
 	}
@@ -580,6 +588,85 @@ func TestRefreshTransientFailureKeepsCredential(t *testing.T) {
 	}
 	if b, ok := sess.Bearer(); !ok || b != "at-rotated-789" {
 		t.Fatalf("post-retry bearer: %q ok=%v", b, ok)
+	}
+}
+
+// TestFencePersistsAcrossRestart pins review-round-1 finding 2: the
+// persisted fence (an access-token-only store record) must RE-CLASSIFY
+// as the fence after a restart — a fresh session over the same store
+// refuses Refresh with ErrGrantFenced and ZERO endpoint calls, so the
+// gateway surfaces needs_auth instead of a doomed cooldown cycle.
+func TestFencePersistsAcrossRestart(t *testing.T) {
+	as := newTestAuthServer(t)
+	as.mu.Lock()
+	as.refreshMode = "invalid_grant"
+	as.mu.Unlock()
+	sessA, store := seedStore(t, as, StoredTokens{AccessToken: "at-gen-1", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	if err := sessA.Refresh(context.Background()); !errors.Is(err, ErrGrantFenced) {
+		t.Fatalf("gen-1 fence: %v", err)
+	}
+	// A fresh session (the restarted process) adopts the access-only
+	// record through the fast path. The store is interned by path, so
+	// the same instance serves generation 2 — no re-opening.
+	sessB, err := NewSession(SessionConfig{
+		ServerURL:      as.ts.URL + "/mcp",
+		RedirectURI:    "http://127.0.0.1:0/callback",
+		Store:          store,
+		HTTPClient:     as.ts.Client(),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnAuthorizeURL: func(string) {},
+	})
+	if err != nil {
+		t.Fatalf("gen-2 session: %v", err)
+	}
+	if err := sessB.EnsureAuthorized(context.Background()); err != nil {
+		t.Fatalf("gen-2 fast path: %v", err)
+	}
+	if err := sessB.Refresh(context.Background()); !errors.Is(err, ErrGrantFenced) {
+		t.Fatalf("the persisted fence must re-classify after restart, got %v", err)
+	}
+	as.mu.Lock()
+	calls := as.refreshCalls
+	as.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("gen-2 must refuse without a round-trip (gen-1 spent the one call), got %d", calls)
+	}
+}
+
+// TestStaleGenerationCannotClobberFreshGrant pins review-round-1
+// finding 3: a draining generation whose refresh lands invalid_grant
+// AFTER a sibling stored a fresh grant must NOT fence-and-persist over
+// it — the store keeps the fresh grant, and the stale rejection stays
+// unclassified (the fresh grant is authoritative).
+func TestStaleGenerationCannotClobberFreshGrant(t *testing.T) {
+	as := newTestAuthServer(t)
+	sess, store := seedStore(t, as, StoredTokens{AccessToken: "at-old", RefreshToken: "rt-pin-456", ClientID: "dyn-client-id"})
+	as.mu.Lock()
+	as.refreshMode = "invalid_grant"
+	as.onInvalidGrant = func() {
+		// The sibling generation's fresh consent lands while this
+		// refresh round-trip is in flight (deterministic: the stub's
+		// token handler runs it before returning the rejection).
+		_ = store.Save(as.ts.URL+"/mcp", StoredTokens{
+			AccessToken:  "at-fresh",
+			RefreshToken: "rt-fresh-345",
+			ClientID:     "dyn-client-id",
+		})
+	}
+	as.mu.Unlock()
+	err := sess.Refresh(context.Background())
+	if errors.Is(err, ErrGrantFenced) {
+		t.Fatal("a superseded stale grant must NOT latch the fence")
+	}
+	if err == nil {
+		t.Fatal("the stale refresh must still fail")
+	}
+	tok, lerr := store.Load(as.ts.URL + "/mcp")
+	if lerr != nil {
+		t.Fatalf("store: %v", lerr)
+	}
+	if tok.RefreshToken != "rt-fresh-345" || tok.AccessToken != "at-fresh" {
+		t.Fatalf("the fresh grant must survive the stale generation: %+v", tok)
 	}
 }
 

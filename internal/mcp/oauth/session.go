@@ -186,13 +186,17 @@ func (s *Session) EnsureAuthorized(ctx context.Context) error {
 // process-wide grant registry and the interned token store key on.
 func (s *Session) ServerURL() string { return s.cfg.ServerURL }
 
-// ErrGrantFenced reports that the refresh grant was DEFINITIVELY
-// revoked by the authorization server (RFC 6749 §5.2 invalid_grant):
-// the refresh token was cleared so it is never re-posted (no loop),
-// while a still-valid access token keeps serving until its natural
-// 401. A fresh Authorize clears the fence; the wiring surfaces the
-// fenced state as needs_auth (part 2b) instead of retrying.
-var ErrGrantFenced = errors.New("oauth: refresh grant fenced (invalid_grant)")
+// ErrGrantFenced reports that the session holds NO usable refresh
+// grant: a refresh grant DEFINITIVELY revoked by the authorization
+// server (RFC 6749 §5.2 invalid_grant — the refresh token was cleared
+// so it is never re-posted, while a still-valid access token keeps
+// serving until its natural 401), or an access-token-only session
+// (the persisted fence re-encountered after a restart, or a grant that
+// never carried a refresh token). In both cases re-authorization is
+// the only recovery: Refresh refuses without a round-trip, the wiring
+// surfaces needs_auth (part 2b) instead of retrying, and a fresh
+// Authorize clears the fence.
+var ErrGrantFenced = errors.New("oauth: no usable refresh grant (fenced or never issued)")
 
 // refreshMargin is how close to expiry the opportunistic
 // refresh-before-expiry (RefreshIfDue) kicks in; Bearer itself never
@@ -235,7 +239,13 @@ func (s *Session) Refresh(ctx context.Context) error {
 		return s.lastRefreshErr
 	}
 	if refresh == "" {
-		return fmt.Errorf("refreshing tokens: the session holds no refresh token")
+		// An access-token-only session (the persisted fence
+		// re-encountered after a restart, or a grant that never
+		// carried a refresh token) cannot refresh: re-authorization
+		// is required. Classified as the fence so the gateway surfaces
+		// needs_auth instead of a doomed cooldown cycle (review round
+		// 1, finding 2) — refused before any network I/O.
+		return fmt.Errorf("%w: the session holds no refresh token", ErrGrantFenced)
 	}
 	if clientID == "" {
 		clientID = s.cfg.ClientID
@@ -250,19 +260,12 @@ func (s *Session) Refresh(ctx context.Context) error {
 	if err != nil {
 		var rejected *TokenRejectedError
 		if errors.As(err, &rejected) && rejected.Code == "invalid_grant" {
-			// Dead-grant fencing: the refresh token is dead — clear it
-			// (never re-posted) while KEEPING the still-valid access
-			// token, mark fenced, persist both facts.
-			s.mu.Lock()
-			if s.tokens != nil {
-				s.tokens.RefreshToken = ""
+			if ferr := s.fenceStaleGrant(refresh, err); ferr != nil {
+				return ferr
 			}
-			s.fenced = true
-			s.mu.Unlock()
-			err = fmt.Errorf("%w: %v", ErrGrantFenced, err)
-			s.lastRefresh, s.lastRefreshErr = time.Now(), err
-			_ = s.persistTokens()
-			return err
+			// Superseded by a sibling's fresh grant (see
+			// fenceStaleGrant): the stale rejection surfaces
+			// transient-classified below.
 		}
 		err = fmt.Errorf("refreshing tokens: %w", err)
 		s.lastRefresh, s.lastRefreshErr = time.Now(), err
@@ -278,13 +281,55 @@ func (s *Session) Refresh(ctx context.Context) error {
 	merged.ClientID = clientID
 	s.tokens = &merged
 	s.mu.Unlock()
-	if err := s.persistTokens(); err != nil {
-		err = fmt.Errorf("refreshing tokens: %w", err)
-		s.lastRefresh, s.lastRefreshErr = time.Now(), err
-		return err
+	if s.storeRefreshUnchanged(refresh) {
+		if err := s.persistTokens(); err != nil {
+			err = fmt.Errorf("refreshing tokens: %w", err)
+			s.lastRefresh, s.lastRefreshErr = time.Now(), err
+			return err
+		}
 	}
+	// else: a sibling landed a fresher grant mid-flight — keep this
+	// rotation in-memory for THIS generation but do not clobber the
+	// store (the same stale-persist hazard as the fence path).
 	s.lastRefresh, s.lastRefreshErr = time.Now(), nil
 	return nil
+}
+
+// storeRefreshUnchanged reports whether the sealed store still holds
+// the refresh token THIS attempt posted — i.e. no sibling generation
+// landed a fresher grant while the round-trip was in flight (review
+// round 1, finding 3). A missing or unreadable store counts as
+// unchanged (nothing known to clobber).
+func (s *Session) storeRefreshUnchanged(posted string) bool {
+	tok, err := s.cfg.Store.Load(s.cfg.ServerURL)
+	if err != nil {
+		return true
+	}
+	return tok.RefreshToken == posted || tok.RefreshToken == ""
+}
+
+// fenceStaleGrant latches the fence for THIS session's dead grant and
+// persists the cleared refresh token — unless a sibling generation
+// landed a fresher grant while the round-trip ran (the store-unchanged
+// guard, review round 1, finding 3): then the fresh grant is
+// authoritative and NEITHER the store is clobbered NOR the fence
+// latched. Returns the classified fence error, or nil when superseded
+// (the caller surfaces the stale rejection transient-classified; the
+// draining generation dies with its stale in-memory tokens).
+func (s *Session) fenceStaleGrant(posted string, cause error) error {
+	if !s.storeRefreshUnchanged(posted) {
+		return nil
+	}
+	s.mu.Lock()
+	if s.tokens != nil {
+		s.tokens.RefreshToken = ""
+	}
+	s.fenced = true
+	s.mu.Unlock()
+	err := fmt.Errorf("%w: %w", ErrGrantFenced, cause)
+	s.lastRefresh, s.lastRefreshErr = time.Now(), err
+	_ = s.persistTokens()
+	return err
 }
 
 // persistTokens writes the in-memory tokens through to the sealed store

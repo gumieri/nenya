@@ -351,7 +351,11 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 		// expired the session. Recover single-flight, then replay the
 		// call exactly once — on the transport current after recovery.
 		if recErr := c.Recover(ctx); recErr != nil {
-			return nil, fmt.Errorf("tools/call %s failed: %w (recovery failed: %v)", name, err, recErr)
+			// %w on recErr: the recovery error carries the fence
+			// classification when the refresh inside recovery was
+			// refused — burying it under %v delayed the needs_auth
+			// flip by one failed call (review round 1, finding 1).
+			return nil, fmt.Errorf("tools/call %s failed: %w (recovery failed: %w)", name, err, recErr)
 		}
 		resp, err = c.currentTransport().SendRequest(ctx, "tools/call", params)
 		if err != nil {

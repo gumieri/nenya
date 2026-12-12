@@ -319,3 +319,48 @@ func TestClientBearerHookKicksRefreshIfDue(t *testing.T) {
 		t.Fatalf("the rotation must single-flight, got %d calls", got)
 	}
 }
+
+// TestFencedRecoveryClassifiesOnFirstCall pins review-round-1 finding
+// 1: a mid-session 401 whose recovery hits the FENCE must carry the
+// fence classification on the FIRST failed call (the recovery error
+// wraps with %w, never %v) — the gateway's needs_auth flip must not
+// wait for a second call.
+func TestFencedRecoveryClassifiesOnFirstCall(t *testing.T) {
+	as := newStubRefreshAuthServer(t)
+	mock := newMockMCPServer(t)
+	mock.RequireBearer("Bearer at-stale-000") // the stale bearer connects the session
+
+	session := seededRefreshSession(t, as, time.Hour) // far from expiry — no opportunistic kick mid-setup
+	client := NewClient(ClientConfig{
+		Name:   "pin",
+		URL:    mock.server.URL + "/sse",
+		Logger: newTestLogger(),
+		OAuth:  session,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Initialize(context.Background()); err != nil {
+		t.Fatalf("setup Initialize: %v", err)
+	}
+	// Populate the catalog (CallTool's known-tool check reads it).
+	if _, err := client.RefreshTools(context.Background()); err != nil {
+		t.Fatalf("setup RefreshTools: %v", err)
+	}
+
+	// The authorization server revokes the stale token mid-session and
+	// fences the refresh grant.
+	as.mu.Lock()
+	as.mode = "invalid_grant"
+	as.mu.Unlock()
+	mock.RequireBearer("Bearer at-rotated-789")
+
+	_, err := client.CallTool(context.Background(), "test_tool", map[string]any{"query": "ping"})
+	if err == nil {
+		t.Fatal("the revoked session must fail the call")
+	}
+	if !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("the rejection must classify, got %v", err)
+	}
+	if !errors.Is(err, oauth.ErrGrantFenced) {
+		t.Fatalf("the recovery's fence must classify ON THE FIRST CALL, got %v", err)
+	}
+}
