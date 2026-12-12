@@ -1384,3 +1384,75 @@ func TestValidateStreamKeepaliveIntervalSeconds(t *testing.T) {
 		t.Errorf("overflow-scale keepalive interval should be invalid, got: %v", errs)
 	}
 }
+
+// TestValidateProviderKeyExchange pins the exchanged-credential config
+// validation (issue d2e00e40): an exchange entry must reference an existing
+// provider key or carry an explicit env:/file: subject, the token endpoint
+// must be https, and the pre-rotation window must be sane.
+func TestValidateProviderKeyExchange(t *testing.T) {
+	valid := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "file:/tmp/subject"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token"},
+		},
+	}
+	if errs := validateProviderKeyExchange(valid); len(errs) != 0 {
+		t.Errorf("valid exchange config rejected: %v", errs)
+	}
+	explicitSubject := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "env:STS_SUBJECT"},
+		},
+	}
+	if errs := validateProviderKeyExchange(explicitSubject); len(errs) != 0 {
+		t.Errorf("exchange with explicit env subject rejected: %v", errs)
+	}
+	httpInsecure := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "k"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "http://sts.example.com/token"},
+		},
+	}
+	errs := validateProviderKeyExchange(httpInsecure)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "https") {
+		t.Errorf("http token endpoint must be rejected with an https message, got: %v", errs)
+	}
+	noKey := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"orphan": {TokenEndpoint: "https://sts.example.com/token"},
+		},
+	}
+	errs = validateProviderKeyExchange(noKey)
+	if len(errs) == 0 {
+		t.Errorf("exchange entry without a provider_keys entry or explicit subject must be rejected, got: %v", errs)
+	}
+	inlineSubject := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "inline-literal-not-a-ref"},
+		},
+	}
+	errs = validateProviderKeyExchange(inlineSubject)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "env:") {
+		t.Errorf("an inline (non-ref) subject must be rejected with an env:/file: message, got: %v", errs)
+	}
+	badRotation := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "k"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", PreRotationSeconds: -5},
+		},
+	}
+	errs = validateProviderKeyExchange(badRotation)
+	if len(errs) == 0 {
+		t.Errorf("negative pre-rotation must be rejected, got: %v", errs)
+	}
+	hugeRotation := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "k"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", PreRotationSeconds: 3601},
+		},
+	}
+	errs = validateProviderKeyExchange(hugeRotation)
+	if len(errs) == 0 {
+		t.Errorf("pre-rotation above the 3600 cap must be rejected, got: %v", errs)
+	}
+}

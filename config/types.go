@@ -2048,10 +2048,43 @@ func (g *GovernanceConfig) StreamContinuationSameModelOnly() bool {
 
 // SecretsConfig holds sensitive credentials loaded from systemd credential
 // files or /run/secrets/nenya. Not serialized in the main config file.
+// ProviderKeyExchangeConfig describes how a provider key is obtained by
+// RFC-8693 token exchange instead of being used directly (issue d2e00e40).
+// The key's provider_keys entry holds the SUBJECT credential (also
+// env:/file: resolvable per NENYA-166); the injected value is always the
+// exchanged, short-lived token.
+type ProviderKeyExchangeConfig struct {
+	// TokenEndpoint is the RFC-8693 token endpoint (https enforced).
+	TokenEndpoint string `json:"token_endpoint"`
+	// Subject overrides the subject credential source; empty means the
+	// key's own provider_keys entry (env:/file: resolvable per NENYA-166).
+	Subject string `json:"subject,omitempty"`
+	// GrantType defaults to urn:ietf:params:oauth:grant-type:token-exchange.
+	GrantType string `json:"grant_type,omitempty"`
+	// Scopes is a space-separated scope list for the exchanged token.
+	Scopes string `json:"scopes,omitempty"`
+	// Audience is the RFC-8693 audience/resource parameter.
+	Audience string `json:"audience,omitempty"`
+	// RequestedTokenType is the RFC-8693 requested_token_type (defaults to
+	// urn:ietf:params:oauth:token-type:access_token).
+	RequestedTokenType string `json:"requested_token_type,omitempty"`
+	// PreRotationSeconds is how long before expiry the refresh exchange
+	// fires (the pre-rotation window, agent-router #2886). Default 60;
+	// capped at 3600 by validation.
+	PreRotationSeconds int `json:"pre_rotation_seconds,omitempty"`
+}
+
 type SecretsConfig struct {
 	ClientToken  string            `json:"client_token,omitempty"`
 	ProviderKeys map[string]string `json:"provider_keys,omitempty"`
-	ApiKeys      map[string]ApiKey `json:"api_keys,omitempty"`
+	// ProviderKeyExchange configures exchanged/short-lived credentials
+	// (issue d2e00e40): a name present in BOTH ProviderKeys and here is
+	// exchanged at the token endpoint — the provider_keys entry is the
+	// SUBJECT credential (never injected), the exchanged short-lived
+	// token is what the gateway injects. Refresh runs on a pre-rotation
+	// timer owned by the exchange registry, carried across reloads.
+	ProviderKeyExchange map[string]ProviderKeyExchangeConfig `json:"provider_key_exchange,omitempty"`
+	ApiKeys             map[string]ApiKey                    `json:"api_keys,omitempty"`
 	// SecretValues is the literal-value redaction list (NENYA-350 /
 	// Module B Phase 040): values declared here are redacted VERBATIM
 	// from every redacted surface (request content, tool-call arguments,

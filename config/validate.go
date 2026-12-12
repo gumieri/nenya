@@ -59,6 +59,9 @@ func ValidateConfigurationWithPing(ctx context.Context, cfg *Config, secrets *Se
 
 	errors := collectValidationErrors(ctx, cfg, providers, pingProviders, logger)
 	errors = append(errors, validateKeyLimits(cfg, secrets)...)
+	// Issue d2e00e40: exchanged-credential config is validated here so that
+	// -validate and the SIGHUP reload reject an unsafe exchange document.
+	errors = append(errors, validateProviderKeyExchange(secrets)...)
 	// NENYA-196: identity-referencing configuration is checked here so that
 	// -validate and the SIGHUP reload reject an unsafe document; boot runs the
 	// same checks via ValidateConfigReferences.
@@ -1903,6 +1906,35 @@ func validateAgentSlowCallThresholds(agents map[string]AgentConfig) []string {
 			agent.SlowCallThresholdSeconds,
 			fmt.Sprintf("agents[%q].slow_call_threshold_seconds", name),
 		)...)
+	}
+	return errs
+}
+
+// validateProviderKeyExchange pins the exchanged-credential config (issue
+// d2e00e40): an exchange entry must reference an existing provider key (or
+// carry an explicit env:/file: subject), the token endpoint must be https,
+// and the pre-rotation window must be sane.
+func validateProviderKeyExchange(secrets *SecretsConfig) []string {
+	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	var errs []string
+	for name, xc := range secrets.ProviderKeyExchange {
+		if _, hasKey := secrets.ProviderKeys[name]; !hasKey && xc.Subject == "" {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: no provider_keys entry and no explicit subject — the subject credential source is unknown", name))
+		}
+		if xc.Subject != "" && !IsSecretReference(xc.Subject) {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: subject must be an env:/file: reference (NENYA-166), got an inline value", name))
+		}
+		if !strings.HasPrefix(xc.TokenEndpoint, "https://") {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: token_endpoint must be https (got %q)", name, xc.TokenEndpoint))
+		}
+		if xc.PreRotationSeconds < 0 {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: pre_rotation_seconds must be non-negative, got %d", name, xc.PreRotationSeconds))
+		}
+		if xc.PreRotationSeconds > 3600 {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: pre_rotation_seconds exceeds the 3600 cap — refresh would fire over an hour early", name))
+		}
 	}
 	return errs
 }
