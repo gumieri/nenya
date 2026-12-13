@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	mcpproxy "github.com/nenya/internal/proxy/mcp"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/auth"
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/pipeline"
@@ -769,5 +771,65 @@ func TestGluedToolCallStreamFailsClosedAndFailsOver(t *testing.T) {
 	detail := gw.AgentState.CBDetailedSnapshot()
 	if got := getFailureCountFromSnapshot(detail, target.CoolKey); got != 1 {
 		t.Fatalf("the glued attempt must charge exactly once, got %d", got)
+	}
+}
+
+// TestCountTokensEndpointServesGatewayComposition pins 6e4343be: POST
+// /v1/messages/count_tokens and the chat-shape variant serve the NENYA-157
+// composition behind auth — the estimate equals CountRequestTokens on the
+// parsed body and is monotone in message length; user-role keys are
+// authorized by the default family, read-only keys denied by method.
+// Pre-fix both routes 404 (behavioral RED).
+func TestCountTokensEndpointServesGatewayComposition(t *testing.T) {
+	p := newErrorTerminalProxy(t, "http://127.0.0.1:1", 1)
+	gw := p.Gateway()
+
+	count := func(path, body string) int {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s must serve behind auth (pre-fix 404), got %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			InputTokens int `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v — body %s", err, rec.Body.String())
+		}
+		return out.InputTokens
+	}
+
+	short := `{"model":"test-model","messages":[{"role":"user","content":"hello"}],"max_tokens":16}`
+	long := `{"model":"test-model","messages":[{"role":"user","content":"hello world this message is deliberately much longer so the composed estimate must grow"}],"max_tokens":16}`
+
+	got := count("/v1/messages/count_tokens", short)
+	if got == 0 {
+		t.Fatal("the composition must count the message")
+	}
+	want := gw.CountRequestTokens(map[string]interface{}{
+		"model":      "test-model",
+		"messages":   []interface{}{map[string]interface{}{"role": "user", "content": "hello"}},
+		"max_tokens": 16,
+	})
+	if got != want {
+		t.Fatalf("estimate must equal the gateway composition: got %d want %d", got, want)
+	}
+	if grew := count("/v1/messages/count_tokens", long); grew <= got {
+		t.Fatalf("the estimate must be monotone in message length: short=%d long=%d", got, grew)
+	}
+	if chat := count("/v1/chat/completions/count_tokens", short); chat != got {
+		t.Fatalf("the chat-shape variant must serve the same composition: got %d want %d", chat, got)
+	}
+
+	// RBAC: the user key (used above) passes by the default family; a
+	// read-only key is denied for POST.
+	if !auth.AuthorizeEndpoint(&config.ApiKey{Name: "u", Roles: []string{"user"}, Enabled: true}, http.MethodPost, "/v1/messages/count_tokens") {
+		t.Fatal("user-role keys must reach count_tokens (the user-endpoint family)")
+	}
+	if auth.AuthorizeEndpoint(&config.ApiKey{Name: "ro", Roles: []string{"read-only"}, Enabled: true}, http.MethodPost, "/v1/messages/count_tokens") {
+		t.Fatal("read-only keys must be denied for POST count_tokens")
 	}
 }

@@ -180,6 +180,8 @@ func (p *Proxy) resolveRoute(path string) routeHandler {
 		{false, "/v1/models", p.chainModels},
 		{false, "/v1/chat/completions", p.chainChat},
 		{false, "/v1/messages", p.chainChat},
+		{false, "/v1/messages/count_tokens", p.chainCountTokens},
+		{false, "/v1/chat/completions/count_tokens", p.chainChatCountTokens},
 		{false, "/v1/systemone", p.chainSystemOne},
 		{false, "/v1/embeddings", p.chainEmbeddings},
 		{true, "/v1/responses", p.chainResponses},
@@ -298,6 +300,44 @@ func (p *Proxy) chainChat(gw *gateway.NenyaGateway, w http.ResponseWriter, r *ht
 	p.chainEndpoint(http.MethodPost, "/v1/chat/completions", true, func(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) {
 		p.handleChatCompletions(gw, w, r, apiKey)
 	})(gw, w, r)
+}
+
+func (p *Proxy) chainCountTokens(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) {
+	p.chainEndpoint(http.MethodPost, "/v1/messages/count_tokens", true, func(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) {
+		infra.ObserveHTTPFunc(gw.Metrics, p.handleCountTokens(gw))(w, r)
+	})(gw, w, r)
+}
+
+func (p *Proxy) chainChatCountTokens(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) {
+	p.chainEndpoint(http.MethodPost, "/v1/chat/completions/count_tokens", true, func(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) {
+		infra.ObserveHTTPFunc(gw.Metrics, p.handleCountTokens(gw))(w, r)
+	})(gw, w, r)
+}
+
+// handleCountTokens serves POST /v1/messages/count_tokens and POST
+// /v1/chat/completions/count_tokens (6e4343be): the gateway-consistent
+// NENYA-157 composition — message text, tool/response_format declarations,
+// image pixel-area tokens, 4-token framing — instead of a provider
+// round-trip. The body is counted as-received (shape-agnostic: the
+// composition reads messages/tools/images from either wire shape), and the
+// estimate is gateway-consistent by construction (NENYA-135 calibrates this
+// same composed measure per model).
+func (p *Proxy) handleCountTokens(gw *gateway.NenyaGateway) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gw.Config.Server.MaxBodyBytes))
+		if err != nil {
+			writeStructuredError(w, http.StatusRequestEntityTooLarge, infra.ErrorKindPayloadTooLarge, "count_tokens body too large")
+			return
+		}
+		var payload map[string]interface{}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			gw.Logger.Warn("count_tokens: failed to parse JSON body", "err", err)
+			writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body must be a JSON object")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int{"input_tokens": gw.CountRequestTokens(payload)})
+	}
 }
 
 func (p *Proxy) chainEmbeddings(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) {

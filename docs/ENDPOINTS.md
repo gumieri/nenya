@@ -133,6 +133,26 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://localhost:8080/v1/messages
 ```
 
+### Token Counting (6e4343be)
+
+```
+POST /v1/messages/count_tokens
+POST /v1/chat/completions/count_tokens
+```
+
+Gateway-consistent token estimation for Claude Code-class clients (no provider round-trip): the response is `{"input_tokens": N}` where `N` is the NENYA-157 composition the pipeline itself budgets with — message text (cl100k BPE), 4 tokens of framing per message, serialized tool/`response_format` declarations (+8 framing each), and each image by pixel area. The body is counted as-received (shape-agnostic: the composition reads `messages`/`tools`/images from either wire shape), so estimates are gateway-consistent by construction (NENYA-135 calibrates this same composed measure per model). No upstream call, no cache interaction, no engine call.
+
+**Roles:** `user`/`admin` (the user-endpoint family; `read-only` is denied by method). Malformed JSON → `400` `invalid_request`; over-cap body → `413` `payload_too_large`.
+
+**Example:**
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-3-5-sonnet-20241022","max_tokens":16,"messages":[{"role":"user","content":"Hello"}]}' \
+  http://localhost:8080/v1/messages/count_tokens
+# → {"input_tokens": 12}
+```
+
 ### Files
 
 ```
