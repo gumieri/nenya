@@ -67,8 +67,20 @@ func TestReloadConfigSkipsPolicyIdenticalReload(t *testing.T) {
 	}
 	var prom bytes.Buffer
 	gw.Metrics.WritePrometheus(&prom)
-	if !strings.Contains(prom.String(), "nenya_reload_skipped_total") {
-		t.Fatalf("the policy-identical reload must record the skip; metrics: %s", prom.String())
+	// Sample-line prefix only (8c5722d1 round-2 MINOR-1): the series'
+	// HELP/TYPE lines are serialized unconditionally, so Contains on the
+	// bare name cannot fail — the pin must distinguish RecordReloadSkipped
+	// actually firing from a reload failing BEFORE the skip (the same
+	// HELP/TYPE-immune idiom as the responses-format pin).
+	skipped := false
+	for _, line := range strings.Split(prom.String(), "\n") {
+		if strings.HasPrefix(line, "nenya_reload_skipped_total{") {
+			skipped = true
+			break
+		}
+	}
+	if !skipped {
+		t.Fatal("the policy-identical reload must record nenya_reload_skipped_total; the counter never fired")
 	}
 
 	// A changed policy reloads for real: rewriting the config changes the
