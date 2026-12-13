@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -997,6 +998,35 @@ func TestIdempotencyBindingCoversInjectedUsage(t *testing.T) {
 	key2, ok2 := idempotencyKeyForBody(h, body)
 	if !ok1 || !ok2 || key1 == "" || key1 != key2 {
 		t.Fatalf("identical dispatched bodies must bind one key: %q/%v vs %q/%v", key1, ok1, key2, ok2)
+	}
+}
+
+// TestResponsesFormatTargetSkipsUsageInjection pins round-1 MINOR-2: the
+// injection gate must exclude the openai-responses wire format — the
+// Responses API carries usage natively in response.completed, and the
+// conversion DROP-REPORTS injected stream_options as chat-only noise
+// (nenya_unsendable_content_total + a per-request Warn) on every streaming
+// dispatch to such a target. Behavioral RED pre-fix: the gateway reported
+// its own injected field as unsendable.
+func TestResponsesFormatTargetSkipsUsageInjection(t *testing.T) {
+	up, _, _ := usageGatedSSEUpstream(t)
+	p, gw := budgetChainProxy(t, []config.ProviderConfig{{URL: up.URL, AuthStyle: "none"}}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	meta := &discovery.ModelMetadata{}
+	meta.SupportsStreamOptions = true
+	catalog := discovery.NewModelCatalog()
+	catalog.Add(discovery.DiscoveredModel{ID: "test-model", Provider: "p1", Format: "openai-responses", Metadata: meta})
+	gw.ModelCatalog = catalog
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, streamingChatRequest())
+	// The dispatch itself may fail on the synthetic upstream — the drop is
+	// recorded at transform time, before any bytes flow. Assert on SAMPLE
+	// lines only: the series' HELP/TYPE lines are serialized unconditionally.
+	var prom bytes.Buffer
+	gw.Metrics.WritePrometheus(&prom)
+	for _, line := range strings.Split(prom.String(), "\n") {
+		if strings.HasPrefix(line, "nenya_unsendable_content_total{") {
+			t.Fatalf("the gateway must not DropReport its own injection on a responses-format dispatch; sample: %s", line)
+		}
 	}
 }
 

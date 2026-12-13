@@ -632,6 +632,11 @@ func (cb *CircuitBreaker) RecordSuccessFreshAt(key string, dispatchedAt time.Tim
 		return false
 	}
 	cb.mu.Unlock()
+	// Decision-then-act: a transition landing between this unlock and
+	// RecordSuccess's re-lock counts the success against the newer state —
+	// acceptable (the dispatch completed while the state was current, and an
+	// Open circuit no-ops a success anyway); the window is microseconds
+	// against the unbounded streaming hole this guard closes.
 	cb.RecordSuccess(key)
 	return true
 }

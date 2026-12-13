@@ -53,7 +53,7 @@ func stripStreamOptions(deps TransformDeps, payload map[string]interface{}, mode
 // the strip above; non-streaming payloads and Anthropic/Gemini wire shapes
 // are untouched (their usage rides native fields).
 func injectStreamOptionsUsage(deps TransformDeps, payload map[string]interface{}, modelName, format string) {
-	if format == "anthropic" || format == "gemini" {
+	if format == "anthropic" || format == "gemini" || format == "openai-responses" {
 		return
 	}
 	if stream, ok := payload["stream"].(bool); !ok || !stream {

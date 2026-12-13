@@ -124,6 +124,8 @@ Client Request
   └─ GET /statsz
 ```
 
+**Streaming usage attribution (8c5722d1):** on streaming dispatches to stream_options-capable OpenAI-shape targets the gateway injects `stream_options.include_usage=true` — usage accounting (billing, statsz, TPM) never depends on client opt-in. OpenAI-shape clients therefore receive the standard terminal usage chunk (empty `choices` + `usage`) even when they did not ask; Anthropic-shape clients are unaffected (the converter consumes the frame), `openai-responses` targets carry usage natively (the injection gate excludes them), and incapable targets keep the strip.
+
 ## Interceptor Chain
 
 The interceptor chain (`internal/pipeline/interceptor.go`) implements the **Chain of Responsibility** pattern. Execution is deterministic by priority (lower numbers run first). Failure semantics are per-interceptor: token-saving interceptors fail open (log + continue), security interceptors fail closed (abort the request with a structured error), and enforcement decisions (`RejectError`) always abort regardless of strictness. The chain-level `SetStrictMode` remains as a global fail-closed override for any interceptor error.

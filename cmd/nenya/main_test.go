@@ -27,6 +27,61 @@ import (
 	"github.com/nenya/internal/version"
 )
 
+// TestReloadConfigSkipsPolicyIdenticalReload pins the reload skip end-to-end
+// (8c5722d1 item 5, round-1 NIT-1): a policy-identical reload — same dir,
+// same resolved credentials — must NOT swap the gateway and must record
+// nenya_reload_skipped_total; a changed policy must still rebuild. Coverage
+// leg, disclosed: the skip machinery landed in 6d83649 — this pin locks it,
+// exercising exactly the hash-convergence invariant (LoadFromDir's built-in
+// merge vs newGateway's add-when-absent merge hashing identical bytes).
+func TestReloadConfigSkipsPolicyIdenticalReload(t *testing.T) {
+	configDir := t.TempDir()
+	// Directory mode: config.json + secrets.json sit in the config root
+	// (config/loading.go:560 — <configRoot>/secrets.json, single file).
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"server": {"listen_addr": ":7071"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "secrets.json"), []byte(`{"client_token": "nk-loadtest-0123456789abc"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := configPaths{dir: configDir}
+	cfg, err := config.LoadFromDir(configDir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	secrets, err := config.LoadSecretsBounded(configDir, cfg.EffectiveSecretResolutionTimeout())
+	if err != nil {
+		t.Fatalf("secrets: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gw := gateway.New(context.Background(), *cfg, secrets, logger)
+	p := &proxy.Proxy{}
+	p.StoreGateway(gw)
+
+	// A policy-identical reload (same dir, same bytes) must skip the
+	// rebuild: the gateway pointer holds, the skip counter fires.
+	reloadConfig(context.Background(), p, paths, logger)
+	if p.Gateway() != gw {
+		t.Fatal("a policy-identical reload must not swap the gateway")
+	}
+	var prom bytes.Buffer
+	gw.Metrics.WritePrometheus(&prom)
+	if !strings.Contains(prom.String(), "nenya_reload_skipped_total") {
+		t.Fatalf("the policy-identical reload must record the skip; metrics: %s", prom.String())
+	}
+
+	// A changed policy reloads for real: rewriting the config changes the
+	// merged policy and the gateway swaps.
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"server": {"listen_addr": ":7072"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloadConfig(context.Background(), p, paths, logger)
+	if p.Gateway() == gw {
+		t.Fatal("a changed policy must rebuild the gateway")
+	}
+}
+
 func TestHandleVersion_JSON(t *testing.T) {
 	var buf bytes.Buffer
 	handled, err := handleVersion(&buf, []string{"version", "--json"})
