@@ -608,6 +608,34 @@ func (cb *CircuitBreaker) RecordSuccess(key string) {
 	}
 }
 
+// RecordSuccessFreshAt records a successful request whose dispatch happened
+// at dispatchedAt, ignoring it when a state transition has occurred since:
+// completion evidence from a stale in-flight dispatch predates the breaker's
+// current state and must neither count toward the HalfOpen success threshold
+// (it was never an admitted probe) nor touch an Open circuit (8c5722d1
+// item 4). A zero dispatchedAt (an unmeasured caller) records unguarded via
+// RecordSuccess — the fail-open precedent: an unmeasured call is neither
+// charged nor dropped on a bogus clock. Returns whether the success was
+// recorded (callers drive their own success telemetry off it).
+func (cb *CircuitBreaker) RecordSuccessFreshAt(key string, dispatchedAt time.Time) bool {
+	if dispatchedAt.IsZero() {
+		cb.RecordSuccess(key)
+		return true
+	}
+	cb.mu.Lock()
+	c := cb.circuits[key]
+	// c == nil is a circuit that never transitioned — nothing can be stale,
+	// so the success records (getOrCreate inside RecordSuccess). Only an
+	// EXISTING circuit whose lastChange postdates the dispatch is stale.
+	if c != nil && dispatchedAt.Before(c.lastChange) {
+		cb.mu.Unlock()
+		return false
+	}
+	cb.mu.Unlock()
+	cb.RecordSuccess(key)
+	return true
+}
+
 // RecordSuccessWithModel records a successful request and clears the model
 // lock and backoff. The key parameter is the circuit breaker key
 // (agent:provider:model) and model is used for lock/backoff tracking.

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/auth"
+	"github.com/nenya/internal/discovery"
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/mcp"
 	"github.com/nenya/internal/testutil"
@@ -889,6 +890,113 @@ func TestAttemptedFailoversHeaderSurvivesStreaming(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-Nenya-Failover-Reason"); got != "5xx" {
 		t.Fatalf("the streaming success must carry the failover reason, got %q", got)
+	}
+}
+
+// bodyCapture retains the last seen request body for wire assertions
+// (sync/atomic has no typed string atom).
+type bodyCapture struct {
+	mu   sync.Mutex
+	body string
+}
+
+func (b *bodyCapture) Store(s string) { b.mu.Lock(); b.body = s; b.mu.Unlock() }
+func (b *bodyCapture) Load() string   { b.mu.Lock(); defer b.mu.Unlock(); return b.body }
+
+// usageGatedSSEUpstream streams one content frame and, only when the
+// dispatched body carried stream_options.include_usage, the terminal usage
+// frame OpenAI-compatible upstreams emit solely on explicit request
+// (agent-router #2935: without the opt-in every output token costs 0). The
+// last request body is retained for wire assertions.
+func usageGatedSSEUpstream(t *testing.T) (*httptest.Server, *atomic.Bool, *bodyCapture) {
+	t.Helper()
+	sawUsage, lastBody := &atomic.Bool{}, &bodyCapture{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		lastBody.Store(string(body))
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		flusher.Flush()
+		if strings.Contains(lastBody.Load(), "\"include_usage\":true") {
+			sawUsage.Store(true)
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n")
+			flusher.Flush()
+		}
+	}))
+	t.Cleanup(up.Close)
+	return up, sawUsage, lastBody
+}
+
+// seedStreamOptionsCatalog seeds the dynamic catalog with the capability
+// signal for the given model id (cascade leg 1 — deterministic, no registry
+// or model-ID dependence).
+func seedStreamOptionsCatalog(gw *gateway.NenyaGateway, id, provider string, capable bool) {
+	meta := &discovery.ModelMetadata{}
+	meta.SupportsStreamOptions = capable
+	catalog := discovery.NewModelCatalog()
+	catalog.Add(discovery.DiscoveredModel{ID: id, Provider: provider, Metadata: meta})
+	gw.ModelCatalog = catalog
+}
+
+// streamingChatRequest is the streaming request shape for the usage pins
+// (the client never sends stream_options — the gateway must inject it).
+func streamingChatRequest() *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test-agent","stream":true,"messages":[{"role":"user","content":"please tell me a fairly long story about dragons and castles and the many adventures of their keepers in the high mountains"}]}`))
+	req.Header.Set("Authorization", "Bearer budget-key-token-1234567890")
+	return req
+}
+
+// TestStreamOptionsUsageInjectedForCapableTargets pins 8c5722d1 item 1: a
+// streaming dispatch to a stream_options-capable target must inject
+// include_usage at body-build (usage extraction no longer depends on client
+// opt-in), and the upstream emits the usage frame only then. Behavioral RED
+// pre-fix: the upstream never sees the field and the usage frame never comes.
+func TestStreamOptionsUsageInjectedForCapableTargets(t *testing.T) {
+	up, sawUsage, lastBody := usageGatedSSEUpstream(t)
+	p, gw := budgetChainProxy(t, []config.ProviderConfig{{URL: up.URL, AuthStyle: "none"}}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	seedStreamOptionsCatalog(gw, "test-model", "p1", true)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, streamingChatRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the streaming success, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !sawUsage.Load() {
+		t.Fatalf("a capable streaming target must receive stream_options.include_usage=true; upstream saw: %s", lastBody.Load())
+	}
+}
+
+// TestStreamOptionsStayStrippedForIncapableTargets is the control: a target
+// without the capability keeps the pre-existing strip (item 1 must not widen
+// the wire for models that never opted in). Coverage — passes pre-fix
+// (disclosed).
+func TestStreamOptionsStayStrippedForIncapableTargets(t *testing.T) {
+	up, _, lastBody := usageGatedSSEUpstream(t)
+	p, gw := budgetChainProxy(t, []config.ProviderConfig{{URL: up.URL, AuthStyle: "none"}}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	seedStreamOptionsCatalog(gw, "test-model", "p1", false)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, streamingChatRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the streaming success, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(lastBody.Load(), "stream_options") {
+		t.Fatalf("an incapable target must keep stream_options stripped; upstream saw: %s", lastBody.Load())
+	}
+}
+
+// TestIdempotencyBindingCoversInjectedUsage pins the NENYA-165 invariant the
+// injection relies on: idempotencyKeyForBody digests the DISPATCHED bytes,
+// so a transform-injected field sits inside the bound body automatically —
+// identical re-dispatches reuse the key, a changed body re-keys. Invariant
+// pin — passes pre-fix (disclosed coverage).
+func TestIdempotencyBindingCoversInjectedUsage(t *testing.T) {
+	h := http.Header{}
+	h.Set("Idempotency-Key", "client-key-123456")
+	body := []byte(`{"model":"test-model","stream":true,"stream_options":{"include_usage":true},"messages":[]}`)
+	key1, ok1 := idempotencyKeyForBody(h, body)
+	key2, ok2 := idempotencyKeyForBody(h, body)
+	if !ok1 || !ok2 || key1 == "" || key1 != key2 {
+		t.Fatalf("identical dispatched bodies must bind one key: %q/%v vs %q/%v", key1, ok1, key2, ok2)
 	}
 }
 

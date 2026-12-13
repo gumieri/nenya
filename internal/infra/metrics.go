@@ -227,6 +227,10 @@ type Metrics struct {
 	// by reason (nenya_reload_rejected_total, NENYA-166).
 	reloadRejected sync.Map
 
+	// reloadSkipped counts configuration reloads skipped because the freshly
+	// loaded policy hashed identical to the serving one (8c5722d1 item 5).
+	reloadSkipped sync.Map
+
 	// byokRequests counts NARROWED BYOK requests by provider: recorded when
 	// the caller's credential is applied to a target list (pre-dispatch, once
 	// per distinct provider), so a later-skipped target still counts
@@ -1154,6 +1158,20 @@ func (m *Metrics) RecordReloadRejected(reason string) {
 		reason = "other"
 	}
 	e := getOrCreateEntry(&m.reloadRejected, map[string]string{"reason": reason})
+	e.value.Add(1)
+}
+
+// RecordReloadSkipped records a configuration reload skipped because the
+// freshly loaded policy hashed identical to the serving gateway's (8c5722d1
+// item 5) — no rebuild, no swap. Nil-safe.
+func (m *Metrics) RecordReloadSkipped(reason string) {
+	if m == nil || reason == "" {
+		return
+	}
+	if reason != "unchanged" {
+		reason = "other"
+	}
+	e := getOrCreateEntry(&m.reloadSkipped, map[string]string{"reason": reason})
 	e.value.Add(1)
 }
 
@@ -2449,6 +2467,8 @@ func (m *Metrics) writePipelineMetrics(w io.Writer) {
 		"MCP relevance-based tool-selection outcomes (NENYA-162).", &m.mcpToolSearch)
 	m.writeCounterMap(w, "nenya_reload_rejected_total",
 		"Configuration reloads refused before the swap, by reason (NENYA-166).", &m.reloadRejected)
+	m.writeCounterMap(w, "nenya_reload_skipped_total",
+		"Configuration reloads skipped as policy-identical to the serving gateway (8c5722d1).", &m.reloadSkipped)
 	m.writeCounterMap(w, "nenya_byok_requests_total",
 		"Narrowed BYOK requests by provider: counted when the caller's credential is applied to a target list (pre-dispatch, once per distinct provider), so a later-skipped target still counts (NENYA-195/208).", &m.byokRequests)
 	m.writeCounterMap(w, "nenya_auto_cache_breakpoints_total",

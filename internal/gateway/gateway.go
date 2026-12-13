@@ -69,6 +69,10 @@ type NenyaGateway struct {
 	Config       config.Config
 	Client       *http.Client
 	OllamaClient *http.Client
+	// PolicyHash fingerprints the serving policy — merged config plus
+	// resolved credentials (8c5722d1 item 5). A SIGHUP whose freshly loaded
+	// policy hashes equal skips the rebuild entirely.
+	PolicyHash uint64
 	// drain gates request admission against disposal (AUD-07 / NENYA-215):
 	// in-flight requests hold the gateway alive across a reload until the
 	// swapped-out instance's CloseWhenDrained finishes. Zero value ready.
@@ -387,6 +391,12 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	debugLogAgentModels(ctx, logger, cfg, mergedCatalog, providers)
 
 	adapter.InitWithDeps(logger, gw.ThoughtSigCache, ExtractContentText)
+
+	// 8c5722d1 item 5: fingerprint the EFFECTIVE policy (post
+	// mergeBuiltInProviders, with resolved credentials) so a SIGHUP carrying
+	// a policy-identical document can skip the rebuild. A hash of 0 (marshal
+	// failure) disables the skip.
+	gw.PolicyHash = config.EffectivePolicyHash(&cfg, secrets)
 
 	return gw
 }

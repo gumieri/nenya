@@ -6,6 +6,58 @@ import (
 	"time"
 )
 
+// TestEffectivePolicyHashStableAndSensitive pins the effective-policy hash
+// (8c5722d1 item 5): deterministic across map construction order (the SIGHUP
+// skip must never fire on a rebuilt-but-identical policy) and sensitive to
+// every serving-relevant field — credential rotation and agent/model/rate
+// changes must reload. Compile-RED pre-fix: EffectivePolicyHash does not
+// exist yet (disclosed — new machinery).
+func TestEffectivePolicyHashStableAndSensitive(t *testing.T) {
+	base := func(rpm int) *Config {
+		return &Config{
+			Providers: map[string]ProviderConfig{
+				"p1": {URL: "https://example.invalid/v1", AuthStyle: "bearer"},
+			},
+			Agents: map[string]AgentConfig{
+				"a1": {Models: []AgentModel{{Provider: "p1", Model: "m1"}}},
+			},
+			Governance: GovernanceConfig{RatelimitMaxRPM: PtrTo(rpm)},
+		}
+	}
+	secretsOf := func(key string) *SecretsConfig {
+		return &SecretsConfig{ProviderKeys: map[string]string{"p1": key}}
+	}
+	h1 := EffectivePolicyHash(base(60), secretsOf("k1"))
+	// Determinism: same policy, maps built in a different insertion order.
+	reordered := &Config{
+		Agents: map[string]AgentConfig{
+			"a1": {Models: []AgentModel{{Provider: "p1", Model: "m1"}}},
+		},
+		Providers: map[string]ProviderConfig{
+			"p1": {URL: "https://example.invalid/v1", AuthStyle: "bearer"},
+		},
+		Governance: GovernanceConfig{RatelimitMaxRPM: PtrTo(60)},
+	}
+	h2 := EffectivePolicyHash(reordered, secretsOf("k1"))
+	if h1 == 0 {
+		t.Fatal("hash must never be zero for a real policy")
+	}
+	if h1 != h2 {
+		t.Fatalf("identical policies hashed differently: %d vs %d", h1, h2)
+	}
+	if EffectivePolicyHash(base(61), secretsOf("k1")) == h1 {
+		t.Fatal("an RPM change must change the hash")
+	}
+	if EffectivePolicyHash(base(60), secretsOf("k2")) == h1 {
+		t.Fatal("a provider key rotation must change the hash")
+	}
+	rotated := base(60)
+	rotated.Agents["a1"] = AgentConfig{Models: []AgentModel{{Provider: "p1", Model: "m2"}}}
+	if EffectivePolicyHash(rotated, secretsOf("k1")) == h1 {
+		t.Fatal("an agent model change must change the hash")
+	}
+}
+
 func TestApplyBuiltInProviders_MergesPartialConfig(t *testing.T) {
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{

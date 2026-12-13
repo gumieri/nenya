@@ -42,6 +42,39 @@ func stripStreamOptions(deps TransformDeps, payload map[string]interface{}, mode
 	deps.log().Debug("stripped stream_options", "model", modelName)
 }
 
+// injectStreamOptionsUsage ensures include_usage rides streaming dispatches
+// to stream_options-capable targets (8c5722d1 item 1): OpenAI-compatible
+// upstreams emit the terminal usage chunk only when the request opt-ins, and
+// usage extraction (billing, statsz, TPM) must not depend on the client
+// having asked. Runs at body-build — the idempotency binding digests the
+// DISPATCHED body, so the injected field sits inside the bound body
+// automatically (NENYA-165). An explicit client include_usage:false is
+// upgraded: the gateway needs the accounting frame. Incapable targets keep
+// the strip above; non-streaming payloads and Anthropic/Gemini wire shapes
+// are untouched (their usage rides native fields).
+func injectStreamOptionsUsage(deps TransformDeps, payload map[string]interface{}, modelName, format string) {
+	if format == "anthropic" || format == "gemini" {
+		return
+	}
+	if stream, ok := payload["stream"].(bool); !ok || !stream {
+		return
+	}
+	if !modelSupportsCapability(deps, modelName, discovery.CapStreamOptions) {
+		return
+	}
+	opts, ok := payload["stream_options"].(map[string]interface{})
+	if !ok {
+		payload["stream_options"] = map[string]interface{}{"include_usage": true}
+		deps.log().Debug("injected stream_options.include_usage", "model", modelName)
+		return
+	}
+	if v, ok := opts["include_usage"].(bool); ok && v {
+		return
+	}
+	opts["include_usage"] = true
+	deps.log().Debug("upgraded stream_options.include_usage", "model", modelName)
+}
+
 func stripToolChoice(deps TransformDeps, payload map[string]interface{}, modelName string) {
 	toolChoice, ok := payload["tool_choice"]
 	if !ok {
@@ -166,6 +199,7 @@ func applyDeepSeekFixes(deps TransformDeps, payload map[string]interface{}, mode
 // format is the target wire format).
 func SanitizePayload(deps TransformDeps, payload map[string]interface{}, modelName, format string) {
 	stripStreamOptions(deps, payload, modelName)
+	injectStreamOptionsUsage(deps, payload, modelName, format)
 	stripToolChoice(deps, payload, modelName)
 	stripBareReasoningField(deps, payload, modelName)
 	sanitizeToolSchemas(payload)

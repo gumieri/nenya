@@ -70,6 +70,27 @@ func webpHeader(width, height uint32) []byte {
 
 func encode(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
+// TestImageTokens_LargePayloadDimensions pins the probe semantics the
+// two-phase decode (8c5722d1 item 3) must preserve: dimensions come from the
+// container header, never the payload size — a payload larger than the probe
+// window costs exactly its small-payload tokens, in every spelling. A
+// semantics pin for a perf-only rewrite — passes pre-fix (disclosed: no
+// behavioral RED exists for an allocation change).
+func TestImageTokens_LargePayloadDimensions(t *testing.T) {
+	large := append(pngHeader(1000, 800), make([]byte, 96*1024)...)
+	if got := ImageTokens("image/png", encode(large)); got != AreaTokens(1000, 800) {
+		t.Fatalf("oversized PNG ImageTokens = %d, want %d", got, AreaTokens(1000, 800))
+	}
+	deep := jpegWithEXIF(40_000, 1200, 600)
+	if got := ImageTokens("image/jpeg", encode(deep)); got != AreaTokens(1200, 600) {
+		t.Fatalf("EXIF-heavy JPEG ImageTokens = %d, want %d", got, AreaTokens(1200, 600))
+	}
+	urlSafe := strings.TrimRight(strings.NewReplacer("+", "-", "/", "_").Replace(encode(large)), "=")
+	if got := ImageTokens("image/png", urlSafe); got != AreaTokens(1000, 800) {
+		t.Fatalf("oversized URL-safe PNG ImageTokens = %d, want %d", got, AreaTokens(1000, 800))
+	}
+}
+
 func TestImageTokens_Containers(t *testing.T) {
 	tests := []struct {
 		name      string

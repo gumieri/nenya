@@ -388,9 +388,11 @@ func TestHalfOpenRecoveryViaBufferedSuccess(t *testing.T) {
 		t.Fatal("expected the half-open probe to be allowed")
 	}
 
-	// A fast buffered probe closes the circuit (a dispatch instant in the past
-	// is a fast call).
-	recordBufferedOutcome(gw, target, "test-agent", time.Now().Add(-time.Millisecond), time.Now(), cooldown)
+	// A fast buffered probe closes the circuit. The dispatch instant is
+	// FRESH (post-admission): under the dispatch-age guard (8c5722d1
+	// item 4) a probe's success must postdate the admission transition —
+	// real dispatches capture the instant at dispatch time.
+	recordBufferedOutcome(gw, target, "test-agent", time.Now(), time.Now(), cooldown)
 	if got := gw.AgentState.CBSnapshot()[target.CoolKey]; got != "closed" {
 		t.Fatalf("circuit state = %q, want closed after a fast probe", got)
 	}

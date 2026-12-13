@@ -1,9 +1,36 @@
 package config
 
 import (
+	"encoding/json"
+	"hash/fnv"
 	"sort"
 	"time"
 )
+
+// EffectivePolicyHash fingerprints the serving-relevant policy — the merged
+// config plus the RESOLVED credentials — so a SIGHUP carrying a
+// byte-different but policy-identical document can skip the rebuild
+// (8c5722d1 item 5). Deterministic: encoding/json sorts map keys, so map
+// construction order cannot change the hash. Credential rotation (a changed
+// resolved provider key or client token) changes the hash and reloads. A
+// marshal failure returns 0 — the skip is disabled and the reload proceeds
+// (fail-open toward freshness); 0 is therefore never a valid fingerprint.
+func EffectivePolicyHash(cfg *Config, secrets *SecretsConfig) uint64 {
+	h := fnv.New64a()
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return 0
+	}
+	_, _ = h.Write(cfgJSON)
+	if secrets != nil {
+		secJSON, err := json.Marshal(secrets)
+		if err != nil {
+			return 0
+		}
+		_, _ = h.Write(secJSON)
+	}
+	return h.Sum64()
+}
 
 // DefaultReloadDrainTimeout bounds a SIGHUP reload's wait for the replaced
 // gateway's in-flight requests (NENYA-215) when

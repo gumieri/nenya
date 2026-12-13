@@ -1247,6 +1247,7 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		copyErr:          copyErr,
 		slowCall:         terminal.slowCall,
 		upstreamErr:      terminal.upstreamErr,
+		dispatchAt:       action.DispatchAt,
 	})
 
 	if copyErr == nil {
@@ -1328,6 +1329,10 @@ type streamOutcome struct {
 	// observer already charged that failure, so the terminal outcome must not
 	// clear it with a success.
 	upstreamErr *upstreamErrorState
+	// dispatchAt is the instant the sweep dispatched to this target
+	// (8c5722d1 item 4): the served outcome's success is guarded on it —
+	// completion evidence must postdate every breaker state transition.
+	dispatchAt time.Time
 }
 
 // recordStreamResult records the outcome of a streaming request to the agent
@@ -1393,7 +1398,11 @@ func recordStreamServedOutcome(gw *gateway.NenyaGateway, o streamOutcome) {
 		return
 	}
 	if !o.target.BYOK {
-		gw.AgentState.RecordSuccess(o.target.CoolKey)
+		// 8c5722d1 item 4: guarded on the dispatch instant — a stale
+		// in-flight completion must not count toward recovery after a
+		// transition (half-open threshold or fresh cooldown). Zero
+		// dispatchAt records unguarded (the delegate's fail-open).
+		gw.AgentState.RecordSuccessFreshAt(o.target.CoolKey, o.dispatchAt)
 	}
 }
 

@@ -325,7 +325,7 @@ func (p *Proxy) chainChatCountTokens(gw *gateway.NenyaGateway, w http.ResponseWr
 // composition reads messages/tools/images from either wire shape).
 func (p *Proxy) handleCountTokens(gw *gateway.NenyaGateway) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gw.Config.Server.MaxBodyBytes))
+		body, err := readRequestBodyCapped(w, r, gw.Config.Server.MaxBodyBytes)
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
@@ -692,6 +692,30 @@ func isChatRoute(path string) bool {
 // the body exceeds the limit, and a generic error for missing/unparseable
 // bodies: callers must treat every error as a scoping failure and deny the
 // request (fail closed) rather than skip agent scoping.
+// readRequestBodyCapped reads the request body under the MaxBytesReader
+// budget, preallocating from Content-Length (clamped to the cap, overflow-
+// guarded) so a large declared body does not grow through io.ReadAll's
+// 512-byte doubling (8c5722d1 item 2 — one allocation for the common
+// declared-size case). Error semantics are identical to
+// io.ReadAll(http.MaxBytesReader(...)): an oversize body surfaces
+// *http.MaxBytesError, a client abort its read error.
+func readRequestBodyCapped(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	capacity := int64(512)
+	if cl := r.ContentLength; cl > 0 {
+		capacity = cl
+		if capacity > maxBytes {
+			capacity = maxBytes
+		}
+	}
+	// Overflow guard (§7): capacity+1 must never wrap.
+	if capacity >= int64(1)<<62 {
+		capacity = int64(1)<<62 - 1
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, capacity+1))
+	_, err := io.Copy(buf, http.MaxBytesReader(w, r.Body, maxBytes))
+	return buf.Bytes(), err
+}
+
 func extractAgentName(r *http.Request, w http.ResponseWriter, maxBodyBytes int64) (string, error) {
 	if r.Body == nil {
 		return "", errors.New("request has no body")
@@ -699,7 +723,7 @@ func extractAgentName(r *http.Request, w http.ResponseWriter, maxBodyBytes int64
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = fallbackAuthBodyLimit
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	body, err := readRequestBodyCapped(w, r, maxBodyBytes)
 	// Close the prior body first: a decompressed stream carries the budget
 	// reservation in its Close (f52630ed), and replacing it with a
 	// NopCloser would leak the reservation for the request's lifetime.

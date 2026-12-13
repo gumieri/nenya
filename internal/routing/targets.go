@@ -917,6 +917,19 @@ func (a *AgentState) RecordFailureWithStatus(target UpstreamTarget, status int, 
 	return decision
 }
 
+// RecordSuccessFreshAt mirrors CircuitBreaker.RecordSuccessFreshAt: a
+// success whose dispatch instant predates the circuit's last state
+// transition is stale in-flight evidence and must not count toward recovery
+// (8c5722d1 item 4). When the guard records, the CB success metric fires —
+// the same telemetry channel legacy RecordSuccess drives.
+func (a *AgentState) RecordSuccessFreshAt(key string, dispatchedAt time.Time) {
+	if a.CB.RecordSuccessFreshAt(key, dispatchedAt) {
+		if a.Metrics != nil {
+			a.Metrics.RecordCBSuccess(key)
+		}
+	}
+}
+
 // RecordSuccess records a successful request for the given circuit breaker key,
 // potentially transitioning the circuit to closed state.
 func (a *AgentState) RecordSuccess(key string) {

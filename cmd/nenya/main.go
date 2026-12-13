@@ -832,6 +832,19 @@ func reloadConfig(ctx context.Context, p *proxy.Proxy, paths configPaths, logger
 		return
 	}
 
+	// 8c5722d1 item 5: a policy-identical reload skips the rebuild —
+	// validation, interceptor-chain build, and the gateway swap would
+	// reconstruct a state the gateway already serves. The hash covers the
+	// resolved credentials, so a rotated key still reloads; a hash of 0
+	// (marshal failure) disables the skip.
+	if old := p.Gateway(); old != nil && old.PolicyHash != 0 {
+		if h := config.EffectivePolicyHash(newCfg, newSecrets); h == old.PolicyHash {
+			old.Metrics.RecordReloadSkipped("unchanged")
+			logger.Info("reload skipped: effective policy unchanged", "policy_hash", h)
+			return
+		}
+	}
+
 	// Reload builds the new gateway without touching the serving one
 	// (AUD-07): the swap below is the first irreversible step, so the new
 	// configuration is proven complete — interceptor chain included —
