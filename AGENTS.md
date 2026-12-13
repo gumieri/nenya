@@ -344,7 +344,7 @@ type ApiKey struct {
 
 **Metrics:**
 
-- `nenya_auth_denials_total` counter with `reason` label: `agent`, `endpoint`, `disabled`, `expired`, `invalid_expiry`, `missing_model`, `invalid_key`, `rate_limited`, `decode_failed`, `key_budget`, `provider_budget`, `payload_too_large`, `invalid_body`, `byok`
+- `nenya_auth_denials_total` counter with `reason` label: `agent`, `endpoint`, `disabled`, `expired`, `invalid_expiry`, `missing_model`, `invalid_key`, `rate_limited`, `decode_failed`, `admin_required`, `key_budget`, `provider_budget`, `payload_too_large`, `invalid_body`, `byok` (`admin_required` is emitted by the `/v1/pipeline/preview` admin-only gate; 1105c62b completed the enumerated vocabulary)
 
 **Integration:**
 
