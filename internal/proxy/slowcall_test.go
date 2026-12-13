@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
+	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/resilience"
 	"github.com/nenya/internal/routing"
@@ -606,5 +608,118 @@ func TestBufferedStreamOutcomes(t *testing.T) {
 				t.Fatalf("success count = %v, want %d", entry["success_count"], tt.wantSuccess)
 			}
 		})
+	}
+}
+
+// compoundTerminalSignals builds a terminalSignals for the 2f1c80a3 pins: a
+// gateway-synthesized cut terminal (injectedErr) after content, carrying the
+// given upstream-error verdict.
+func compoundTerminalSignals(upstream *upstreamErrorState) terminalSignals {
+	return terminalSignals{injectedErr: true, sawContent: true, upstreamErr: upstream}
+}
+
+// newCompoundOutcomeGateway wires a minimal gateway whose breaker opens at
+// the given consecutive-failure threshold — the streak observable makes
+// "a charge happened" / "no charge happened" bind without timing.
+func newCompoundOutcomeGateway(t *testing.T, threshold int) (*gateway.NenyaGateway, routing.UpstreamTarget) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	metrics := infra.NewMetrics()
+	agents := map[string]config.AgentConfig{"case": {FailureThreshold: threshold}}
+	gw := &gateway.NenyaGateway{
+		Config:     *cfgForCompound(),
+		Logger:     logger,
+		Stats:      infra.NewUsageTracker(),
+		Metrics:    metrics,
+		AgentState: routing.NewAgentStateWithConfig(logger, metrics, nil, agents),
+	}
+	target := routing.UpstreamTarget{Provider: "prov", Model: "test-model", CoolKey: "case:stream"}
+	return gw, target
+}
+
+func cfgForCompound() *config.Config { return &config.Config{} }
+
+// compoundInterruptCounted asserts the synthesized cut counted
+// nenya_stream_interrupts_total with the given reason label.
+func compoundInterruptCounted(t *testing.T, gw *gateway.NenyaGateway, reason string) {
+	t.Helper()
+	var prom bytes.Buffer
+	gw.Metrics.WritePrometheus(&prom)
+	if !strings.Contains(prom.String(), `nenya_stream_interrupts_total{model="test-model", provider="prov", reason="`+reason+`"}`) {
+		t.Fatalf("the cut is not counted with reason %q:\n%s", reason, prom.String())
+	}
+}
+
+// TestRefusedThenSynthesizedCutChargesTheCut pins 2f1c80a3 (b): a stream that
+// carried a spared policy refusal (NENYA-191 — the refusal frame itself is
+// never charged) AND then received a gateway-synthesized cut terminal must
+// take the NENYA-27 contract for the CUT: the failure charges and the cut is
+// counted. Pre-fix, upstreamObserved() declined the contract AND the served
+// path's seen-only guard fell through to RecordSuccess — a truncated
+// exchange closed a half-open circuit as a success (the 74407b84 family on
+// the streaming path). FailureThreshold=1: pre-fix the circuit stays closed
+// (no charge) and the first assertion trips; the success the served path
+// would have recorded is bound by the sub-pin below.
+func TestRefusedThenSynthesizedCutChargesTheCut(t *testing.T) {
+	p := &Proxy{}
+	gw, target := newCompoundOutcomeGateway(t, 1)
+	terminal := compoundTerminalSignals(&upstreamErrorState{refused: true})
+	if !p.sanitizedStreamFailure(gw, target, time.Minute, terminal, nil) {
+		t.Fatal("a synthesized cut on a spared-refusal stream must route to the NENYA-27 contract (pre-fix it declined and the served path recorded a success)")
+	}
+	if gw.AgentState.CB.Allow(target.CoolKey) {
+		t.Fatal("the cut must charge (FailureThreshold=1); the refusal frame itself stays spared")
+	}
+	compoundInterruptCounted(t, gw, "truncated")
+
+	// Sparing boundary unchanged (NENYA-191): a COMPLETE refused exchange —
+	// the refusal frame, no synthesized terminal — still takes the served
+	// path and may record the success. The streak shows it: failure →
+	// success → failure must leave the circuit closed (the success reset it).
+	gw2, target2 := newCompoundOutcomeGateway(t, 2)
+	gw2.AgentState.RecordFailure(target2, time.Minute)
+	recordStreamServedOutcome(gw2, streamOutcome{
+		target: target2, cooldownDuration: time.Minute,
+		upstreamErr: &upstreamErrorState{refused: true},
+	})
+	gw2.AgentState.RecordFailure(target2, time.Minute)
+	if !gw2.AgentState.CB.Allow(target2.CoolKey) {
+		t.Fatal("a complete spared-refusal exchange must keep its served-path success (NENYA-191 unchanged)")
+	}
+}
+
+// TestSeenErrorFrameThenCutSingleChargeInterruptCounted pins 2f1c80a3 (a): a
+// stream that carried a LIVE upstream error frame the observer charged at
+// parse time (seen, NENYA-153) AND then received a synthesized cut keeps the
+// single-charge contract (the NENYA-407 review rejected a second breaker
+// charge) while the CUT becomes visible telemetry: the interrupt counts.
+// FailureThreshold=3 with two prior failures (the observer's charge and
+// history): a double-charge would open the circuit and fail Allow.
+func TestSeenErrorFrameThenCutSingleChargeInterruptCounted(t *testing.T) {
+	p := &Proxy{}
+	gw, target := newCompoundOutcomeGateway(t, 3)
+	gw.AgentState.RecordFailure(target, time.Minute) // the observer's stream-time charge
+	gw.AgentState.RecordFailure(target, time.Minute) // prior history
+	terminal := compoundTerminalSignals(&upstreamErrorState{seen: true})
+	if !p.sanitizedStreamFailure(gw, target, time.Minute, terminal, nil) {
+		t.Fatal("a synthesized cut on a seen-error stream must route to the NENYA-27 contract (telemetry-only)")
+	}
+	if !gw.AgentState.CB.Allow(target.CoolKey) {
+		t.Fatal("the observer already charged the frame (NENYA-153); the cut must NOT double-charge (streak 2 < threshold 3 must stay closed)")
+	}
+	compoundInterruptCounted(t, gw, "truncated")
+
+	// The deliberate served contract stands: seen only blocks CLEARING the
+	// charge with a success (NENYA-153). failure → seen-served → failure
+	// must OPEN (the served outcome recorded no success).
+	gw3, target3 := newCompoundOutcomeGateway(t, 2)
+	gw3.AgentState.RecordFailure(target3, time.Minute)
+	recordStreamServedOutcome(gw3, streamOutcome{
+		target: target3, cooldownDuration: time.Minute,
+		upstreamErr: &upstreamErrorState{seen: true},
+	})
+	gw3.AgentState.RecordFailure(target3, time.Minute)
+	if gw3.AgentState.CB.Allow(target3.CoolKey) {
+		t.Fatal("a seen frame must block the served success (the streak must reach the threshold)")
 	}
 }

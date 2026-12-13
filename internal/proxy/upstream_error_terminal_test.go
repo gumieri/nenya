@@ -18,12 +18,12 @@ import (
 )
 
 // NENYA-407 review round 1: the charge routing of the injected error-terminal
-// branch. An upstream error-terminal stream (the reader synthesized the
-// structured retryable terminal after a LIVE upstream error frame) is not a
-// NENYA-27 sanitized cut: the observer classified the frame at stream time —
-// charging it (seen, NENYA-153) or deliberately sparing it (policy refusal,
-// NENYA-191). Both contracts live on the served-outcome path; the branch must
-// fire for gateway-synthesized terminals only.
+// branch. 2f1c80a3 refined it: EVERY gateway-synthesized terminal routes
+// through the NENYA-27 contract — a seen frame's observer charge is
+// respected inside (exactly one charge, NENYA-153), and a refused frame
+// stays spared (NENYA-191) while the cut's own charge applies (the exchange
+// ended provider-failed; the pre-refinement contract skipped the cooldown
+// and recorded a served-path success for the failed exchange).
 
 const errorTerminalCoolKey = "test-agent:test-provider-0:test-model"
 
@@ -111,16 +111,27 @@ func TestUpstreamErrorTerminalChargesBreakerOnce(t *testing.T) {
 	}
 }
 
-// TestPolicyRefusalErrorTerminalNeverCharges pins the NENYA-191 carve-out
-// (review round 1, H2): a policy-worded rejection frame is the model
-// declining the content, not a provider fault — the observer spares it and
-// the terminal outcome may record success. The synthesized terminal must not
-// re-route the stream into the NENYA-27 failure branch.
-func TestPolicyRefusalErrorTerminalNeverCharges(t *testing.T) {
+// TestPolicyRefusalFrameSparedSynthesizedCutCharges pins the NENYA-191
+// carve-out boundary as adjudicated by 2f1c80a3: a policy-worded rejection
+// frame is the model declining content — the observer spares it, and it
+// contributes NO charge of its own (the exactly-one assertion below fails
+// on a double charge). But the stream ends without [DONE] and without a
+// finish_reason, so the reader synthesizes the structured provider_error
+// terminal and the exchange IS provider-failed: the synthesized cut takes
+// the NENYA-27 charge (the pre-2f1c80a3 contract skipped the cooldown AND
+// recorded a served-path success for the failed exchange — the 74407b84
+// family). Threshold 2 with exactly-one-failure discrimination: a charge
+// count is only observable on a circuit that did NOT transition (setState
+// zeroes the counters at the open transition), so the count pin runs
+// closed; a double charge (refusal + cut) reads 2 and fails, zero charges
+// (the pre-fix contract) reads 0 and fails. Sparing semantics are
+// unchanged: a cleanly terminated refusal (finish_reason/[DONE]) never
+// reaches this branch.
+func TestPolicyRefusalFrameSparedSynthesizedCutCharges(t *testing.T) {
 	up := fixedSSEUpstream(t, "data: {\"error\":{\"message\":\"This request was rejected by our content policy.\"}}\n\n")
 	defer up.Close()
 
-	p := newErrorTerminalProxy(t, up.URL, 1)
+	p := newErrorTerminalProxy(t, up.URL, 2)
 	rec := errorTerminalChatRequest(t, p)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -129,8 +140,12 @@ func TestPolicyRefusalErrorTerminalNeverCharges(t *testing.T) {
 		t.Fatalf("the structured terminal must be delivered:\n%s", rec.Body.String())
 	}
 	gw := p.Gateway()
+	detail := gw.AgentState.CBDetailedSnapshot()
+	if got := getFailureCountFromSnapshot(detail, errorTerminalCoolKey); got != 1 {
+		t.Fatalf("exactly one charge (the cut) — the refusal frame itself must stay spared (NENYA-191) and the pre-fix contract charged nothing, got %d", got)
+	}
 	if !gw.AgentState.CB.Allow(errorTerminalCoolKey) {
-		t.Fatal("a policy refusal must never charge the breaker (threshold 1 keeps the circuit closed when nothing charged)")
+		t.Fatal("one cut charge against threshold 2 keeps the circuit closed")
 	}
 }
 

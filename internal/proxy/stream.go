@@ -1172,16 +1172,6 @@ type terminalSignals struct {
 	errorTerminal bool
 }
 
-// upstreamObserved reports whether the stream's terminal error came from a
-// LIVE upstream error frame (NENYA-407): the observer classified the frame at
-// stream time — charged it (seen, NENYA-153) or deliberately spared it
-// (policy refusal, NENYA-191). Both outcome contracts live on the
-// served-outcome path; the NENYA-27 sanitized-terminal branch is for
-// gateway-synthesized terminals only.
-func (t terminalSignals) upstreamObserved() bool {
-	return t.upstreamErr != nil && (t.upstreamErr.seen || t.upstreamErr.refused)
-}
-
 func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter, target routing.UpstreamTarget, agentName string, action upstreamAction, cacheKey string, cooldownDuration time.Duration, payload map[string]any, buf *[]byte, copyErr error, captureBuf *bytes.Buffer, tee *sseTeeWriter, contentBuilder *contentBuilder, stallR *stallReader, reqCtx context.Context, terminal terminalSignals, apiKey *config.ApiKey) streamResult {
 	putStreamBuffer(buf)
 
@@ -1243,9 +1233,9 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 
 	// NENYA-27: a GATEWAY-synthesized terminal classifies the exchange as a
 	// provider failure — see sanitizedStreamFailure for the routing
-	// contract (NENYA-407 review: live-upstream error terminals are NOT
-	// routed there; the observer's classification owns them on the
-	// served-outcome path below).
+	// contract (2f1c80a3: every synthesized cut routes here, compound
+	// shapes included — a seen frame's observer charge is respected inside,
+	// a refused frame stays spared while the cut's own charge applies).
 	if p.sanitizedStreamFailure(gw, target, cooldownDuration, terminal, copyErr) {
 		return streamResult{}
 	}
@@ -1283,14 +1273,18 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 // GATEWAY-synthesized terminal (mid-generation cut, empty stream, size limit,
 // scanner overflow) classifies the exchange as a provider failure — cooldown
 // the target — and the truncated output never reaches the response cache or
-// the MCP auto-save (the early return). Streams whose terminal error came
-// from a LIVE upstream frame are NOT routed here (NENYA-407 review): the
-// observer classified the frame at stream time — charged the provider fault
-// (seen, NENYA-153) or deliberately spared a policy refusal (refused,
-// NENYA-191) — and those contracts live on the served-outcome path; routing
-// them here double-charged the breaker and inverted the refusal carve-out.
+// the MCP auto-save (the early return). 2f1c80a3: this contract owns EVERY
+// synthesized cut, including the compound shapes a live upstream error frame
+// rides on (NENYA-407 review): a seen frame was already charged by the
+// observer at parse time (NENYA-153) — one charge per dispatch, so the cut
+// adds telemetry only; a refused frame is deliberately spared (NENYA-191 —
+// no charge ever stems from the refusal), which leaves the cut's own charge
+// to apply — a truncated refusal must not reach the served path's success
+// (the 74407b84 family). Complete exchanges keep their served contracts;
+// raw connection cuts (copyErr != nil) stay on recordStreamResult's generic
+// branch.
 func (p *Proxy) sanitizedStreamFailure(gw *gateway.NenyaGateway, target routing.UpstreamTarget, cooldownDuration time.Duration, terminal terminalSignals, copyErr error) bool {
-	if !terminal.injectedErr || copyErr != nil || terminal.upstreamObserved() {
+	if !terminal.injectedErr || copyErr != nil {
 		return false
 	}
 	reason := "truncated"
@@ -1301,7 +1295,9 @@ func (p *Proxy) sanitizedStreamFailure(gw *gateway.NenyaGateway, target routing.
 	}
 	gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
 		"model", target.Model, "provider", target.Provider, "shape", reason)
-	gw.AgentState.RecordFailure(target, cooldownDuration)
+	if terminal.upstreamErr == nil || !terminal.upstreamErr.seen {
+		gw.AgentState.RecordFailure(target, cooldownDuration)
+	}
 	gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
 	return true
 }
