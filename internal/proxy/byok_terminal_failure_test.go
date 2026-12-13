@@ -180,3 +180,38 @@ func TestByokTerminalFailureDoesNotBenchTarget(t *testing.T) {
 		}
 	})
 }
+
+// TestBYOK429SparesSharedProviderState pins 88839603's never-charge contract
+// for the quota family: a caller-funded dispatch answered 429 by the
+// provider is the CALLER's credential illness — the shared provider's
+// cooldown/breaker must not move, so the shared credential keeps reaching
+// the provider afterwards. The terminal families are pinned separately
+// (byokTerminalLegs); this adds the rate-limit leg.
+func TestBYOK429SparesSharedProviderState(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		http.Error(w, `{"error":{"message":"quota on the caller credential"}}`, http.StatusTooManyRequests)
+	}))
+	t.Cleanup(up.Close)
+	p := newBYOKChargingProxy(t, up.URL)
+
+	rec := chargingChatRequestWithBYOK(t, p, false)
+	if rec.Code != http.StatusTooManyRequests && rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected the 429 to surface, got %d: %s", rec.Code, rec.Body.String())
+	}
+	detail := p.Gateway().AgentState.CBDetailedSnapshot()
+	if got := getFailureCountFromSnapshot(detail, "test-agent:test-provider-0:test-model"); got != 0 {
+		t.Fatalf("a caller-funded 429 must not charge the shared breaker, got %d failures", got)
+	}
+
+	// The shared credential must still reach the provider afterwards —
+	// no cooldown benching from the caller-funded failure. The BYOK
+	// request's own same-target retry count is retry policy, not
+	// never-charge contract, so only the lower bound is asserted.
+	chargingChatRequest(t, p)
+	if hits.Load() < 2 {
+		t.Fatalf("a caller-funded 429 must not bench the target for the shared credential (hits=%d, want >= 2)", hits.Load())
+	}
+}

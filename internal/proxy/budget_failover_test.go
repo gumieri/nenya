@@ -405,8 +405,20 @@ func TestBudgetSkipDoesNotMaskALaterFailure(t *testing.T) {
 	if rec.Code == http.StatusTooManyRequests {
 		t.Fatalf("a later target reached the provider and failed: got a budget 429 (%s) instead of its own error", rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "provider_budget") {
-		t.Errorf("the budget skip must not be reported as the outcome: %s", rec.Body.String())
+	// 88839603: the skip IS named — but only as attribution in
+	// targets_skipped, never as the outcome. The error object itself stays
+	// the later target's real provider failure.
+	var env struct {
+		Error struct {
+			Type      string `json:"type"`
+			ErrorKind string `json:"error_kind"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode exhaustion body: %v — %s", err, rec.Body.String())
+	}
+	if env.Error.Type != "provider_error" || env.Error.ErrorKind != "provider_error" {
+		t.Errorf("the outcome must stay the real provider error, got type=%q kind=%q: %s", env.Error.Type, env.Error.ErrorKind, rec.Body.String())
 	}
 	if firstCalls.Load() != 0 {
 		t.Errorf("budget-exhausted target was dispatched %d times, want 0", firstCalls.Load())
@@ -444,8 +456,20 @@ func TestBudgetSkipDoesNotMaskAnHTMLFailure(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("code = %d, want the generic exhaustion 503 for the reached HTML target", rec.Code)
 	}
-	if strings.Contains(rec.Body.String(), "provider_budget") {
-		t.Errorf("the budget skip must not be reported as the outcome: %s", rec.Body.String())
+	// 88839603: the skip IS named — but only as attribution in
+	// targets_skipped, never as the outcome. The error object itself stays
+	// the generic provider exhaustion for the reached HTML target.
+	var env struct {
+		Error struct {
+			Type      string `json:"type"`
+			ErrorKind string `json:"error_kind"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode exhaustion body: %v — %s", err, rec.Body.String())
+	}
+	if env.Error.Type != "provider_error" || env.Error.ErrorKind != "provider_error" {
+		t.Errorf("the outcome must stay the generic provider exhaustion, got type=%q kind=%q: %s", env.Error.Type, env.Error.ErrorKind, rec.Body.String())
 	}
 	if firstCalls.Load() != 0 {
 		t.Errorf("budget-exhausted target was dispatched %d times, want 0", firstCalls.Load())
@@ -778,4 +802,148 @@ func TestAdmitMCPIdentityCeilings(t *testing.T) {
 			t.Errorf("admitted request must carry the clamped cap into the loop's shared payload, max_tokens = %v", got)
 		}
 	})
+}
+
+// statusCodeUpstream serves a fixed HTTP status with a dispatch counter —
+// the failing leg of the failover-attribution pins (88839603).
+func statusCodeUpstream(t *testing.T, status int) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		http.Error(w, "upstream failed", status)
+	}))
+	t.Cleanup(up.Close)
+	return up, &calls
+}
+
+// TestAttemptedFailoversHeaderRecordsFailoverChain pins 88839603's response
+// metadata: a buffered response served after a failed attempt carries
+// X-Nenya-Attempted-Failovers (the dispatched-and-failed targets, in sweep
+// order, comma-joined provider/model) and X-Nenya-Failover-Reason (the last
+// pre-serve failure reason); a first-attempt success carries neither.
+// Pre-fix both headers are absent (behavioral RED).
+func TestAttemptedFailoversHeaderRecordsFailoverChain(t *testing.T) {
+	failing, failingCalls := statusCodeUpstream(t, http.StatusInternalServerError)
+	served, servedCalls := okUpstream(t)
+
+	p, _ := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: failing.URL, AuthStyle: "none"},
+		{URL: served.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, budgetRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the second target to serve, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if failingCalls.Load() == 0 || servedCalls.Load() != 1 {
+		t.Fatalf("failover did not run as expected: failing=%d served=%d", failingCalls.Load(), servedCalls.Load())
+	}
+	if got := rec.Header().Get("X-Nenya-Attempted-Failovers"); got != "p1/test-model" {
+		t.Fatalf("the attempted-failovers header must name the failed target, got %q", got)
+	}
+	if got := rec.Header().Get("X-Nenya-Failover-Reason"); got != "5xx" {
+		t.Fatalf("the failover-reason header must carry the last pre-serve failure reason, got %q", got)
+	}
+
+	solo, soloCalls := okUpstream(t)
+	p2, _ := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: solo.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	rec2 := httptest.NewRecorder()
+	p2.ServeHTTP(rec2, budgetRequest())
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("solo control must serve, got %d", rec2.Code)
+	}
+	if got := rec2.Header().Get("X-Nenya-Attempted-Failovers"); got != "" {
+		t.Fatalf("a first-attempt success must carry no attempted-failovers header, got %q", got)
+	}
+	if got := rec2.Header().Get("X-Nenya-Failover-Reason"); got != "" {
+		t.Fatalf("a first-attempt success must carry no failover-reason header, got %q", got)
+	}
+	if soloCalls.Load() != 1 {
+		t.Fatalf("solo control dispatch count = %d, want 1", soloCalls.Load())
+	}
+}
+
+// TestExhaustionErrorNamesFailedAndSkippedTargets pins 88839603's
+// structured-exhaustion contract: the 503 names targets that FAILED
+// (dispatched, with their reason) distinctly from targets SKIPPED before
+// any dispatch (guard skips, with their skip reason). Pre-fix the body
+// carries neither array (behavioral RED).
+func TestExhaustionErrorNamesFailedAndSkippedTargets(t *testing.T) {
+	// (a) every target fails: both land in targets_failed with their reason.
+	failing1, _ := statusCodeUpstream(t, http.StatusInternalServerError)
+	failing2, _ := statusCodeUpstream(t, http.StatusInternalServerError)
+	p, _ := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: failing1.URL, AuthStyle: "none"},
+		{URL: failing2.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, budgetRequest())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected the exhaustion 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"targets_failed"`) || !strings.Contains(body, `"target":"p1/test-model"`) || !strings.Contains(body, `"target":"p2/test-model"`) {
+		t.Fatalf("the exhaustion error must name both failed targets, got: %s", body)
+	}
+	if !strings.Contains(body, `"reason":"5xx"`) {
+		t.Fatalf("failed entries must carry their reason, got: %s", body)
+	}
+	if strings.Contains(body, `"targets_skipped"`) {
+		t.Fatalf("a no-skip sweep must not carry a skipped array, got: %s", body)
+	}
+
+	// (b) a guard-skipped first target is named in targets_skipped with its
+	// skip reason; the dispatched-and-failed second lands in targets_failed.
+	neverDispatched, neverCalls := okUpstream(t)
+	failing3, _ := statusCodeUpstream(t, http.StatusInternalServerError)
+	p2, _ := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: neverDispatched.URL, AuthStyle: "none", TokenBudgetDaily: 1},
+		{URL: failing3.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	rec2 := httptest.NewRecorder()
+	p2.ServeHTTP(rec2, budgetRequest())
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected the exhaustion 503, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if neverCalls.Load() != 0 {
+		t.Fatalf("the budget-exhausted target must not be dispatched (%d calls)", neverCalls.Load())
+	}
+	body2 := rec2.Body.String()
+	if !strings.Contains(body2, `"targets_skipped"`) || !strings.Contains(body2, `"target":"p1/test-model"`) || !strings.Contains(body2, `"reason":"provider_budget"`) {
+		t.Fatalf("the exhaustion error must name the skipped target with its reason, got: %s", body2)
+	}
+	if !strings.Contains(body2, `"target":"p2/test-model"`) || !strings.Contains(body2, `"reason":"5xx"`) {
+		t.Fatalf("the dispatched failure must land in targets_failed with its reason, got: %s", body2)
+	}
+}
+
+// TestKeyBudgetDenialSparesProviderState pins 88839603's never-charge
+// contract for caller-side quota: a key-budget denial is decided before any
+// dispatch, so no provider cooldown/breaker state may move. Coverage
+// completion — the request-terminal shape cannot charge today; this pin
+// holds the line against regression.
+func TestKeyBudgetDenialSparesProviderState(t *testing.T) {
+	up, calls := okUpstream(t)
+	p, gw := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: up.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 1, BudgetTier: "fill"}, 600, 10_000_000)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, budgetRequest())
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected the key-budget denial 429, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("a key-budget denial must not dispatch, got %d dispatches", calls.Load())
+	}
+	detail := gw.AgentState.CBDetailedSnapshot()
+	for key := range detail {
+		if getFailureCountFromSnapshot(detail, key) != 0 {
+			t.Fatalf("provider breaker state moved on a key-budget denial: %s", key)
+		}
+	}
 }

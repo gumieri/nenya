@@ -222,6 +222,12 @@ type retryLoop struct {
 	providerBudgetSkipped bool
 	upstreamReached       bool
 	rateLimitedPairs      map[string]bool
+	// failoverLedger records per-target sweep outcomes for the response
+	// attribution headers and the structured exhaustion error (88839603):
+	// X-Nenya-Attempted-Failovers / X-Nenya-Failover-Reason carry the
+	// dispatched-and-failed chain on every response, and the exhaustion
+	// error names targets_failed distinctly from targets_skipped.
+	failoverLedger []failoverEvent
 	// paramRejectRetried ensures the strip-and-retry safety net (NENYA-32)
 	// fires at most once per request.
 	paramRejectRetried bool
@@ -296,6 +302,75 @@ type actionOutcome struct {
 	status int
 }
 
+// failoverEvent is one sweep-outcome entry in the request's failover
+// attribution ledger (88839603): a target either FAILED (dispatched and
+// errored — Reason names the failure class) or was SKIPPED before any
+// dispatch (a guard denial — Reason is the guard's own skip spelling).
+type failoverEvent struct {
+	Target  string `json:"target"`
+	Reason  string `json:"reason"`
+	Skipped bool   `json:"-"`
+}
+
+// recordFailover appends one sweep-outcome entry (deduplicated per target —
+// a same-target retry must not multiply the attribution) and, for FAILED
+// entries, refreshes the response attribution headers: sweep order is the
+// header order and the latest failure is the failover reason. Skipped
+// targets never touched the wire, so they stay off the headers and surface
+// only in the structured exhaustion error.
+func (rl *retryLoop) recordFailover(target routing.UpstreamTarget, reason string, skipped bool) {
+	entry := failoverEvent{Target: target.Provider + "/" + target.Model, Reason: reason, Skipped: skipped}
+	for _, prev := range rl.failoverLedger {
+		if prev == entry {
+			return
+		}
+	}
+	rl.failoverLedger = append(rl.failoverLedger, entry)
+	if skipped {
+		return
+	}
+	attempted := make([]string, 0, len(rl.failoverLedger))
+	for _, e := range rl.failoverLedger {
+		if !e.Skipped {
+			attempted = append(attempted, e.Target)
+		}
+	}
+	rl.w.Header().Set("X-Nenya-Attempted-Failovers", strings.Join(attempted, ","))
+	rl.w.Header().Set("X-Nenya-Failover-Reason", reason)
+}
+
+// recordContinueOutcome records the ledger entry for an outcome that
+// continues the sweep: a guard skip (never dispatched — its SkipReason is
+// the guard's own spelling) or a transport-level dispatch failure (the
+// round-trip happened and died before any response). The two terminal
+// refusal renderings (dispatch_blocked/frame_blocked) surface their own
+// structured errors and never reach exhaustion, so they carry no entry.
+func (rl *retryLoop) recordContinueOutcome(target routing.UpstreamTarget, action upstreamAction) {
+	if action.UpstreamAttempted {
+		rl.recordFailover(target, "dispatch", false)
+		return
+	}
+	switch action.SkipReason {
+	case "", "dispatch_blocked", "frame_blocked":
+		return
+	}
+	rl.recordFailover(target, action.SkipReason, true)
+}
+
+// failoverArrays splits the ledger for the structured exhaustion error:
+// FAILED entries (dispatched, errored) and SKIPPED entries (guard denials
+// that never touched the wire) name targets distinctly (88839603).
+func (rl *retryLoop) failoverArrays() (failed, skipped []failoverEvent) {
+	for _, e := range rl.failoverLedger {
+		if e.Skipped {
+			skipped = append(skipped, e)
+		} else {
+			failed = append(failed, e)
+		}
+	}
+	return failed, skipped
+}
+
 // handleActionResult dispatches on action.Kind and reports whether the
 // request is handled and, when not, whether the failure is retryable.
 func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
@@ -316,11 +391,16 @@ func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, ac
 	}
 	switch action.Kind {
 	case actionContinue:
+		rl.recordContinueOutcome(target, action)
 		return rl.handleResumeAction(action)
 	case actionError:
 		return rl.handleErrorActionOutcome(i, target, action)
 	case actionStream:
-		return rl.handleStreamAction(i, target, action)
+		out := rl.handleStreamAction(i, target, action)
+		if !out.handled && out.retryable {
+			rl.recordFailover(target, "stream", false)
+		}
+		return out
 	default:
 		return rl.handleNonStreamingActionOutcome(i, target, action)
 	}
@@ -333,8 +413,10 @@ func (rl *retryLoop) handleErrorActionOutcome(i int, target routing.UpstreamTarg
 	if action.Resp.StatusCode >= http.StatusInternalServerError {
 		rl.lastFailReason = failReason5xx
 		rl.chargedThisSweep = true // a provider-fault 5xx charges the breaker
+		rl.recordFailover(target, "5xx", false)
 	} else {
 		rl.lastFailReason = failReason4xx
+		rl.recordFailover(target, "4xx", false)
 	}
 	status := action.Resp.StatusCode
 	switch rl.handleActionError(i, target, action) {
@@ -464,6 +546,11 @@ func observeCloakTokenInflation(gw *gateway.NenyaGateway, dp dispatchParams, age
 func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
 	if action.Kind != actionResponse {
 		return actionOutcome{}
+	}
+	if action.Resp.StatusCode >= http.StatusInternalServerError {
+		rl.recordFailover(target, "5xx", false)
+	} else if action.Resp.StatusCode >= http.StatusBadRequest {
+		rl.recordFailover(target, "4xx", false)
 	}
 	egress := bufferedEgressOpts{
 		Canary:          rl.opts.Canary,
@@ -1427,9 +1514,11 @@ func (rl *retryLoop) Exhausted() {
 			"err", rl.lastStreamErr)
 	}
 	if rl.stream {
-		writeGatewayStreamError(rl.w, http.StatusServiceUnavailable, errType, message)
+		failed, skipped := rl.failoverArrays()
+		writeGatewayStreamErrorLedger(rl.w, http.StatusServiceUnavailable, errType, message, failed, skipped)
 	} else {
-		writeGatewayError(rl.w, http.StatusServiceUnavailable, errType, message)
+		failed, skipped := rl.failoverArrays()
+		writeGatewayErrorLedger(rl.w, http.StatusServiceUnavailable, errType, message, failed, skipped)
 	}
 }
 
@@ -1748,7 +1837,7 @@ func breakerGate(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, target routin
 		return nil
 	}
 	ctxLogger.Warn("target skipped: circuit breaker open")
-	return ptrAction(upstreamAction{Kind: actionContinue})
+	return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "breaker_open"})
 }
 
 // checkProviderBudget skips a target whose provider daily token budget is
