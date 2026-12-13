@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **Auth-denial reason renamed for the decode-budget backpressure 503** (1105c62b, operator decision 2026-12-13): `nenya_auth_denials_total` samples produced by the request-decompression budget refusal now carry `reason="decode_failed"` instead of the previously odd `reason="rate_limited"` — the refusal is a decompression-budget backpressure, not a rate limit. Genuine per-key RPM rate-limit denials keep `reason="rate_limited"`. **Migration:** the shipped Grafana dashboard (`deploy/grafana-nenya-dashboard.json`) groups denials by `reason` and needs no change; external dashboards or alerts hardcoded to the old value must switch to `reason="decode_failed"`.
+
 ## [0.22.0] - 2026-12-11
 
 ### Added

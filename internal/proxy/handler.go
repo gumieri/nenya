@@ -592,13 +592,17 @@ func (p *Proxy) decodeInboundBody(gw *gateway.NenyaGateway, w http.ResponseWrite
 }
 
 // decodeDenialReason maps a decode rejection onto the closed auth-denial
-// reason vocabulary (round 2).
+// reason vocabulary (round 2). The decode-budget backpressure 503 is a
+// decompression-budget refusal, not a rate limit — it records
+// "decode_failed" (operator decision 2026-12-13, issue 1105c62b; renamed
+// from the previously odd "rate_limited" mapping; the shipped Grafana
+// panel groups denials by reason and picks the value up automatically).
 func decodeDenialReason(code int) string {
 	switch code {
 	case http.StatusRequestEntityTooLarge:
 		return "payload_too_large"
 	case http.StatusServiceUnavailable:
-		return "rate_limited"
+		return "decode_failed"
 	default:
 		return "invalid_body"
 	}
