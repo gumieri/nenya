@@ -317,16 +317,24 @@ func (p *Proxy) chainChatCountTokens(gw *gateway.NenyaGateway, w http.ResponseWr
 // handleCountTokens serves POST /v1/messages/count_tokens and POST
 // /v1/chat/completions/count_tokens (6e4343be): the gateway-consistent
 // NENYA-157 composition — message text, tool/response_format declarations,
-// image pixel-area tokens, 4-token framing — instead of a provider
-// round-trip. The body is counted as-received (shape-agnostic: the
-// composition reads messages/tools/images from either wire shape), and the
-// estimate is gateway-consistent by construction (NENYA-135 calibrates this
-// same composed measure per model).
+// image pixel-area tokens, 4-token framing — with the model's learned
+// cl100k drift ratio applied (CalibratedRequestTokens, NENYA-135: the
+// calibration loop records exactly this composed measure, so the ratio
+// corrects it directly; unobserved models calibrate to raw) — instead of a
+// provider round-trip. The body is counted as-received (shape-agnostic: the
+// composition reads messages/tools/images from either wire shape).
 func (p *Proxy) handleCountTokens(gw *gateway.NenyaGateway) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gw.Config.Server.MaxBodyBytes))
 		if err != nil {
-			writeStructuredError(w, http.StatusRequestEntityTooLarge, infra.ErrorKindPayloadTooLarge, "count_tokens body too large")
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeStructuredError(w, http.StatusRequestEntityTooLarge, infra.ErrorKindPayloadTooLarge, "count_tokens body too large")
+			} else {
+				// A non-size read error (client abort mid-body) is not an
+				// oversize body — round-1 NIT-1.
+				writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body could not be read")
+			}
 			return
 		}
 		var payload map[string]interface{}
@@ -335,8 +343,14 @@ func (p *Proxy) handleCountTokens(gw *gateway.NenyaGateway) http.HandlerFunc {
 			writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body must be a JSON object")
 			return
 		}
+		if payload == nil {
+			// A JSON null decodes to a nil map without error — reject it
+			// like any other non-object body (round-1 NIT-3).
+			writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body must be a JSON object")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]int{"input_tokens": gw.CountRequestTokens(payload)})
+		_ = json.NewEncoder(w).Encode(map[string]int{"input_tokens": gw.CalibratedRequestTokens(payload)})
 	}
 }
 

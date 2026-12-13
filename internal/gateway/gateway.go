@@ -1754,6 +1754,28 @@ func (g *NenyaGateway) CountTokens(text string) int {
 	return n
 }
 
+// applyCalibrationRatio applies the model's learned cl100k drift ratio
+// (NENYA-135) to a composed estimate — the shared guard block of
+// CalibratedCountTokens and CalibratedRequestTokens. A non-finite or unit
+// ratio passes the raw estimate through (programmatically-built configs
+// bypassing validation must not poison the conversion, §7); math.Round
+// (half away from zero) keeps the calibrated estimate from silently
+// shrinking on fractional ratios; a non-positive result falls back to raw.
+func (g *NenyaGateway) applyCalibrationRatio(n int, model string) int {
+	if n == 0 {
+		return 0
+	}
+	ratio := g.Calibration.Ratio(model)
+	if ratio == 1.0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return n
+	}
+	calibrated := int(math.Round(float64(n) * ratio))
+	if calibrated <= 0 {
+		return n
+	}
+	return calibrated
+}
+
 // CalibratedCountTokens estimates tokens like CountTokens, then applies the
 // model's learned cl100k drift ratio (NENYA-135): actual prompt tokens
 // observed from the upstream usage payload divided by dispatched cl100k
@@ -1762,23 +1784,21 @@ func (g *NenyaGateway) CountTokens(text string) int {
 // trimming, per-target input budgets); raw CountTokens stays for
 // model-agnostic call sites. Unobserved models calibrate to exactly 1.0.
 func (g *NenyaGateway) CalibratedCountTokens(text string, model string) int {
-	n := g.CountTokens(text)
-	if n == 0 {
-		return 0
-	}
-	ratio := g.Calibration.Ratio(model)
-	if ratio == 1.0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-		// Non-finite ratios (programmatically-built configs bypassing
-		// validation) must not poison the conversion below (§7).
-		return n
-	}
-	// math.Round (half away from zero) keeps the calibrated estimate from
-	// silently shrinking on fractional ratios.
-	calibrated := int(math.Round(float64(n) * ratio))
-	if calibrated <= 0 {
-		return n
-	}
-	return calibrated
+	return g.applyCalibrationRatio(g.CountTokens(text), model)
+}
+
+// CalibratedRequestTokens estimates the tokens a chat request costs like
+// CountRequestTokens, then applies the model's learned cl100k drift ratio
+// (NENYA-135) read from the payload's "model" field: the calibrated
+// counterpart of CountRequestTokens for model-aware, budget-critical sites
+// that see the full request payload (the count_tokens endpoint, 6e4343be —
+// the NENYA-135 loop records exactly this composed measure as its
+// regression input, so the ratio corrects it directly). Unobserved models
+// and a missing model field calibrate to exactly 1.0 (the raw composed
+// estimate).
+func (g *NenyaGateway) CalibratedRequestTokens(payload map[string]interface{}) int {
+	model, _ := payload["model"].(string)
+	return g.applyCalibrationRatio(g.CountRequestTokens(payload), model)
 }
 
 // newCalibrationTracker builds the calibration tracker from governance

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -833,3 +834,102 @@ func TestCountTokensEndpointServesGatewayComposition(t *testing.T) {
 		t.Fatal("read-only keys must be denied for POST count_tokens")
 	}
 }
+
+// TestCountTokensCalibratesSeededRatio pins 6e4343be round-1 MAJOR-1: the
+// endpoint serves the NENYA-135-CALIBRATED composed estimate — a seeded
+// per-model drift ratio applies; an unobserved model and a missing model
+// field calibrate to exactly 1.0 (raw composed). Pre-fix the endpoint
+// served the raw composition (the calibration loop's regression INPUT,
+// not its corrected output).
+func TestCountTokensCalibratesSeededRatio(t *testing.T) {
+	p := newErrorTerminalProxy(t, "http://127.0.0.1:1", 1)
+	gw := p.Gateway()
+
+	count := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("must serve behind auth, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			InputTokens int `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v — body %s", err, rec.Body.String())
+		}
+		return out.InputTokens
+	}
+	body := func(model string) string {
+		return `{"model":"` + model + `","messages":[{"role":"user","content":"hello"}],"max_tokens":16}`
+	}
+	rawFor := func(model string) int {
+		payload := map[string]interface{}{
+			"messages":   []interface{}{map[string]interface{}{"role": "user", "content": "hello"}},
+			"max_tokens": 16,
+		}
+		if model != "" {
+			payload["model"] = model
+		}
+		return gw.CountRequestTokens(payload)
+	}
+
+	// Seed a learned ratio of 1.5 (well inside the 0.5–4.0 clamps and
+	// far above the 50-unit warm-up floor).
+	gw.Calibration.RecordEstimate("test-model", 100000)
+	gw.Calibration.RecordActual("test-model", 150000)
+
+	raw := rawFor("test-model")
+	calibrated := count(body("test-model"))
+	wantCal := int(math.Round(float64(raw) * 1.5))
+	if calibrated != wantCal {
+		t.Fatalf("a seeded ratio must calibrate the composed estimate: got %d want %d (raw %d)", calibrated, wantCal, raw)
+	}
+	if calibrated == raw {
+		t.Fatal("the seeded ratio must move the estimate (the seed must clear the warm-up floor)")
+	}
+	if got := count(body("unobserved-model")); got != rawFor("unobserved-model") {
+		t.Fatalf("an unobserved model must calibrate to exactly 1.0 (raw), got %d want %d", got, rawFor("unobserved-model"))
+	}
+	if got := count(body("")); got != rawFor("") {
+		t.Fatalf("a missing model field must stay raw, got %d want %d", got, rawFor(""))
+	}
+}
+
+// TestCountTokensRejectsNullBodyAndNonSizeReadErrors pins 6e4343be round-1
+// NIT-1/NIT-3: a JSON null (decodes to a nil map without error) is rejected
+// like any other non-object body (pre-fix 200/0), and a non-size read error
+// (client abort mid-body) is not misclassified as an oversize body (pre-fix
+// 413). The key-less 401 assertion is coverage completion — it passes
+// pre-fix via chainEndpoint's auth gate.
+func TestCountTokensRejectsNullBodyAndNonSizeReadErrors(t *testing.T) {
+	p := newErrorTerminalProxy(t, "http://127.0.0.1:1", 1)
+
+	post := func(bodyReader io.Reader, withKey bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bodyReader)
+		if withKey {
+			req.Header.Set("Authorization", "Bearer key-a-token-1234567890")
+		}
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post(strings.NewReader("null"), true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("a null body must be rejected as a non-object (pre-fix 200), got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(abortReader{}, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("a mid-body abort is not an oversize body (pre-fix 413), got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(strings.NewReader(`{"messages":[]}`), false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a key-less request must be denied by the auth gate, got %d", rec.Code)
+	}
+}
+
+// abortReader is a request body that fails mid-read with a non-size error
+// (round-1 NIT-1): MaxBytesReader passes the failure through unchanged.
+type abortReader struct{}
+
+func (abortReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
