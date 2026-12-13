@@ -818,6 +818,80 @@ func statusCodeUpstream(t *testing.T, status int) (*httptest.Server, *atomic.Int
 	return up, &calls
 }
 
+// htmlUpstream serves a 200 text/html interstitial — a dispatched exchange
+// whose output is unusable (the round-1 MAJOR-1 ledger shape).
+func htmlUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html><body>proxy interstitial</body></html>"))
+	}))
+	t.Cleanup(up.Close)
+	return up, &calls
+}
+
+// TestExhaustionLedgersHTMLFailedTargets pins 88839603 round-1 MAJOR-1: an
+// upstream that answers 200 text/html WAS dispatched and failed — the
+// all-HTML exhaustion 503 must name those targets in targets_failed with
+// the html_response spelling, not silently omit them. Pre-fix the ledger
+// declined the reason-less continue (behavioral RED).
+func TestExhaustionLedgersHTMLFailedTargets(t *testing.T) {
+	html1, calls1 := htmlUpstream(t)
+	html2, calls2 := htmlUpstream(t)
+	p, _ := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: html1.URL, AuthStyle: "none"},
+		{URL: html2.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, budgetRequest())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected the exhaustion 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if calls1.Load() < 1 || calls2.Load() < 1 {
+		t.Fatalf("both HTML targets must be dispatched at least once, got %d+%d", calls1.Load(), calls2.Load())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"targets_failed"`) || !strings.Contains(body, `"target":"p1/test-model"`) || !strings.Contains(body, `"target":"p2/test-model"`) {
+		t.Fatalf("dispatched-and-failed HTML targets must be named in targets_failed, got: %s", body)
+	}
+	if !strings.Contains(body, `"reason":"html_response"`) {
+		t.Fatalf("the HTML failure entries must carry the html_response spelling, got: %s", body)
+	}
+}
+
+// TestAttemptedFailoversHeaderSurvivesStreaming closes the round-1 NIT-1
+// pin gap: a STREAMING response served after a failed attempt carries the
+// attribution headers (CopyHeaders merges upstream headers, it does not
+// wipe the gateway's). Coverage leg — passes since 252fc32 (disclosed).
+func TestAttemptedFailoversHeaderSurvivesStreaming(t *testing.T) {
+	failing, _ := statusCodeUpstream(t, http.StatusInternalServerError)
+	served, servedCalls := sseUpstream(t)
+	p, _ := budgetChainProxy(t, []config.ProviderConfig{
+		{URL: failing.URL, AuthStyle: "none"},
+		{URL: served.URL, AuthStyle: "none"},
+	}, config.ApiKey{TokenBudgetDaily: 100, BudgetTier: "fill"}, 600, 10_000_000)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test-agent","stream":true,"messages":[{"role":"user","content":"please tell me a fairly long story about dragons and castles and the many adventures of their keepers in the high mountains"}]}`))
+	req.Header.Set("Authorization", "Bearer budget-key-token-1234567890")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the streaming success, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if servedCalls.Load() != 1 {
+		t.Fatalf("served target dispatch count = %d, want 1", servedCalls.Load())
+	}
+	if got := rec.Header().Get("X-Nenya-Attempted-Failovers"); got != "p1/test-model" {
+		t.Fatalf("the streaming success must carry the attempted-failovers header, got %q", got)
+	}
+	if got := rec.Header().Get("X-Nenya-Failover-Reason"); got != "5xx" {
+		t.Fatalf("the streaming success must carry the failover reason, got %q", got)
+	}
+}
+
 // TestAttemptedFailoversHeaderRecordsFailoverChain pins 88839603's response
 // metadata: a buffered response served after a failed attempt carries
 // X-Nenya-Attempted-Failovers (the dispatched-and-failed targets, in sweep

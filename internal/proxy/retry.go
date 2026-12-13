@@ -330,24 +330,50 @@ func (rl *retryLoop) recordFailover(target routing.UpstreamTarget, reason string
 		return
 	}
 	attempted := make([]string, 0, len(rl.failoverLedger))
+	// 88839603 round-1 MINOR-2: the header dedupes per TARGET — a
+	// same-target retry that failed under a different class must not read
+	// "p1/test-model,p1/test-model". The ledger keeps both events (honest
+	// event semantics); the attribution channel lists each target once.
+	seenTargets := make(map[string]bool, len(rl.failoverLedger))
 	for _, e := range rl.failoverLedger {
-		if !e.Skipped {
-			attempted = append(attempted, e.Target)
+		if e.Skipped || seenTargets[e.Target] {
+			continue
 		}
+		seenTargets[e.Target] = true
+		attempted = append(attempted, e.Target)
 	}
 	rl.w.Header().Set("X-Nenya-Attempted-Failovers", strings.Join(attempted, ","))
 	rl.w.Header().Set("X-Nenya-Failover-Reason", reason)
 }
 
+// continueFailedReasons names actionContinue outcomes where the target WAS
+// dispatched and the exchange failed without a classifiable status — the
+// HTML-rejection shape: a real response arrived but is unusable output.
+// They file as FAILED entries under their own spelling rather than skipped
+// (the target touched the wire), without flipping UpstreamAttempted so the
+// sweep's charge semantics stay untouched — attribution only
+// (88839603 round-1 MAJOR-1; the spelling is deliberate per round-1 NIT-2:
+// "dispatch" would under-state an exchange that produced output).
+var continueFailedReasons = map[string]bool{"html_response": true}
+
 // recordContinueOutcome records the ledger entry for an outcome that
 // continues the sweep: a guard skip (never dispatched — its SkipReason is
-// the guard's own spelling) or a transport-level dispatch failure (the
+// the guard's own spelling), a dispatched-and-failed continue
+// (continueFailedReasons), or a transport-level dispatch failure (the
 // round-trip happened and died before any response). The two terminal
 // refusal renderings (dispatch_blocked/frame_blocked) surface their own
 // structured errors and never reach exhaustion, so they carry no entry.
 func (rl *retryLoop) recordContinueOutcome(target routing.UpstreamTarget, action upstreamAction) {
 	if action.UpstreamAttempted {
-		rl.recordFailover(target, "dispatch", false)
+		reason := "dispatch"
+		if action.SkipReason != "" {
+			reason = action.SkipReason
+		}
+		rl.recordFailover(target, reason, false)
+		return
+	}
+	if continueFailedReasons[action.SkipReason] {
+		rl.recordFailover(target, action.SkipReason, false)
 		return
 	}
 	switch action.SkipReason {
@@ -1569,7 +1595,12 @@ func handleUpstreamResponse(ctxLogger *slog.Logger, resp *http.Response, cancel 
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		cancel()
-		return upstreamAction{Kind: actionContinue, Release: release}
+		// 88839603 round-1 MAJOR-1: the target WAS dispatched and the
+		// exchange failed (the output is unusable) — the ledger must not
+		// lose it. The reason files as a FAILED entry via
+		// continueFailedReasons; UpstreamAttempted stays false so the
+		// sweep's charge semantics are unchanged (attribution only).
+		return upstreamAction{Kind: actionContinue, SkipReason: "html_response", Release: release}
 	}
 	isSSE := strings.Contains(strings.ToLower(ct), "text/event-stream")
 	if isSSE {
@@ -1749,7 +1780,9 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 		// No dispatch happened: release the probe slot consumed by the guard
 		// so an abandoned half-open probe cannot wedge the circuit.
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-		return upstreamAction{Kind: actionContinue, Release: release}
+		// 88839603 round-1 MAJOR-1: the build failure is a guard-class skip —
+		// the target never touched the wire, and the ledger must say so.
+		return upstreamAction{Kind: actionContinue, SkipReason: "build_error", Release: release}
 	}
 
 	logRequestIfDebug(r.Context(), ctxLogger, req, target.URL, verifiedBody)
