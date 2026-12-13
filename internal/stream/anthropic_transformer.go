@@ -254,7 +254,12 @@ func (t *AnthropicTransformer) handleContentBlockStart(event map[string]interfac
 
 // blockIdentityDiffers reports whether a repeated content_block_start
 // carries a DIFFERENT identity than the block it would overwrite (1864b13b):
-// the block type, and for tool_use blocks the tool id/name.
+// the block type, and for tool_use blocks the tool id/name. Residual
+// boundary (1864b13b round-1 NIT-1): a repeated NON-tool start of the same
+// type with different content (text→text) is treated as identical
+// repetition — its deltas flow into the first block, gluing text silently.
+// Non-tool blocks carry no per-block identity on the wire, so that variant
+// has no detectable boundary signal (the id-less residual's sibling).
 func (t *AnthropicTransformer) blockIdentityDiffers(prev *anthropicBlock, blockType string, blockRaw map[string]interface{}) bool {
 	if prev.blockType != blockType {
 		return true

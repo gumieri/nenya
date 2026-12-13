@@ -802,6 +802,8 @@ func boundedIndex(v any) (int, bool) {
 // under one index means a protocol-violating emitter is gluing two calls
 // into one accumulator — the loop would execute one mangled call and
 // silently lose the second. Identical repetition stays legal and idempotent.
+// TCConflictDetail is last-conflict-wins: the flag persists, the detail
+// names only the most recent pair (1864b13b round-1 NIT-2).
 func (acc *SSEAccumulator) noteToolID(idx int, id string) {
 	if prev, ok := acc.TCIDAccum[idx]; ok && prev != id {
 		acc.TCIdentityConflict = true
