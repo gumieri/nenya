@@ -48,12 +48,14 @@ type AnthropicTransformer struct {
 	iterations            []map[string]interface{}
 	hasToolCalls          bool
 	blockMap              map[int]*anthropicBlock
+	malformedIndexes      map[int]bool
 	streamDone            bool
 }
 
 func NewAnthropicTransformer() *AnthropicTransformer {
 	return &AnthropicTransformer{
-		blockMap: make(map[int]*anthropicBlock),
+		blockMap:         make(map[int]*anthropicBlock),
+		malformedIndexes: make(map[int]bool),
 	}
 }
 
@@ -186,6 +188,28 @@ func (t *AnthropicTransformer) handleContentBlockStart(event map[string]interfac
 	blockType, _ := blockRaw["type"].(string)
 	blockTypeLower := strings.ToLower(blockType)
 	block := &anthropicBlock{index: index, blockType: blockTypeLower}
+	if prev, exists := t.blockMap[index]; exists {
+		if t.blockIdentityDiffers(prev, blockTypeLower, blockRaw) {
+			// 1864b13b (operator decision: fail-closed): a repeated
+			// content_block_start with a DIFFERENT identity under one index
+			// is a protocol-violating emitter gluing two blocks — serving it
+			// would orphan the first block's accumulated args. Emit an
+			// in-band error frame (the client keeps the first block's clean
+			// deltas plus an explicit error, never glued garbage) and latch
+			// the index so its remaining deltas are consumed. The frame is
+			// the provider's fault (malformed upstream), so the existing
+			// error-frame machinery charges it once and blocks the cache.
+			t.malformedIndexes[index] = true
+			return t.marshalChunk(map[string]interface{}{
+				"error": map[string]interface{}{
+					"message": fmt.Sprintf("malformed tool-call assembly: distinct content block under index %d", index),
+					"type":    "gateway_error",
+				},
+			})
+		}
+		// Identical repetition: legal — keep the accumulated block.
+		return nil, ErrEventConsumed
+	}
 	t.blockMap[index] = block
 
 	switch blockTypeLower {
@@ -228,6 +252,21 @@ func (t *AnthropicTransformer) handleContentBlockStart(event map[string]interfac
 	}
 }
 
+// blockIdentityDiffers reports whether a repeated content_block_start
+// carries a DIFFERENT identity than the block it would overwrite (1864b13b):
+// the block type, and for tool_use blocks the tool id/name.
+func (t *AnthropicTransformer) blockIdentityDiffers(prev *anthropicBlock, blockType string, blockRaw map[string]interface{}) bool {
+	if prev.blockType != blockType {
+		return true
+	}
+	if blockType == "tool_use" {
+		id, _ := blockRaw["id"].(string)
+		name, _ := blockRaw["name"].(string)
+		return prev.toolUseID != id || prev.toolUseName != name
+	}
+	return false
+}
+
 func (t *AnthropicTransformer) handleContentBlockDelta(event map[string]interface{}) ([]byte, error) {
 	idx := getFloat64(event, "index")
 	if idx < 0 || idx > math.MaxInt32 {
@@ -236,6 +275,11 @@ func (t *AnthropicTransformer) handleContentBlockDelta(event map[string]interfac
 	}
 	index := safeFloatToInt(idx)
 
+	if t.malformedIndexes[index] {
+		// 1864b13b: a latched conflicted index — consume everything further
+		// so no glued delta reaches the client after the in-band error.
+		return nil, ErrEventConsumed
+	}
 	block, ok := t.blockMap[index]
 	if !ok {
 		return nil, ErrEventConsumed

@@ -736,3 +736,38 @@ func TestSeenErrorFrameThenCutSingleChargeInterruptCounted(t *testing.T) {
 		t.Fatal("a seen frame must block the served success (the streak must reach the threshold)")
 	}
 }
+
+// TestGluedToolCallStreamFailsClosedAndFailsOver pins 1864b13b (operator
+// decision: fail-closed): a protocol-violating multi-tool stream that omits
+// indices glues every call's identity/args into index 0 — pre-fix the loop
+// received one mangled call (name/id from the last writer, args
+// concatenated) and executed the garbage. The detectable variant (distinct
+// tool ids under one index) must charge the attempt and fail over: no
+// buffer reaches execution.
+func TestGluedToolCallStreamFailsClosedAndFailsOver(t *testing.T) {
+	const sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_aaa\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_bbb\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"\\\"paris\\\"}\"}}]}}]}\n\n" +
+		"data: [DONE]\n\n"
+
+	p := newSlowCallProxy(t, "http://127.0.0.1:1", 0)
+	gw := p.Gateway()
+	target := routing.UpstreamTarget{
+		CoolKey: "test-agent:test-provider:test-model", Model: "test-model", Provider: "test-provider",
+	}
+	action := upstreamAction{
+		Kind:       actionStream,
+		Resp:       &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(sse))},
+		DispatchAt: time.Now(),
+		Cancel:     func() {},
+	}
+	targets := []routing.UpstreamTarget{target}
+
+	buf, out := mcpproxy.HandleBufferedAction(p.mcpHost(), context.Background(), gw, 0, targets, target, time.Minute, "test-agent", action, 0, 0, 0, pipeline.CanarResult{}, nil)
+	if buf != nil || out.Step != mcpproxy.BufferedStepNext {
+		t.Fatalf("a glued multi-tool stream must fail closed and fail over (pre-fix the loop received the glued buffer for execution), got buf!=nil=%v step=%v", buf != nil, out.Step)
+	}
+	detail := gw.AgentState.CBDetailedSnapshot()
+	if got := getFailureCountFromSnapshot(detail, target.CoolKey); got != 1 {
+		t.Fatalf("the glued attempt must charge exactly once, got %d", got)
+	}
+}

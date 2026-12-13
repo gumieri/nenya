@@ -1401,6 +1401,11 @@ func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway,
 			}
 			return nil, bufferedOutcome{Step: BufferedStepStop}
 		}
+		if buf.MalformedAssembly {
+			// 1864b13b: glued tool identities are a failed attempt — the
+			// sweep advances (the failure charged in HandleBufferedStream).
+			return nil, bufferedOutcome{Step: BufferedStepNext}
+		}
 		if buf.EmptyResponse {
 			// The void is a failed attempt: continue the sweep instead of
 			// replaying it (AUD-16 / NENYA-258). When no target remains the
@@ -1436,6 +1441,18 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 		// circuit on a response the gateway rejected), and release the probe
 		// slot the dispatch consumed.
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		return buf, nil
+	}
+	if buf.MalformedAssembly {
+		// 1864b13b (operator decision: fail-closed): a protocol-violating
+		// multi-tool stream glued distinct tool identities under one index —
+		// a failed upstream attempt like any other: charge it, count it, and
+		// let the sweep fail over (the exhaustion path handles it when no
+		// target remains). The glued call list must not execute.
+		gw.Metrics.RecordToolAssemblyConflict("buffered")
+		gw.AgentState.RecordFailure(target, cooldownDuration)
+		gw.Logger.Warn("malformed tool-call assembly from upstream, trying next target",
+			"model", target.Model, "provider", target.Provider, "detail", buf.AssemblyConflictDetail)
 		return buf, nil
 	}
 	if buf.StreamError {

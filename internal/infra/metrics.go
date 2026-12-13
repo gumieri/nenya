@@ -252,7 +252,8 @@ type Metrics struct {
 	inflightReqs   sync.Map
 
 	// Stream interruption metrics
-	streamInterrupts sync.Map
+	streamInterrupts      sync.Map
+	toolAssemblyConflicts sync.Map
 
 	// MCP metrics
 	mcpToolCallsTotal       sync.Map
@@ -1500,6 +1501,17 @@ func (m *Metrics) RecordStreamInterrupt(model, provider, reason string) {
 	e.value.Add(1)
 }
 
+// RecordToolAssemblyConflict counts detected tool-call gluing conflicts
+// (1864b13b, operator decision: fail-closed): a protocol-violating upstream
+// streamed distinct tool identities under one index.
+func (m *Metrics) RecordToolAssemblyConflict(site string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.toolAssemblyConflicts, map[string]string{"site": site})
+	e.value.Add(1)
+}
+
 func (m *Metrics) RecordEmptyStream(model, provider string) {
 	if m == nil {
 		return
@@ -2512,6 +2524,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Total upstream streams killed by idle timeout.", &m.streamStalled)
 	m.writeCounterMap(w, "nenya_stream_interrupts_total",
 		"Total upstream streams interrupted by timeout or network error.", &m.streamInterrupts)
+	m.writeCounterMap(w, "nenya_tool_assembly_conflicts_total",
+		"Total upstream tool-call gluing conflicts detected (distinct identities under one index).", &m.toolAssemblyConflicts)
 	m.writeCounterMap(w, "nenya_empty_stream_total",
 		"Total upstream streams that returned empty body.", &m.emptyStreams)
 	m.writeCounterMap(w, "nenya_stream_continuations_total",

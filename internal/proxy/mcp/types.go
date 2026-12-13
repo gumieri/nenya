@@ -351,6 +351,13 @@ type BufferedSSE struct {
 	// the client is replayed the error, so the attempt must not be charged as a
 	// breaker success.
 	StreamError bool
+	// MalformedAssembly marks a buffer whose tool-call accumulator detected
+	// distinct tool identities glued under one index (1864b13b, operator
+	// decision: fail-closed): a failed upstream attempt — the sweep charges
+	// it and fails over; the glued call list must not execute.
+	MalformedAssembly bool
+	// AssemblyConflictDetail carries the conflict for the log.
+	AssemblyConflictDetail string
 	// EmptyResponse marks a buffer whose HTTP-200 carried NO SSE data frames
 	// at all (empty body, keepalives only, or non-SSE junk): a failed upstream
 	// attempt like any other — counted in the NENYA-160 degradation signal,
@@ -480,6 +487,13 @@ type SSEAccumulator struct {
 	TCArgsAccum map[int]*strings.Builder
 	TCNameAccum map[int]string
 	TCIDAccum   map[int]string
+	// TCIdentityConflict flags the detectable gluing conflict (1864b13b,
+	// operator decision: fail-closed): a DIFFERENT tool id or name arriving
+	// under one index means a protocol-violating emitter is gluing calls.
+	// Identical repetition is legal and idempotent.
+	TCIdentityConflict bool
+	// TCConflictDetail names the conflicting identities for the log.
+	TCConflictDetail string
 	// TCExtraAccum carries Gemini thought signatures (extra_content) seen in
 	// tool_call deltas so synthetic assistant messages keep them inline
 	// (NENYA-51); without this the MCP loop's own history lost the model's

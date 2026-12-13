@@ -91,7 +91,7 @@ func (b *BufferedSSE) Interrupted() bool {
 // round-2: named predicate so HandleStreamThrough's guard and
 // applyRoundOutcome's tail cannot drift).
 func (b *BufferedSSE) servedOutcomeEligible() bool {
-	return !b.StreamError && !b.ExfilBlocked && !b.CanaryBlocked && !b.EmptyResponse && !b.Interrupted()
+	return !b.StreamError && !b.ExfilBlocked && !b.CanaryBlocked && !b.EmptyResponse && !b.MalformedAssembly && !b.Interrupted()
 }
 
 // UsageChunks parses RawBytes ONCE (cached) and returns every data chunk
@@ -480,7 +480,7 @@ func (acc *SSEAccumulator) processToolCallChunk(tc map[string]any) {
 	}
 
 	if id, ok := tc["id"].(string); ok && id != "" {
-		acc.TCIDAccum[idx] = id
+		acc.noteToolID(idx, id)
 	}
 
 	if extra, ok := tc["extra_content"]; ok {
@@ -493,7 +493,7 @@ func (acc *SSEAccumulator) processToolCallChunk(tc map[string]any) {
 	}
 
 	if name, ok := fn["name"].(string); ok && name != "" {
-		acc.TCNameAccum[idx] = name
+		acc.noteToolName(idx, name)
 	}
 
 	if argsAny, ok := fn["arguments"]; ok {
@@ -656,10 +656,10 @@ func (acc *SSEAccumulator) anthropicBlockStart(chunk map[string]any) {
 		return
 	}
 	if id, ok := cb["id"].(string); ok && id != "" {
-		acc.TCIDAccum[idx] = id
+		acc.noteToolID(idx, id)
 	}
 	if name, ok := cb["name"].(string); ok && name != "" {
-		acc.TCNameAccum[idx] = name
+		acc.noteToolName(idx, name)
 	}
 	// Anthropic sends the parsed input at start when it is empty and streams
 	// the rest via input_json_delta — seed the accumulator so a complete
@@ -797,6 +797,30 @@ func boundedIndex(v any) (int, bool) {
 	return int(f), true
 }
 
+// noteToolID records a tool-call id for an index, flagging the detectable
+// gluing conflict (1864b13b, operator decision: fail-closed): a DIFFERENT id
+// under one index means a protocol-violating emitter is gluing two calls
+// into one accumulator — the loop would execute one mangled call and
+// silently lose the second. Identical repetition stays legal and idempotent.
+func (acc *SSEAccumulator) noteToolID(idx int, id string) {
+	if prev, ok := acc.TCIDAccum[idx]; ok && prev != id {
+		acc.TCIdentityConflict = true
+		acc.TCConflictDetail = fmt.Sprintf("index %d: tool id %q conflicts with earlier %q", idx, id, prev)
+		return
+	}
+	acc.TCIDAccum[idx] = id
+}
+
+// noteToolName is noteToolID's name namespace.
+func (acc *SSEAccumulator) noteToolName(idx int, name string) {
+	if prev, ok := acc.TCNameAccum[idx]; ok && prev != name {
+		acc.TCIdentityConflict = true
+		acc.TCConflictDetail = fmt.Sprintf("index %d: tool name %q conflicts with earlier %q", idx, name, prev)
+		return
+	}
+	acc.TCNameAccum[idx] = name
+}
+
 // buildToolCalls assembles the final tool call list from accumulators.
 func (acc *SSEAccumulator) BuildToolCalls() []MCPToolCall {
 	indices := make([]int, 0, len(acc.TCNameAccum))
@@ -864,16 +888,18 @@ func (acc *SSEAccumulator) Result() *BufferedSSE {
 	}
 
 	return &bufferedSSE{
-		RawBytes:         []byte(acc.Raw.String()),
-		ToolCalls:        toolCalls,
-		AssistantMessage: assistantMsg,
-		FinishReason:     acc.FinishReason,
-		HasContent:       acc.HasContent,
-		Model:            acc.Model,
-		ProviderName:     "",
-		ReasoningContent: reasoningStr,
-		StreamError:      acc.StreamError,
-		EmptyResponse:    acc.DataLines == 0,
+		RawBytes:               []byte(acc.Raw.String()),
+		ToolCalls:              toolCalls,
+		MalformedAssembly:      acc.TCIdentityConflict,
+		AssemblyConflictDetail: acc.TCConflictDetail,
+		AssistantMessage:       assistantMsg,
+		FinishReason:           acc.FinishReason,
+		HasContent:             acc.HasContent,
+		Model:                  acc.Model,
+		ProviderName:           "",
+		ReasoningContent:       reasoningStr,
+		StreamError:            acc.StreamError,
+		EmptyResponse:          acc.DataLines == 0,
 	}
 }
 

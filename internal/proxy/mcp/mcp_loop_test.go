@@ -143,3 +143,34 @@ func TestTruncatedBufferedExchangeRecordsNoSuccess(t *testing.T) {
 		}
 	}
 }
+
+// TestToolIdentityConflictDetectedIdenticalRepetitionLegal pins 1864b13b's
+// accumulator detection: distinct tool ids under one index (the absent-index
+// gluing shape) flag TCIdentityConflict with both ids in the detail;
+// identical repetition stays legal. Compile-absent RED disclosed: the flag
+// and helpers did not exist pre-fix (the 74407b84 precedent).
+func TestToolIdentityConflictDetectedIdenticalRepetitionLegal(t *testing.T) {
+	acc := NewSSEAccumulator(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	chunk := func(id string) map[string]any {
+		return map[string]any{
+			"id":   id,
+			"type": "function",
+			"function": map[string]any{
+				"name":      "get_weather",
+				"arguments": "{\"city\":\"paris\"}",
+			},
+		}
+	}
+	acc.processToolCallChunk(chunk("call_aaa"))
+	acc.processToolCallChunk(chunk("call_aaa")) // identical repetition: legal
+	if acc.TCIdentityConflict {
+		t.Fatal("identical repetition must stay legal")
+	}
+	acc.processToolCallChunk(chunk("call_bbb")) // distinct id, same index 0
+	if !acc.TCIdentityConflict {
+		t.Fatal("a distinct tool id under one index must flag the gluing conflict (pre-fix it silently overwrote)")
+	}
+	if !strings.Contains(acc.TCConflictDetail, "call_aaa") || !strings.Contains(acc.TCConflictDetail, "call_bbb") {
+		t.Fatalf("the conflict detail must name both ids, got %q", acc.TCConflictDetail)
+	}
+}
