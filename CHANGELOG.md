@@ -2,13 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
-
-### Changed
-
-- **Auth-denial reason renamed for the decode-budget backpressure 503** (1105c62b, operator decision 2026-12-13): `nenya_auth_denials_total` samples produced by the request-decompression budget refusal now carry `reason="decode_failed"` instead of the previously odd `reason="rate_limited"` — the refusal is a decompression-budget backpressure, not a rate limit. Genuine per-key RPM rate-limit denials keep `reason="rate_limited"`. **Migration:** the shipped Grafana dashboard (`deploy/grafana-nenya-dashboard.json`) groups denials by `reason` and needs no change; external dashboards or alerts hardcoded to the old value must switch to `reason="decode_failed"`.
-
-## [0.22.0] - 2026-12-11
+## [0.22.0] - 2026-12-13
 
 ### Added
 
@@ -23,6 +17,16 @@ All notable changes to this project will be documented in this file.
 - **Gzip request bodies** accepted with decompressed-size accounting (atomic budget, framing-reset pin)
 - **Head-await** on `/v1/responses` and `/proxy/*` SSE: first effective frame before the first client write (real breaker charge, stall-bounded reads, honest kinds)
 - **Reasoning-class header-wait headroom** (10m default) · **affinity header family** emission (one identity, every provider spelling) · **empty-assistant content normalization** on tool-call turns · **TTL-aware cache-warmth freshness window** (1h prefixes stay warm)
+- **Exchanged/short-lived provider credentials (RFC 8693 token exchange)**: STS token exchange with pre-rotation proactive refresh — request-scoped refresh policy, per-gateway exchange registries with asynchronous seeding, reload reconciliation (a still-configured exchanged credential going credential-less refuses the reload), detached-entry identity guard, exchange-aware auth injection that refuses the subject fallback, exchange metrics + accounts-overlap validation, and STS error classification mapped into the error taxonomy (d2e00e40)
+- **Upstream MCP OAuth wired onto the transports + credential lifecycle**: the grant runs out of the boot-critical path; single-flight refresh with store interning and negotiation hardening; grant-slot re-claim on sibling death; bounded re-probe with honest caps; `needs_auth` surfacing after fenced refresh (7915dcf5 slice 2, 823eaaa7)
+- **Per-identity output ceilings + admin-surface permission sweep** (72939dae)
+- **POST /v1/messages/count_tokens** (6e4343be): the NENYA-157 calibrated composed estimate served gateway-consistently — no upstream call, the same measure dispatch budgets use
+- **Failover attribution** (88839603): `X-Nenya-Attempted-Failovers` + `X-Nenya-Failover-Reason` headers; exhaustion answers 503 `targets_failed`/`targets_skipped` — skipped targets stay off the headers
+- **Client-facing SSE keepalive before the first token** (9ded4c57), disabled on continuations and the reasoning-flag disable paths
+- **Cache-stable tool declarations (NENYA-396)** — constant deferred-tool anchor + TTL preservation; **canonical cooldown/breaker keys across model spellings (NENYA-395)**; **earliest recovery instant surfaced on bench-driven rejections (NENYA-398)**; **model-aware client resolution for the engine chain (NENYA-410)**
+- **Reasoning header-wait headroom extended to the passthrough dispatches** (embeddings + system-one remain provider-only; b37877e5)
+- **Hot-path hygiene batch (8c5722d1)**: streaming dispatches to stream_options-capable targets always carry `include_usage=true` (usage accounting never depends on client opt-in; `openai-responses` excluded — usage is native there); request-reader prealloc from Content-Length; two-phase image header probe (JPEG-only escalation to the full window); dispatch-age success guard — a stale in-flight success can no longer clear an Open circuit or count toward HalfOpen recovery (`RecordSuccessFreshAt`); policy-identical SIGHUP reloads skip the chain build + swap (`nenya_reload_skipped_total`; validation still gates the skip)
+- **Explicit H2 liveness config + idle-connection pool floor** (754306f6)
 
 ### Fixed
 
@@ -32,10 +36,20 @@ All notable changes to this project will be documented in this file.
 - **Streaming/adapter review rounds 1–4**: consumed deltas never start clocks, exact caps, escape trim, coherent streaming markers, guarded tool_choice, typed degradation for Anthropic server-side tool search
 - **Exfil NENYA-147 boundary pins**: normalization-sensitive splits, streaming artifact boundary, EOF evaluation, audit corrections
 - `max_body_bytes` upper sanity bound (budget-overflow footgun); primary-path decode denial attribution
+- **ExfilGuard hold-back is per-surface (NENYA-427)**: a withheld reasoning tail held back in the exfil channel can never reach the answer channel — per-surface flush attribution, and the per-key window-isolation pin binding the shared-window mutation (6c63c64, fe696e3, 98f47ed)
+- **Mid-stream failure semantics (NENYA-406/407/434)**: mid-stream in-band terminals carry structured `error_kind`; live upstream mid-stream error frames forward as structured retryable terminals through the observer contracts; the gateway error `error_kind` is hoisted to the top level and `ErrTooLong` blames `provider_error` (ffd153e, 350f250, 1c20a98, d2923f9)
+- **Compound stream shapes route to the NENYA-27 cut contract** — a synthesized terminal plus a live upstream error frame can no longer escape the sanitized-terminal cooldown (2f1c80a3)
+- **Tool-call assembly fails closed on glued calls** — index-less/malformed upstream streams no longer silently glue multi-tool calls (1864b13b)
+- **Charging/sticky (NENYA-411/433)**: a charged empty stream fails over under lenient sticky; the charged-this-sweep gate unblocks lenient sticky failover (d130a9c1)
+- **Truncated buffered MCP streams count interrupts, never a success** (74407b84) — truncation detected from parsed terminal evidence
+- **OAuth hardening**: a 4xx token response is never retried without an OAuth error object (60f362af); the last terminal breaker state write is gated on BYOK (5db600d1, AUD-14)
 
 ### Changed
 
 - Charging-invariant pins (truncated/empty-200, declined relay, exhaustion relay, reservation release, recency corrective slot); mutation-observable assertions for nested-close/frontmatter pins; US spelling per misspell gate
+- **Auth-denial metric honesty (1105c62b, operator decision 2026-12-13)**: the decode-budget backpressure 503 records `reason="decode_failed"` instead of the odd `rate_limited` — a decompression-budget refusal is not a rate limit. Genuine RPM rate-limits keep `rate_limited`. **Migration:** the shipped Grafana panel groups denials by `reason` (no change); external alerts hardcoded to the old value must switch to `decode_failed`. The enumerated vocabulary gained `decode_failed` + `admin_required` (AGENTS.md §16, docs/SECURITY.md)
+- **Gates run uncached**: `mise run quality` and the CI test step carry `-count=1` — cached test results had hidden a CI-caught DAG violation (18ced8d1, 1fb208f4)
+- **Docs**: spotlight per-agent override sentence corrected vs the skills sub-field (12b152bd); NENYA-405 residual cosmetics — route inventories, sub-path pin row, RBAC admin-loop delegation, admin-only preview docs (74b28dbf)
 
 *Full per-commit list: see the GitHub release page (auto-generated).*
 
