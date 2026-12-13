@@ -236,6 +236,10 @@ type cbProbe struct {
 	cb    *resilience.CircuitBreaker
 	key   string
 	armed bool
+	// createdAt is the admission instant (8c5722d1 item 4): the probe's
+	// success resolution is guarded on it, so a stale pre-failure dispatch
+	// resolving late cannot close a circuit it never probed.
+	createdAt time.Time
 }
 
 // admitCB consults the route's circuit gate. denied=true means the circuit
@@ -248,7 +252,7 @@ func admitCB(gw *gateway.NenyaGateway, key string) (probe *cbProbe, denied bool)
 	if !gw.AgentState.CB.Allow(key) {
 		return nil, true
 	}
-	return &cbProbe{cb: gw.AgentState.CB, key: key, armed: true}, false
+	return &cbProbe{cb: gw.AgentState.CB, key: key, armed: true, createdAt: time.Now()}, false
 }
 
 // success resolves the slot as a healthy dispatch.
@@ -257,7 +261,7 @@ func (p *cbProbe) success() {
 		return
 	}
 	p.armed = false
-	p.cb.RecordSuccess(p.key)
+	p.cb.RecordSuccessFreshAt(p.key, p.createdAt)
 }
 
 // failure resolves the slot as a provider fault (charged toward the

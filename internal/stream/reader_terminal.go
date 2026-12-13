@@ -51,8 +51,15 @@ func (r *SSETransformingReader) handleScannerDone() {
 		r.classifyCleanEOF()
 		r.err = io.EOF
 	case bufio.ErrTooLong:
+		// NENYA-434 kind choice: the trigger is an UPSTREAM pathology —
+		// the provider emitted an SSE line beyond the scanner's maximum
+		// buffer — so the injected terminal blames provider_error, not
+		// internal_error (which operators read as a gateway bug). The
+		// gateway-side sibling guard ("transformed output exceeded
+		// maximum size", reader.go) keeps internal_error deliberately:
+		// that limit is the gateway's own transformer bound.
 		slog.Warn("SSE scanner error: line too long, injecting gateway_error")
-		r.injectErrorBuffer("upstream SSE line exceeded maximum scanner buffer")
+		r.injectErrorBuffer("upstream SSE line exceeded maximum scanner buffer", "provider_error")
 		r.err = r.scanner.Err()
 	default:
 		slog.Warn("SSE scanner error", "err", r.scanner.Err())
@@ -181,13 +188,8 @@ func (r *SSETransformingReader) classifyCleanEOF() {
 		// is not an empty-200 degradation signal.
 		slog.Debug("SSE scanner ended on an upstream error frame; no injection",
 			"has_transformer", r.transformer != nil)
-		// NENYA-205: the exfil guard's withheld last fragment must reach
-		// the client even on this ending — the error frame went out live,
-		// but a fragment withheld before it is still outstanding (the normal
-		// drain hooks fire at the raw terminal and at the finish cells,
-		// neither of which an error-terminal stream reached).
-		if held, heldOK := r.synthesizeHeldFlush(); heldOK {
-			r.buffer = r.appendSSEEvent(nil, held)
+		if tail := r.composeErrorTerminalTail(); len(tail) > 0 {
+			r.buffer = tail
 			r.pos = 0
 			r.lastLineBlank = true
 		}
@@ -199,7 +201,7 @@ func (r *SSETransformingReader) classifyCleanEOF() {
 		}
 		slog.Warn("SSE scanner ended without [DONE] marker and no content, injecting gateway_error",
 			"has_transformer", r.transformer != nil)
-		r.injectErrorBuffer("upstream stream ended without [DONE]")
+		r.injectErrorBuffer("upstream stream ended without [DONE]", "provider_error")
 	default:
 		if r.suppressCutError {
 			slog.Debug("SSE scanner ended without [DONE] mid-generation, cut error suppressed for continuation",
@@ -210,7 +212,7 @@ func (r *SSETransformingReader) classifyCleanEOF() {
 		slog.Warn("SSE scanner ended without [DONE] marker mid-generation, injecting gateway_error",
 			"has_transformer", r.transformer != nil,
 			"saw_content", r.sawContent)
-		r.injectErrorBuffer("upstream stream ended without [DONE]")
+		r.injectErrorBuffer("upstream stream ended without [DONE]", "provider_error")
 	}
 }
 
@@ -247,21 +249,26 @@ func (r *SSETransformingReader) injectDoneOnly() {
 }
 
 // injectErrorBuffer creates a gateway_error SSE event + [DONE] and places it
-// in r.buffer so the client receives the error before EOF. A nil-transformer
+// in r.buffer so the client receives the error before EOF. The structured
+// error_kind rides at the payload's top level (NENYA-406: the error
+// taxonomy's programmatic diagnostics field — the dominant in-band
+// terminal convention in this repo carries it there, e.g. the
+// stall/timeout frames). A nil-transformer
 // passthrough that carried Responses-format frames instead gets a
 // Responses-native error event (injectResponsesErrorBuffer) — a chat-shaped
 // payload plus a stray [DONE] would land on a stream the client parses by
 // event name (NENYA-346). The gate is ANY Responses frame (not just text
 // deltas): a stream cut before its first text delta — or one that only
 // streamed argument deltas — is still Responses-format to its client.
-func (r *SSETransformingReader) injectErrorBuffer(message string) {
+func (r *SSETransformingReader) injectErrorBuffer(message, errorKind string) {
 	if r.transformer == nil && r.sawResponsesFrame {
-		r.injectResponsesErrorBuffer(message)
+		r.injectResponsesErrorBuffer(message, errorKind)
 		return
 	}
 	r.injectedError = true
 	slog.Warn("injecting gateway_error into stream", "message", message, "sawDone", r.sawDone)
 	errPayload, err := json.Marshal(map[string]any{
+		"error_kind": errorKind,
 		"error": map[string]any{
 			"message": message,
 			"type":    "gateway_error",
@@ -269,7 +276,7 @@ func (r *SSETransformingReader) injectErrorBuffer(message string) {
 	})
 	if err != nil {
 		slog.Error("failed to marshal error payload", "error", err, "message", message)
-		errPayload = []byte(`{"error":{"message":"internal error","type":"gateway_error"}}`)
+		errPayload = []byte(`{"error_kind":"internal_error","error":{"message":"internal error","type":"gateway_error"}}`)
 	}
 	held, heldOK := r.synthesizeHeldFlush()
 	var buf []byte
@@ -287,7 +294,7 @@ func (r *SSETransformingReader) injectErrorBuffer(message string) {
 		var errMap map[string]any
 		if err := json.Unmarshal(errPayload, &errMap); err != nil {
 			slog.Error("failed to unmarshal error payload for observer", "error", err)
-			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error"}, GatewayInjected: true})
+			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error", "error_kind": errorKind}, GatewayInjected: true})
 		} else {
 			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: errMap, GatewayInjected: true})
 		}
@@ -298,19 +305,22 @@ func (r *SSETransformingReader) injectErrorBuffer(message string) {
 // nil-transformer passthrough that carried Responses-format frames
 // (NENYA-346): `event: error` + a typed data payload, no [DONE] — a
 // chat-shaped gateway_error payload plus a stray [DONE] data line would
-// corrupt a stream the client parses by event name. The held exfil tail
-// composes ahead of the frame (NENYA-205: the tail reaches the client
-// whatever the ending).
-func (r *SSETransformingReader) injectResponsesErrorBuffer(message string) {
+// corrupt a stream the client parses by event name. The structured
+// error_kind rides in the payload (NENYA-406: programmatic diagnostics
+// parity with the chat terminal). The held exfil tail composes ahead of
+// the frame (NENYA-205: the tail reaches the client whatever the
+// ending).
+func (r *SSETransformingReader) injectResponsesErrorBuffer(message, errorKind string) {
 	r.injectedError = true
 	slog.Warn("injecting gateway_error into responses stream", "message", message)
 	errPayload, err := json.Marshal(map[string]any{
-		"type":    "error",
-		"code":    "gateway_error",
-		"message": message,
+		"type":       "error",
+		"code":       "gateway_error",
+		"message":    message,
+		"error_kind": errorKind,
 	})
 	if err != nil {
-		errPayload = []byte(`{"type":"error","code":"gateway_error","message":"internal error"}`)
+		errPayload = []byte(`{"type":"error","code":"gateway_error","message":"internal error","error_kind":"internal_error"}`)
 	}
 	held, heldOK := r.synthesizeHeldFlush()
 	var buf []byte
@@ -334,11 +344,89 @@ func (r *SSETransformingReader) injectResponsesErrorBuffer(message string) {
 		var errMap map[string]any
 		if err := json.Unmarshal(errPayload, &errMap); err != nil {
 			slog.Error("failed to unmarshal error payload for observer", "error", err)
-			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error"}, GatewayInjected: true})
+			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: map[string]any{"message": message, "type": "gateway_error", "error_kind": errorKind}, GatewayInjected: true})
 		} else {
 			r.observer.OnSSEEvent(SSEEvent{Type: "error", Data: errMap, GatewayInjected: true})
 		}
 	}
+}
+
+// captureUpstreamErrorMessage records the LAST upstream error frame's
+// message (NENYA-407): the error-terminal classification forwards it
+// inside the gateway's structured retryable terminal, so the client
+// keeps the upstream's detail alongside the gateway classification.
+// The error object's message wins; a message-less error object falls
+// through to the frame's top-level message (review round 1, C2).
+func (r *SSETransformingReader) captureUpstreamErrorMessage(parsed map[string]interface{}) {
+	if errObj, ok := parsed["error"].(map[string]any); ok {
+		if msg, ok := errObj["message"].(string); ok && msg != "" {
+			r.upstreamErrorMessage = msg
+			return
+		}
+	}
+	if msg, ok := parsed["message"].(string); ok && msg != "" {
+		r.upstreamErrorMessage = msg
+	}
+}
+
+// appendUpstreamErrorTerminal composes the NENYA-407 structured retryable
+// terminal for a chat passthrough error-terminal stream: the upstream's
+// message inside a gateway_error-typed object, the top-level error_kind
+// (provider_error — the retryable provider-fault kind the breaker
+// already charged), and the chat [DONE] sentinel. The reader's
+// injectedError flag is set here, on a successful append — a failed
+// marshal appends nothing and must not classify the stream (review
+// round 1, C1).
+func (r *SSETransformingReader) appendUpstreamErrorTerminal(tail []byte) []byte {
+	msg := r.upstreamErrorMessage
+	if msg == "" {
+		msg = "upstream returned an error"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"error_kind": "provider_error",
+		"error": map[string]any{
+			"message": msg,
+			"type":    "gateway_error",
+		},
+	})
+	if err != nil {
+		return tail
+	}
+	tail = r.appendSSEEvent(tail, append([]byte("data: "), payload...))
+	tail = append(tail, "data: [DONE]\n\n"...)
+	r.injectedError = true
+	return tail
+}
+
+// composeErrorTerminalTail composes an error-terminal stream's client
+// tail: the held exfil fragment first (NENYA-205 — the tail reaches the
+// client whatever the ending), then the NENYA-407 structured retryable
+// terminal for chat passthrough clients. Converted (transformer) and
+// Responses-native streams keep their upstream frames unconverted — for
+// an error frame that is the RAW frame (the transformer does not
+// convert error frames), carried unclassified: a recorded limitation
+// (NENYA-407 review, M4), unchanged by NENYA-407, which deliberately
+// scopes the synthesized terminal to streams whose client format is
+// unambiguous. "Unconverted" is about the upstream FRAMES only — the
+// composed tail itself remains a gateway addition (held fragment,
+// synthesized terminal; NENYA-434 doc fix: the earlier "exactly as the
+// upstream produced it" overstated). The proxy gates cache and
+// auto-save on EndedOnErrorTerminal, so the failed converted stream is
+// still never cached or auto-saved. A continuation-armed reader
+// (suppressCutError) gets no synthesized terminal at all: the raw
+// error frame is the last upstream word and the stream stays
+// cut-classified for tryContinueStream (review round 1, M3) —
+// synthesizing would deliver gateway_error + [DONE] and then append a
+// fresh continuation stream after the sentinel.
+func (r *SSETransformingReader) composeErrorTerminalTail() []byte {
+	var tail []byte
+	if held, heldOK := r.synthesizeHeldFlush(); heldOK {
+		tail = r.appendSSEEvent(tail, held)
+	}
+	if r.transformer == nil && !r.sawResponsesFrame && !r.suppressCutError {
+		tail = r.appendUpstreamErrorTerminal(tail)
+	}
+	return tail
 }
 
 // drainAfterScanDone returns any injected error buffer data before signaling
@@ -467,7 +555,13 @@ func (r *SSETransformingReader) composePreTerminal(parsed map[string]interface{}
 	if preTerminal == nil {
 		return argsPre
 	}
-	return append(argsPre, preTerminal...)
+	// NENYA-427 review round 2: the two drains are mutually exclusive on
+	// every chunk shape today (args-completion markers and raw terminals
+	// do not co-occur), but the junction is cheap to make safe.
+	// argsPre already ends with exactly one '\n', so appending ONE more
+	// forms the canonical blank-line event separator (round 3: the
+	// round-2 version appended two, leaving one superfluous blank line).
+	return append(append(argsPre, '\n'), preTerminal...)
 }
 
 // drainHeldAtRawTerminal drains the exfil guard's held tail when the RAW
@@ -689,36 +783,52 @@ func (r *SSETransformingReader) synthesizeHeldFlush() ([]byte, bool) {
 	if r.discarding || r.exfilGuard == nil || r.exfilGuard.IsBlocked() {
 		return nil, false
 	}
-	held, action := r.exfilGuard.Flush()
-	if held == "" || action == ActionBlock {
-		// A no-op Flush still disarms the guard (drained=true is set before
-		// the empty check): re-arm so a pre-terminal drain on an empty hold
-		// cannot open a pass-through window for later chunks (AUD-02).
-		r.exfilGuard.Rearm()
-		return nil, false
+	tails := r.exfilGuard.FlushAll()
+	// FlushAll disarms the guard (drained=true) even when every bucket
+	// was empty: re-arm so a pre-terminal drain on an empty hold cannot
+	// open a pass-through window for later chunks, and so a tail whose
+	// payload cannot be built does not leave the guard permanently
+	// pass-through (AUD-02) — the re-arm below runs on every path.
+	defer r.exfilGuard.Rearm()
+	var out []byte
+	for _, tail := range tails {
+		if tail.Tail == "" || tail.Action == ActionBlock {
+			// A blocked tail is suppressed — nothing held can outlive a
+			// block (the guard stays flipped for the IsBlocked callers).
+			continue
+		}
+		surface, ok := r.lastSurfaces[tail.Key]
+		if !ok {
+			// Unreachable in practice: a hold requires prior content on
+			// its own key, which recorded the surface. Fall back to the
+			// stream's last surface (and its OpenAI-text default shape).
+			surface = r.lastSurface
+		}
+		encoded := buildExfilFlushChunk(surface, tail.Tail)
+		if encoded == nil {
+			continue
+		}
+		frame := r.transformSSEData(append([]byte("data: "), encoded...))
+		if len(frame) == 0 {
+			continue
+		}
+		// NENYA-346: a passthrough (nil transformer) synthetic Responses
+		// event must carry its event: line — strict Responses SDKs
+		// dispatch on event names and skip data-only frames. Applied per
+		// tail: a reasoning bucket and a content bucket can flush in the
+		// same drain with different shapes (NENYA-427).
+		if r.transformer == nil && surface.responses {
+			frame = append([]byte("event: response.output_text.delta\n"), frame...)
+		}
+		if len(out) > 0 {
+			// Separate the composed events; the caller's framing adds the
+			// trailing separator.
+			out = append(out, '\n', '\n')
+		}
+		out = append(out, frame...)
 	}
-	encoded := buildExfilFlushChunk(r.lastSurface, held)
-	if encoded == nil {
-		// Same disarm-window class as below: Flush already set drained, so
-		// re-arm even when the payload cannot be built (AUD-02).
-		r.exfilGuard.Rearm()
-		return nil, false
-	}
-	out := r.transformSSEData(append([]byte("data: "), encoded...))
-	// The composition is complete: re-enable filtering so a drain triggered
-	// before the real end of stream (pre-terminal hook) cannot leave the
-	// guard permanently pass-through (AUD-02).
-	r.exfilGuard.Rearm()
 	if len(out) == 0 {
 		return nil, false
-	}
-	// NENYA-346: a passthrough (nil transformer) synthetic Responses event
-	// must carry its event: line — strict Responses SDKs dispatch on event
-	// names and skip data-only frames. The transformer path emits data
-	// lines; the caller's framing turns the composed bytes into a complete
-	// frame either way.
-	if r.transformer == nil && r.lastSurface.responses {
-		out = append([]byte("event: response.output_text.delta\n"), out...)
 	}
 	return out, true
 }

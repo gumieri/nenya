@@ -285,3 +285,71 @@ func TestServeContinuityIssues(t *testing.T) {
 		}
 	})
 }
+
+// TestResolveExchangeSubjectReferences pins the explicit-subject resolution
+// for provider_key_exchange entries (issue d2e00e40): env:/file: subjects
+// resolve into ProviderKeyExchangeSubjects at load (fail-closed like the
+// provider-key resolver); a non-reference subject and unresolvable
+// references error out.
+func TestResolveExchangeSubjectReferences(t *testing.T) {
+	t.Setenv("STS_SUBJECT_REF_TEST", "resolved-subject-cred")
+	secrets := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "env:STS_SUBJECT_REF_TEST"},
+		},
+	}
+	if err := ResolveExchangeSubjectReferences(secrets, t.TempDir(), time.Second); err != nil {
+		t.Fatalf("env subject must resolve: %v", err)
+	}
+	if got := secrets.ProviderKeyExchangeSubjects["sts"]; got != "resolved-subject-cred" {
+		t.Fatalf("resolved env subject = %q, want resolved-subject-cred", got)
+	}
+
+	dir := t.TempDir()
+	subjPath := filepath.Join(dir, "subject")
+	if err := os.WriteFile(subjPath, []byte("file-subject-cred"), 0o600); err != nil {
+		t.Fatalf("write subject file: %v", err)
+	}
+	fileSecrets := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "file:" + subjPath},
+		},
+	}
+	if err := ResolveExchangeSubjectReferences(fileSecrets, dir, time.Second); err != nil {
+		t.Fatalf("file subject must resolve: %v", err)
+	}
+	if got := fileSecrets.ProviderKeyExchangeSubjects["sts"]; got != "file-subject-cred" {
+		t.Fatalf("resolved file subject = %q, want file-subject-cred", got)
+	}
+
+	inline := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "inline-literal"},
+		},
+	}
+	if err := ResolveExchangeSubjectReferences(inline, dir, time.Second); err == nil {
+		t.Fatalf("an inline (non-reference) subject must fail closed")
+	}
+
+	missingEnv := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "env:STS_SUBJECT_REF_DEFINITELY_UNSET_42"},
+		},
+	}
+	if err := ResolveExchangeSubjectReferences(missingEnv, dir, time.Second); err == nil {
+		t.Fatalf("a missing env subject must fail closed")
+	}
+
+	missingFile := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "file:" + filepath.Join(dir, "definitely-missing")},
+		},
+	}
+	if err := ResolveExchangeSubjectReferences(missingFile, dir, time.Second); err == nil {
+		t.Fatalf("a missing file subject must fail closed")
+	}
+
+	if err := ResolveExchangeSubjectReferences(nil, dir, time.Second); err != nil {
+		t.Fatalf("nil secrets must be a no-op: %v", err)
+	}
+}

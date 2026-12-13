@@ -165,7 +165,10 @@ func (p *Proxy) forwardEmbeddingsRequest(o forwardOpts) {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		r, fetchErr := o.gw.ClientFor(o.providerName).Do(req)
+		// b37877e5: reasoning-class models ride ClientForModel's header-wait
+		// headroom (Gateway Hardening II) — the fleet's 30s cannot govern a
+		// model that legitimately sits silent before the first byte.
+		r, fetchErr := o.gw.ClientForModel(o.providerName, o.modelName).Do(req)
 		if fetchErr != nil {
 			if r != nil {
 				_ = r.Body.Close()

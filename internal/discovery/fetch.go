@@ -72,6 +72,11 @@ type DiscoveryFetcher struct {
 	metrics      *infra.Metrics
 	maxAttempts  int
 	keyProvider  ProviderKeyProvider
+	// exchangeConfigured, when set, reports whether a provider's credential
+	// is exchange-managed (issue d2e00e40): injectAuth must then serve the
+	// exchanged token or REFUSE — provider.APIKey is the subject credential
+	// and is never a fallback (GHSA-vjv9).
+	exchangeConfigured func(providerName string) bool
 }
 
 // ProviderKeyProvider is a callback to retrieve provider API keys.
@@ -126,6 +131,15 @@ func (df *DiscoveryFetcher) WithKeyProvider(kp ProviderKeyProvider) *DiscoveryFe
 	return df
 }
 
+// WithExchangeConfigured sets the predicate injectAuth consults to forbid
+// the static-key fallback for exchange-managed credentials (issue d2e00e40):
+// for a configured provider the injected value must be the exchanged token
+// or the fetch must refuse — never the provider_keys subject.
+func (df *DiscoveryFetcher) WithExchangeConfigured(f func(providerName string) bool) *DiscoveryFetcher {
+	df.exchangeConfigured = f
+	return df
+}
+
 // clientFor selects the HTTP client for a provider's discovery fetch: the
 // ollama client (explicit-only policy, loopback-safe) for Ollama engines —
 // matched by registry name or api_format like the runtime transport policy —
@@ -159,7 +173,12 @@ func (df *DiscoveryFetcher) FetchAll(ctx context.Context, providers map[string]*
 				hasKey = len(keyBytes) > 0
 			}
 		}
-		if !hasKey && p.AuthStyle != config.AuthStyleNone {
+		// Exchange-configured keys are ATTEMPTED even when the token has
+		// not seeded yet (review round 2, MAJOR-1): the seed may land
+		// mid-run, and an absent token surfaces as a visible injectAuth
+		// refusal — never a silent skip of a configured provider.
+		exchangeKey := df.exchangeConfigured != nil && df.exchangeConfigured(name)
+		if !hasKey && !exchangeKey && p.AuthStyle != config.AuthStyleNone {
 			logger.Debug("skipping model discovery: no API key", "provider", name)
 			continue
 		}
@@ -485,6 +504,19 @@ func injectAuth(req *http.Request, providerName string, provider *config.Provide
 	a := adapter.ForProviderWithAuth(providerName, provider.AuthStyle)
 	if a == nil {
 		return nil
+	}
+	if df != nil && df.exchangeConfigured != nil && df.exchangeConfigured(providerName) {
+		// GHSA-vjv9 guard (issue d2e00e40): for an exchange-configured key
+		// provider.APIKey is the SUBJECT credential — never a fallback.
+		// Serve the exchanged token or refuse: fetchWithRetry wraps this
+		// refusal as a PermanentError, aborting the fetch instead of
+		// sending an unauthenticated or subject-bearing request.
+		if df.keyProvider != nil {
+			if keyBytes, ok := df.keyProvider(providerName); ok {
+				return a.InjectAuth(req, string(keyBytes))
+			}
+		}
+		return fmt.Errorf("exchanged credential unavailable for provider %q: refusing discovery auth (subject fallback forbidden)", providerName)
 	}
 	if df != nil && df.keyProvider != nil {
 		if keyBytes, ok := df.keyProvider(providerName); ok {

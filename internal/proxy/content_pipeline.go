@@ -179,7 +179,7 @@ func buildWindowDeps(gw *gateway.NenyaGateway) pipeline.WindowDeps {
 	jc := gw.Config.Governance.Judgments["summary_fidelity"]
 	return pipeline.WindowDeps{
 		Logger:    gw.Logger,
-		ClientFor: gw.ClientFor,
+		ClientFor: gw.ClientForModel,
 		Providers: gw.Providers,
 		InjectAPIKey: func(providerName string, headers http.Header) error {
 			return routing.InjectAPIKeyWithGateway(providerName, gw, headers)

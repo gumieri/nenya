@@ -59,6 +59,13 @@ func ValidateConfigurationWithPing(ctx context.Context, cfg *Config, secrets *Se
 
 	errors := collectValidationErrors(ctx, cfg, providers, pingProviders, logger)
 	errors = append(errors, validateKeyLimits(cfg, secrets)...)
+	// Issue d2e00e40: exchanged-credential config is validated here so that
+	// -validate and the SIGHUP reload reject an unsafe exchange document.
+	errors = append(errors, validateProviderKeyExchange(secrets)...)
+	// Issue d2e00e40 (review round 1 m6): an exchanged key that also
+	// configures provider accounts silently strands the accounts — reject
+	// the overlap at boot/-validate/SIGHUP.
+	errors = append(errors, validateExchangeAccountsOverlap(cfg, secrets)...)
 	// NENYA-196: identity-referencing configuration is checked here so that
 	// -validate and the SIGHUP reload reject an unsafe document; boot runs the
 	// same checks via ValidateConfigReferences.
@@ -168,6 +175,7 @@ func collectValidationErrors(ctx context.Context, cfg *Config, providers map[str
 	errors = append(errors, validateUpstreamTimeoutSeconds(cfg.Governance.UpstreamTimeoutSeconds)...)
 	errors = append(errors, validateReasoningHeaderWaitSeconds(cfg.Governance.ReasoningHeaderWaitSeconds)...)
 	errors = append(errors, validateStreamStallTimeoutSeconds(cfg.Server.StreamStallTimeoutSeconds)...)
+	errors = append(errors, validateStreamKeepaliveIntervalSeconds(cfg.Server.StreamKeepaliveIntervalSeconds)...)
 	errors = append(errors, validateStreamIdleTimeoutSeconds(cfg.Governance.StreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateThinkingStreamIdleTimeoutSeconds(cfg.Governance.ThinkingStreamIdleTimeoutSeconds)...)
 	errors = append(errors, validateBootstrapBufferBytes(cfg.Governance.StreamBootstrapBufferBytes)...)
@@ -616,11 +624,26 @@ func validateInjectionConfig(cfg *Config, logger *slog.Logger) []string {
 	return errs
 }
 
+// validateMCPToolStability checks the NENYA-396 tool_stability_ttl_seconds
+// surface: negative values are rejected, and stability requires relevance
+// selection (tool_search > 0) — mirroring the tool_search_floor rules.
+func validateMCPToolStability(name string, mcpCfg *AgentMCPConfig) []string {
+	var errors []string
+	if mcpCfg.ToolStabilityTTLSeconds < 0 {
+		errors = append(errors, fmt.Sprintf("agents.%s.mcp.tool_stability_ttl_seconds %d: must not be negative (0 disables stability)", name, mcpCfg.ToolStabilityTTLSeconds))
+	}
+	if mcpCfg.ToolStabilityTTLSeconds > 0 && mcpCfg.ToolSearch <= 0 {
+		errors = append(errors, fmt.Sprintf("agents.%s.mcp.tool_stability_ttl_seconds set but tool_search is off: stability requires selection enabled", name))
+	}
+	return errors
+}
+
 // validateMCPToolSurfaces validates the MCP tool-injection policy knobs
 // (NENYA-162): tool_search is non-negative, include/exclude entries are
 // non-empty printable-ASCII names or globs, and tool_search_floor entries are
 // EXACT names (the floor matches by equality, so a glob would silently never
-// match).
+// match), and tool_stability_ttl_seconds is validated by
+// validateMCPToolStability below.
 func validateMCPToolSurfaces(cfg *Config) []string {
 	var errors []string
 	for name, agent := range cfg.Agents {
@@ -638,6 +661,7 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 				errors = append(errors, fmt.Sprintf("agents.%s.mcp.tool_search_floor %q: must be an exact non-empty tool name without glob metacharacters or control characters", name, pat))
 			}
 		}
+		errors = append(errors, validateMCPToolStability(name, agent.MCP)...)
 	}
 	for name, server := range cfg.MCPServers {
 		if server.OAuth != nil {
@@ -1427,15 +1451,38 @@ func validateProviderOptionFields(name string, provider *ProviderConfig) []strin
 	return errors
 }
 
+// validateProviderTransportKnobs checks the transport-level timeout and
+// pool-floor knobs for one provider (754306f6 added the H2 liveness windows
+// and the pool floor): negatives would poison the transport's duration
+// arithmetic, and values beyond the caps would defeat the bounded-estimate
+// doctrine.
+func validateProviderTransportKnobs(name string, provider *Provider) []string {
+	var errors []string
+	if provider.ResponseHeaderTimeoutSeconds < 0 {
+		errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds must be non-negative (set to 0 to fall back to timeout_seconds or the 30s default), got %d", name, provider.ResponseHeaderTimeoutSeconds))
+	}
+	if provider.ResponseHeaderTimeoutSeconds > MaxTimeoutSeconds {
+		errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds exceeds maximum allowed value (%d seconds / 24 hours), got %d", name, MaxTimeoutSeconds, provider.ResponseHeaderTimeoutSeconds))
+	}
+	if provider.H2PingTimeoutSeconds < 0 {
+		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds must be non-negative (0 = Go default), got %d", name, provider.H2PingTimeoutSeconds))
+	}
+	if provider.H2PingTimeoutSeconds > MaxH2PingTimeoutSeconds {
+		errors = append(errors, fmt.Sprintf("providers[%q].h2_ping_timeout_seconds exceeds maximum allowed value (%d seconds / 1 hour), got %d", name, MaxH2PingTimeoutSeconds, provider.H2PingTimeoutSeconds))
+	}
+	if provider.MaxIdleConnsPerHost < 0 {
+		errors = append(errors, fmt.Sprintf("providers[%q].max_idle_conns_per_host must be non-negative (0 = fleet default 10), got %d", name, provider.MaxIdleConnsPerHost))
+	}
+	if provider.MaxIdleConnsPerHost > 1000 {
+		errors = append(errors, fmt.Sprintf("providers[%q].max_idle_conns_per_host exceeds maximum allowed value (1000), got %d", name, provider.MaxIdleConnsPerHost))
+	}
+	return errors
+}
+
 func validateProviders(ctx context.Context, providers map[string]*Provider, network *NetworkConfig, logger *slog.Logger) []string {
 	errors := []string{}
 	for name, provider := range providers {
-		if provider.ResponseHeaderTimeoutSeconds < 0 {
-			errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds must be non-negative (set to 0 to fall back to timeout_seconds or the 30s default), got %d", name, provider.ResponseHeaderTimeoutSeconds))
-		}
-		if provider.ResponseHeaderTimeoutSeconds > MaxTimeoutSeconds {
-			errors = append(errors, fmt.Sprintf("providers[%q].response_header_timeout_seconds exceeds maximum allowed value (%d seconds / 24 hours), got %d", name, MaxTimeoutSeconds, provider.ResponseHeaderTimeoutSeconds))
-		}
+		errors = append(errors, validateProviderTransportKnobs(name, provider)...)
 		if _, err := CompileNonChatModels(provider.NonChatModels); err != nil {
 			errors = append(errors, fmt.Sprintf("providers[%q]: %v", name, err))
 		}
@@ -1720,17 +1767,7 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 	var errs []string
 	if secrets != nil {
 		for name, k := range secrets.ApiKeys {
-			if k.RatelimitMaxRPM < 0 {
-				errs = append(errs, fmt.Sprintf("api_keys[%q].ratelimit_max_rpm must be non-negative, got %d", name, k.RatelimitMaxRPM))
-			}
-			if k.TokenBudgetDaily < 0 {
-				errs = append(errs, fmt.Sprintf("api_keys[%q].token_budget_daily must be non-negative, got %d", name, k.TokenBudgetDaily))
-			}
-			switch k.BudgetTier {
-			case "", "always", "fill":
-			default:
-				errs = append(errs, fmt.Sprintf("api_keys[%q].budget_tier: invalid value %q, must be one of always, fill", name, k.BudgetTier))
-			}
+			errs = append(errs, validateApiKeyLimits(name, k)...)
 		}
 	}
 	for name, p := range cfg.Providers {
@@ -1742,6 +1779,31 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 				errs = append(errs, fmt.Sprintf("providers[%q].peak_windows: %v", name, err))
 			}
 		}
+	}
+	return errs
+}
+
+// validateApiKeyLimits checks one key's rate-limit/budget fields for load
+// rejection — negative ceilings would poison reservation arithmetic or
+// silently deny every request (72939dae added the two output ceilings).
+func validateApiKeyLimits(name string, k ApiKey) []string {
+	var errs []string
+	if k.RatelimitMaxRPM < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].ratelimit_max_rpm must be non-negative, got %d", name, k.RatelimitMaxRPM))
+	}
+	if k.TokenBudgetDaily < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].token_budget_daily must be non-negative, got %d", name, k.TokenBudgetDaily))
+	}
+	if k.MaxOutputTokensPerRequest < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].max_output_tokens_per_request must be non-negative, got %d", name, k.MaxOutputTokensPerRequest))
+	}
+	if k.MaxOutputTokensPerDay < 0 {
+		errs = append(errs, fmt.Sprintf("api_keys[%q].max_output_tokens_per_day must be non-negative, got %d", name, k.MaxOutputTokensPerDay))
+	}
+	switch k.BudgetTier {
+	case "", "always", "fill":
+	default:
+		errs = append(errs, fmt.Sprintf("api_keys[%q].budget_tier: invalid value %q, must be one of always, fill", name, k.BudgetTier))
 	}
 	return errs
 }
@@ -1890,6 +1952,66 @@ func validateAgentSlowCallThresholds(agents map[string]AgentConfig) []string {
 	return errs
 }
 
+// validateProviderKeyExchange pins the exchanged-credential config (issue
+// d2e00e40): an exchange entry must reference an existing provider key (or
+// carry an explicit env:/file: subject), the token endpoint must be https,
+// and the pre-rotation window must be sane.
+func validateProviderKeyExchange(secrets *SecretsConfig) []string {
+	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	var errs []string
+	// subject_token_type is restricted to the five RFC-8693 token-type
+	// URNs (n3 — JWT-subject STS exchanges stay configurable, junk is
+	// rejected at boot).
+	validSubjectTokenTypes := map[string]bool{
+		"urn:ietf:params:oauth:token-type:access_token": true,
+		"urn:ietf:params:oauth:token-type:jwt":          true,
+		"urn:ietf:params:oauth:token-type:id_token":     true,
+		"urn:ietf:params:oauth:token-type:saml1":        true,
+		"urn:ietf:params:oauth:token-type:saml2":        true,
+	}
+	for name, xc := range secrets.ProviderKeyExchange {
+		if _, hasKey := secrets.ProviderKeys[name]; !hasKey && xc.Subject == "" {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: no provider_keys entry and no explicit subject — the subject credential source is unknown", name))
+		}
+		if xc.Subject != "" && !IsSecretReference(xc.Subject) {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: subject must be an env:/file: reference (NENYA-166), got an inline value", name))
+		}
+		if !strings.HasPrefix(xc.TokenEndpoint, "https://") {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: token_endpoint must be https (got %q)", name, xc.TokenEndpoint))
+		}
+		if xc.PreRotationSeconds < 0 {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: pre_rotation_seconds must be non-negative, got %d", name, xc.PreRotationSeconds))
+		}
+		if xc.PreRotationSeconds > 3600 {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: pre_rotation_seconds exceeds the 3600 cap — refresh would fire over an hour early", name))
+		}
+		if xc.SubjectTokenType != "" && !validSubjectTokenTypes[xc.SubjectTokenType] {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s: subject_token_type must be an RFC-8693 token-type URN, got %q", name, xc.SubjectTokenType))
+		}
+	}
+	return errs
+}
+
+// validateExchangeAccountsOverlap rejects an exchanged provider key that
+// ALSO configures provider accounts (issue d2e00e40, review round 1 m6):
+// the exchange branch shadows account routing entirely — accounts hold
+// only the subject credential, which is never injected — so the overlap
+// silently strands the accounts. Fail-closed at boot/-validate/SIGHUP.
+func validateExchangeAccountsOverlap(cfg *Config, secrets *SecretsConfig) []string {
+	if cfg == nil || secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	var errs []string
+	for name := range secrets.ProviderKeyExchange {
+		if pc, ok := cfg.Providers[name]; ok && len(pc.Accounts) > 0 {
+			errs = append(errs, fmt.Sprintf("provider_key_exchange.%s also configures %d provider accounts — the exchange branch shadows account routing entirely (accounts hold only the subject credential, which is never injected); remove the accounts or the exchange entry", name, len(pc.Accounts)))
+		}
+	}
+	return errs
+}
+
 // validateStreamStallTimeoutSeconds pins the NENYA-155 knob: nil = the 60s
 // default, an explicit 0 disables (the server-wide WriteTimeout stays 0),
 // 86400 (24h) is the cap.
@@ -1902,6 +2024,24 @@ func validateStreamStallTimeoutSeconds(v *int) []string {
 	}
 	if *v > 86400 {
 		return []string{fmt.Sprintf("server.stream_stall_timeout_seconds exceeds maximum allowed value (86400 seconds / 24 hours), got %d", *v)}
+	}
+	return nil
+}
+
+// validateStreamKeepaliveIntervalSeconds pins the client-facing SSE
+// keepalive knob (issue 9ded4c57): nil/0 = off, negative rejected, capped
+// at 86400 (24h) — the time.Duration conversion at request time would
+// overflow int64 nanoseconds above that scale and silently disable the
+// knob instead of failing validation (review round 1, finding 5).
+func validateStreamKeepaliveIntervalSeconds(v *int) []string {
+	if v == nil {
+		return nil
+	}
+	if *v < 0 {
+		return []string{fmt.Sprintf("server.stream_keepalive_interval_seconds must be non-negative (set to 0 to disable the keepalive), got %d", *v)}
+	}
+	if *v > 86400 {
+		return []string{fmt.Sprintf("server.stream_keepalive_interval_seconds exceeds maximum allowed value (86400 seconds / 24 hours), got %d", *v)}
 	}
 	return nil
 }

@@ -138,5 +138,9 @@ func recordBufferedOutcome(gw *gateway.NenyaGateway, target routing.UpstreamTarg
 	if !dispatchAt.IsZero() && recordSlowCall(gw, target, agentName, bodyReadAt.Sub(dispatchAt), cooldown) {
 		return
 	}
-	gw.AgentState.RecordSuccess(target.CoolKey)
+	// 8c5722d1 item 4: the success is guarded on the dispatch instant — a
+	// stale in-flight completion must not close a half-open circuit that
+	// opened after the dispatch. Zero dispatchAt stays fail-open (the
+	// delegate records unguarded), the same precedent as above.
+	gw.AgentState.RecordSuccessFreshAt(target.CoolKey, dispatchAt)
 }

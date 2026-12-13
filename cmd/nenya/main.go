@@ -495,7 +495,7 @@ func buildInterceptorChain(gw *gateway.NenyaGateway, cfg *config.Config, logger 
 	}
 
 	escalationDeps := &pipeline.InjectionEscalationDeps{
-		ClientFor:    gw.ClientFor,
+		ClientFor:    gw.ClientForModel,
 		InjectAPIKey: gatewayAPIKeyInjector(gw),
 		Logger:       logger,
 		Metrics:      gw.Metrics,
@@ -612,7 +612,7 @@ func buildTfidfRerankGate(cfg *config.Config, gw *gateway.NenyaGateway, logger *
 	judge, err := pipeline.NewJudge(
 		pipeline.TfidfRerankContract().WithBudget(r.MaxBytes, r.TimeoutSeconds),
 		r.Engine, pipeline.JudgeDeps{
-			ClientFor:    gw.ClientFor,
+			ClientFor:    gw.ClientForModel,
 			InjectAPIKey: gatewayAPIKeyInjector(gw),
 			Logger:       logger,
 			Metrics:      gw.Metrics,
@@ -641,7 +641,7 @@ func buildJudgmentGate(cfg *config.Config, gw *gateway.NenyaGateway, logger *slo
 	judge, err := pipeline.NewJudge(
 		contract.WithBudget(jc.MaxBytes, jc.TimeoutSeconds).WithEscalateBelowConfidence(jc.EscalateBelowConfidence),
 		jc.Engine, pipeline.JudgeDeps{
-			ClientFor:    gw.ClientFor,
+			ClientFor:    gw.ClientForModel,
 			InjectAPIKey: gatewayAPIKeyInjector(gw),
 			Logger:       logger,
 			Metrics:      gw.Metrics,
@@ -672,7 +672,7 @@ func buildSpotlightTierGate(cfg *config.Config, gw *gateway.NenyaGateway, logger
 	judge, err := pipeline.NewJudge(
 		pipeline.SpotlightTierContract().WithBudget(rt.MaxBytes, rt.TimeoutSeconds).WithEscalateBelowConfidence(rt.EscalateBelowConfidence),
 		rt.Engine, pipeline.JudgeDeps{
-			ClientFor:    gw.ClientFor,
+			ClientFor:    gw.ClientForModel,
 			InjectAPIKey: gatewayAPIKeyInjector(gw),
 			Logger:       logger,
 			Metrics:      gw.Metrics,
@@ -830,6 +830,21 @@ func reloadConfig(ctx context.Context, p *proxy.Proxy, paths configPaths, logger
 		logger.Error("reload rejected: providers serving before the reload would lose their credential",
 			"providers", lost)
 		return
+	}
+
+	// 8c5722d1 item 5 (round-1 MINOR-1 corrected): a policy-identical reload
+	// skips the interceptor-chain build and gateway swap. Validation and the
+	// NENYA-166 continuity check still gate the skip — they run ABOVE, so a
+	// policy-identical document that would fail validation is rejected
+	// before the skip can fire. The hash covers the resolved credentials, so
+	// a rotated key still reloads; a hash of 0 (marshal failure) disables
+	// the skip.
+	if old := p.Gateway(); old != nil && old.PolicyHash != 0 {
+		if h := config.EffectivePolicyHash(newCfg, newSecrets); h == old.PolicyHash {
+			old.Metrics.RecordReloadSkipped("unchanged")
+			logger.Info("reload skipped: effective policy unchanged", "policy_hash", h)
+			return
+		}
 	}
 
 	// Reload builds the new gateway without touching the serving one

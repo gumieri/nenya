@@ -536,3 +536,115 @@ func TestPermissionBYOKNotGrantedByDefaultRoles(t *testing.T) {
 		t.Fatal("admin must hold PermissionBYOK")
 	}
 }
+
+// TestAdminSurfacePermissionSweep pins the FULL method×path×role matrix
+// over every registered gateway surface (issue 72939dae, part 2): any
+// future surface added without RBAC wiring fails this fixture. Expectations
+// encode the documented §16 policy (read-only = GET /v1/models, /healthz,
+// /statsz, /metrics only; admin unrestricted; user = every non-admin
+// surface; /proxy/* and /debug/pprof require user or admin). Combined-role
+// keys are pinned at their CURRENT most-restrictive semantics: a read-only
+// role in the list denies every non-GET and every unlisted GET, even
+// alongside user (AuthorizeEndpoint returns on the first read-only
+// violation). GREEN-by-design coverage fixture — disclosed: the RED here
+// would be any code/doc divergence the sweep surfaces.
+func TestAdminSurfacePermissionSweep(t *testing.T) {
+	key := func(name string, roles ...string) *config.ApiKey {
+		return &config.ApiKey{Name: "sweep-" + name, Token: "sweep-token-0123456789", Roles: roles, Enabled: true}
+	}
+	type surface struct {
+		method, path          string
+		admin, user, readOnly bool
+	}
+	surfaces := []surface{
+		{"POST", "/v1/chat/completions", true, true, false},
+		{"POST", "/v1/messages", true, true, false},
+		{"POST", "/v1/embeddings", true, true, false},
+		{"POST", "/v1/responses", true, true, false},
+		{"POST", "/v1/images/generations", true, true, false},
+		{"POST", "/v1/audio/transcriptions", true, true, false},
+		{"POST", "/v1/audio/speech", true, true, false},
+		{"POST", "/v1/moderations", true, true, false},
+		{"POST", "/v1/rerank", true, true, false},
+		{"POST", "/v1/a2a", true, true, false},
+		{"POST", "/v1/files", true, true, false},
+		{"GET", "/v1/files", true, true, false},
+		{"GET", "/v1/files/file-1", true, true, false},
+		{"DELETE", "/v1/files/file-1", true, true, false},
+		{"POST", "/v1/batches", true, true, false},
+		{"GET", "/v1/batches", true, true, false},
+		{"GET", "/v1/batches/batch-1", true, true, false},
+		{"GET", "/proxy/upstream/anything", true, true, false},
+		{"POST", "/proxy/upstream/anything", true, true, false},
+		{"GET", "/healthz", true, true, true},
+		{"GET", "/statsz", true, true, true},
+		{"GET", "/metrics", true, true, true},
+		{"GET", "/v1/models", true, true, true},
+		{"GET", "/debug/pprof/", true, true, false},
+		{"GET", "/debug/pprof/profile", true, true, false},
+		// RBAC-axis pins (74b28dbf round-2) — the sweep exercises
+		// AuthorizeEndpoint only. The role-default grant covers
+		// /v1/responses/{id} sub-paths for user; the EXACT-match denial
+		// lives on the allowed_endpoints axis, pinned against a real
+		// parent entry in TestAuthorizeEndpointAllowedEndpointsOverride.
+		// /v1/systemone is user-accessible end to end. /v1/pipeline/
+		// preview is user-true on THIS axis but admin-only at the handler
+		// (preview.go isAdminKey -> 403 admin_required) — the AGENTS.md
+		// user list deliberately omits it.
+		{"GET", "/v1/responses/resp_123", true, true, false},
+		{"POST", "/v1/systemone", true, true, false},
+		{"POST", "/v1/pipeline/preview", true, true, false},
+	}
+	roles := []struct {
+		name string
+		key  *config.ApiKey
+		want func(surface) bool
+	}{
+		{"admin", key("admin", "admin"), func(s surface) bool { return s.admin }},
+		{"user", key("user", "user"), func(s surface) bool { return s.user }},
+		{"read-only", key("ro", "read-only"), func(s surface) bool { return s.readOnly }},
+		{"nil-key", nil, func(surface) bool { return false }},
+		{"no-roles", key("noroles"), func(surface) bool { return false }},
+		{"read-only+user", key("combo", "read-only", "user"), func(s surface) bool { return s.readOnly }},
+	}
+	for _, r := range roles {
+		for _, s := range surfaces {
+			got := AuthorizeEndpoint(r.key, s.method, s.path)
+			want := r.want(s)
+			if got != want {
+				t.Errorf("%s: %s %s: got %v want %v", r.name, s.method, s.path, got, want)
+			}
+		}
+	}
+}
+
+// TestAuthorizeEndpointAllowedEndpointsOverride pins the allowlist axis
+// (round 1 NIT-2): a non-admin key with allowed_endpoints set is judged by
+// the allowlist ALONE (AuthorizeEndpoint short-circuits the role matrix
+// when the list is non-empty), while an admin role precedes the allowlist
+// and stays unrestricted. GREEN-by-design coverage — disclosed: the RED
+// would be a semantics change, which this pin makes a conscious decision.
+func TestAuthorizeEndpointAllowedEndpointsOverride(t *testing.T) {
+	restricted := &config.ApiKey{Name: "restricted", Token: "allowlist-pin-token-0123456789", Roles: []string{"user"}, Enabled: true,
+		AllowedEndpoints: []string{"GET /v1/models", "GET /v1/responses"}}
+	if !AuthorizeEndpoint(restricted, "GET", "/v1/models") {
+		t.Error("allowlisted endpoint must be allowed for a non-admin key")
+	}
+	if AuthorizeEndpoint(restricted, "POST", "/v1/chat/completions") {
+		t.Error("non-allowlisted endpoint must be denied even for a role that would allow it")
+	}
+	if !AuthorizeEndpoint(restricted, "GET", "/v1/responses") {
+		t.Error("the allowlisted parent path itself must stay allowed")
+	}
+	if AuthorizeEndpoint(restricted, "GET", "/v1/responses/resp_123") {
+		t.Error("EXACT-match boundary (74b28dbf): a /v1/responses/{id} sub-path must not be covered by its parent-path allowlist entry (GET /v1/responses)")
+	}
+	if AuthorizeEndpoint(restricted, "GET", "/healthz") {
+		t.Error("a non-allowlisted read-only surface must be denied under an allowlist")
+	}
+	admin := &config.ApiKey{Name: "admin", Token: "allowlist-pin-token-0123456789", Roles: []string{"admin"}, Enabled: true,
+		AllowedEndpoints: []string{"GET /v1/models", "GET /v1/responses"}}
+	if !AuthorizeEndpoint(admin, "POST", "/v1/chat/completions") {
+		t.Error("admin precedes the allowlist and stays unrestricted")
+	}
+}

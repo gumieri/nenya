@@ -16,11 +16,22 @@
 //   - no token material is logged; errors name the server, never the
 //     secret.
 //
-// PART-2 TRACKING: the config references (oauth.seal_key,
+// PART-2 TRACKING (the b5288a01 framing is historical: the flow + wiring
+// shipped in 2a, 7915dcf5): the config references (oauth.seal_key,
 // oauth.client_secret) do NOT resolve in part 1 — they are
-// load-time-validated as env:/file: references only. Part 2 adds the
-// exported bounded resolver (NENYA-166 LoadSecretsBounded semantics)
-// and the ServeContinuityIssues reload-continuity guard for them.
+// load-time-validated as env:/file: references only. Part 2a added the
+// exported bounded resolver (NENYA-166 LoadSecretsBounded semantics —
+// ResolveSecretRef / ResolveSealKey, re-resolved on every session
+// construction, so a reload picks up resolved values and a vanished key
+// fails the server closed; a seal-key ROTATION on an already-open store
+// path is refused until restart — the interning identity is the path), the split contract (EnsureAuthorized
+// non-interactive fast path / Authorize interactive grant), the
+// process-wide grant single-flight (ErrGrantPending — one consent per
+// server URL across generations), and store interning by path (one
+// SealedTokenStore instance per token_store_path, unique per-write temp
+// files). Part 2b (409, the credential lifecycle) adds the explicit
+// ServeContinuityIssues-style reload-REJECTION guard alongside the
+// credential state it guards.
 package oauth
 
 // ServerMetadata is the subset of RFC 8414 §2 authorization-server
@@ -45,10 +56,13 @@ type RegistrationRequest struct {
 }
 
 // RegistrationResponse is the RFC 7591 §3.2 response subset: a client
-// identifier is mandatory; the secret is optional (public clients).
+// identifier is mandatory; the secret is optional (public clients). The
+// negotiated token_endpoint_auth_method is honored at the exchange
+// (review round 1, finding 8): "none" strips the issued secret.
 type RegistrationResponse struct {
-	ClientID              string `json:"client_id"`
-	ClientSecret          string `json:"client_secret,omitempty"`
-	ClientIDIssuedAt      int64  `json:"client_id_issued_at,omitempty"`
-	ClientSecretExpiresAt int64  `json:"client_secret_expires_at,omitempty"`
+	ClientID                string `json:"client_id"`
+	ClientSecret            string `json:"client_secret,omitempty"`
+	ClientIDIssuedAt        int64  `json:"client_id_issued_at,omitempty"`
+	ClientSecretExpiresAt   int64  `json:"client_secret_expires_at,omitempty"`
+	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method,omitempty"`
 }

@@ -184,3 +184,30 @@ func TestSystemOneProviderFor_DeterministicOwner(t *testing.T) {
 		t.Fatalf("owner = %q, owners = %v, want none", owner, owners)
 	}
 }
+
+// TestSystemOneReasoningModelRidesReasoningClient pins b37877e5's system
+// one site: a reasoning-class judgment model must ride the reasoning
+// client's header-wait headroom, not the fleet's 30s. Pre-fix the fleet
+// spy served (behavioral RED).
+func TestSystemOneReasoningModelRidesReasoningClient(t *testing.T) {
+	p := newSystemOneProxy(t, "https://example.invalid/v1/systemone")
+	gw := p.Gateway()
+	seedReasoningCatalog(gw, "jev-reasoning", "zen", true)
+	fleetHits, reasoningHits := installClientSpies(t, gw, systemOneCannedBody, systemOneCannedBody)
+
+	body := `{"model":"jev-reasoning","state":"hi","questions":{"q":{"type":"noul","instructions":"?"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/systemone", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the reasoning client to serve the judgment dispatch, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if reasoningHits.Load() != 1 || fleetHits.Load() != 0 {
+		t.Fatalf("a reasoning-class system one dispatch must ride the reasoning client (reasoning=%d fleet=%d)", reasoningHits.Load(), fleetHits.Load())
+	}
+}
+
+// systemOneCannedBody mirrors the happy-path judgment answer the system
+// one handler replays to the client.
+const systemOneCannedBody = `{"model":"jev-reasoning","answers":{"q":{"type":"noul","noul":0.9}},"usage":{"input_tokens":10,"output_tokens":2}}`

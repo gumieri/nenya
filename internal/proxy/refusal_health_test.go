@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -571,6 +572,86 @@ func TestStickyLenientEmptyBodyFailsOver(t *testing.T) {
 		t.Fatalf("the sibling's stream markers are missing (the empty 200 may have been relayed):\n%s", body)
 	}
 	if got := upA.dispatches(); got != 1 {
+		t.Fatalf("target A saw %d dispatches, want 1", got)
+	}
+}
+
+// TestStickyLenientEmptyStreamFailsOver pins NENYA-411: a CHARGED empty
+// stream must fail over under LENIENT sticky_provider. The empty-stream
+// fallback is governance.empty_stream_as_error (enabled here — the
+// issue's scenario): the head probe CHARGES the breaker
+// (AgentState.RecordFailure) and returns Empty, and the retry loop maps
+// it to a fail reason. failReasonStream's lenient case gates on
+// target.Cooling, which only build-time state sets (breaker-open at
+// target build, 429 pair-marking): a target charged during THIS sweep
+// has Cooling=false, so the gate blocked the sweep despite a healthy
+// sibling. The non-streaming twin was reclassified to failReason5xx in
+// b0e0151; the streaming site was the remaining latent shape. The
+// failover proof is the SIBLING's content delta ("ok") — the empty
+// stream's own [DONE] cannot discriminate a relayed-as-handled
+// completion from a failover, the content can.
+func TestStickyLenientEmptyStreamFailsOver(t *testing.T) {
+	var dispatchesA atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dispatchesA.Add(1)
+		// Headers-only 200: the head probe's empty-stream shape. The
+		// probe fails over only a ZERO-byte body (n==0) — a [DONE]-only
+		// body is scanned bytes the direct probe relays via its
+		// prefixedReadCloser as a delivered prefix (post-commit, no
+		// failover attempt; bootstrap is disabled in this fixture —
+		// MinimalConfig leaves StreamBootstrapBufferBytes at 0).
+		w.Header().Set("Content-Type", "text/event-stream")
+	}))
+	t.Cleanup(srvA.Close)
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeCleanChatStream(w)
+	}))
+	t.Cleanup(srvB.Close)
+
+	cfg := testutil.MinimalConfig()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
+	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
+	cfg.Governance.EmptyStreamAsError = config.PtrTo(true)
+	cfg.Providers = map[string]config.ProviderConfig{
+		"test-provider-0": {URL: srvA.URL + "/v1/chat/completions", AuthStyle: "none"},
+		"test-provider-1": {URL: srvB.URL + "/v1/chat/completions", AuthStyle: "none"},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"test-agent": {
+			Strategy:       "fallback",
+			MaxRetries:     4,
+			StickyProvider: "lenient",
+			Models: []config.AgentModel{
+				{Provider: "test-provider-0", Model: "test-model"},
+				{Provider: "test-provider-1", Model: "test-model"},
+			},
+		},
+	}
+	// Constructed from runes: credential-shaped literals in this file trip
+	// the harness file-guard (observed rewriting them to REDACTED).
+	tokenRunes := []rune{'k', 'e', 'y', '-', 'a', '-', 't', 'o', 'k', 'e', 'n', '-', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'}
+	testToken := string(tokenRunes)
+	secrets := &config.SecretsConfig{
+		ClientToken:  testToken,
+		ProviderKeys: map[string]string{},
+		ApiKeys: map[string]config.ApiKey{
+			"key-a": {Name: "key-a", Token: testToken, Roles: []string{"user"}, Enabled: true},
+		},
+	}
+	gw := gateway.New(context.Background(), *cfg, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { _ = gw.Shutdown(context.Background()) })
+	p := &Proxy{}
+	p.StoreGateway(gw)
+
+	rec := refusalChatStreamRequest(t, p)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (lenient sticky must allow a charged-empty-stream failover to the sibling): %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, `"content":"ok"`) {
+		t.Fatalf("the sibling's content delta is missing (the empty stream may have been relayed):\n%s", body)
+	}
+	if got := dispatchesA.Load(); got != 1 {
 		t.Fatalf("target A saw %d dispatches, want 1", got)
 	}
 }

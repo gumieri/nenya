@@ -5,6 +5,84 @@ import (
 	"time"
 )
 
+// TestLegacyRecordSuccessNoopInOpen pins the pre-existing Open-state no-op:
+// RecordSuccess handles only Closed/HalfOpen, so an in-flight success
+// completing after the breaker opened cannot clear it. Coverage leg for the
+// stale-success analysis (8c5722d1 item 4) — passes pre-fix (disclosed).
+func TestLegacyRecordSuccessNoopInOpen(t *testing.T) {
+	cb := NewCircuitBreaker(1, 1, 1, time.Minute, nil)
+	cb.RecordFailure("k")
+	if cb.State("k") != StateOpen {
+		t.Fatalf("expected StateOpen after failure, got %v", cb.State("k"))
+	}
+	cb.RecordSuccess("k")
+	if cb.State("k") != StateOpen {
+		t.Fatalf("a success cleared the Open circuit, got %v", cb.State("k"))
+	}
+}
+
+// TestStaleSuccessFreshAtCannotCloseHalfOpenCircuit pins the dispatch-age
+// guard (8c5722d1 item 4): completion evidence must postdate every state
+// transition. A success dispatched BEFORE the failure that opened the
+// circuit is stale in-flight evidence — it must not clear the Open circuit
+// nor count toward the HalfOpen success threshold (it was never an admitted
+// probe); a success dispatched after the transition (an admitted probe) is
+// fresh and closes normally. A zero dispatchAt records unguarded — the
+// documented fail-open for unmeasured callers. Behavioral RED pre-fix:
+// the stale success CLOSED the half-open circuit (RecordSuccess counted it
+// toward the threshold).
+func TestStaleSuccessFreshAtCannotCloseHalfOpenCircuit(t *testing.T) {
+	// A short cooldown so the two probe admissions expire quickly; the
+	// guard's subject is dispatch-age, not the cooldown timer.
+	cb := NewCircuitBreaker(1, 1, 1, 15*time.Millisecond, nil)
+	staleDispatch := time.Now()
+	cb.RecordFailure("k")
+	if cb.State("k") != StateOpen {
+		t.Fatalf("expected StateOpen after failure, got %v", cb.State("k"))
+	}
+	cb.RecordSuccessFreshAt("k", staleDispatch)
+	if cb.State("k") != StateOpen {
+		t.Fatalf("a stale success cleared the Open circuit, got %v", cb.State("k"))
+	}
+	time.Sleep(20 * time.Millisecond)
+	if !cb.Allow("k") {
+		t.Fatal("expected the HalfOpen probe to be admitted")
+	}
+	if cb.State("k") != StateHalfOpen {
+		t.Fatalf("expected StateHalfOpen after Allow, got %v", cb.State("k"))
+	}
+	// The stale dispatch resolving NOW (post-transition) still counts
+	// nothing: its evidence predates the Open and HalfOpen transitions.
+	cb.RecordSuccessFreshAt("k", staleDispatch)
+	if cb.State("k") != StateHalfOpen {
+		t.Fatalf("a stale success closed the half-open circuit, got %v", cb.State("k"))
+	}
+	// A fresh probe dispatch (post-transition) closes normally.
+	cb.RecordSuccessFreshAt("k", time.Now())
+	if cb.State("k") != StateClosed {
+		t.Fatalf("a fresh probe success failed to close the circuit, got %v", cb.State("k"))
+	}
+	// Zero dispatchAt stays fail-open: an unmeasured caller records.
+	cb.RecordFailure("k")
+	time.Sleep(20 * time.Millisecond)
+	if !cb.Allow("k") {
+		t.Fatal("expected the probe to be admitted")
+	}
+	cb.RecordSuccessFreshAt("k", time.Time{})
+	if cb.State("k") != StateClosed {
+		t.Fatalf("a zero-dispatch success failed to record, got %v", cb.State("k"))
+	}
+	// A FRESH circuit (never transitioned, no entry yet) records normally:
+	// no entry means nothing can be stale — the guard must not drop healthy
+	// successes on first-traffic keys (the served-content path).
+	fresh := NewCircuitBreaker(1, 1, 1, time.Minute, nil)
+	fresh.RecordSuccessFreshAt("n", time.Now())
+	entry := fresh.SnapshotDetailed()["circuits"].(map[string]interface{})["n"].(map[string]interface{})
+	if got := entry["success_count"]; got != uint32(1) {
+		t.Fatalf("a fresh circuit must record its first success, got %v", got)
+	}
+}
+
 func TestCircuitBreaker_AllowClosed(t *testing.T) {
 	cb := NewCircuitBreaker(2, 1, 1, time.Second, nil)
 

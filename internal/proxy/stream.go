@@ -474,6 +474,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 	var stallR *stallReader
 	if timeout := resolveStreamIdleTimeout(gw, target.Provider); timeout > 0 {
 		stallR = newStallReader(r.Context(), action.Resp.Body, timeout, gw.Config.Governance.EffectiveThinkingStreamIdleTimeout())
+		stallR.SetKeepaliveInterval(resolveStreamKeepaliveInterval(gw))
 	}
 
 	if res := p.probeStreamHead(gw, action, target, cooldownDuration, opts, stallR); res != nil {
@@ -604,10 +605,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// response cache with the partial cut stream.
 		if isStreamCut(cont, transformingReader, copyErr) {
 			gw.Metrics.RecordStreamContinuation(target.Model, target.Provider, "gave_up_exhausted")
-			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
+			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
 		}
 
-		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent()}, opts.apiKey)
+		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
 	}
 
 	putStreamBuffer(buf)
@@ -693,6 +694,19 @@ func resolveStreamStallTimeout(gw *gateway.NenyaGateway) time.Duration {
 	return 0
 }
 
+// resolveStreamKeepaliveInterval resolves the client-facing SSE keepalive
+// interval (issue 9ded4c57): nil/<=0 = off — no keepalive frames, the
+// stream is byte-identical to the pre-feature wire.
+func resolveStreamKeepaliveInterval(gw *gateway.NenyaGateway) time.Duration {
+	if gw == nil {
+		return 0
+	}
+	if v := gw.Config.Server.StreamKeepaliveIntervalSeconds; v != nil && *v > 0 {
+		return time.Duration(*v) * time.Second
+	}
+	return 0
+}
+
 func resolveStreamIdleTimeout(gw *gateway.NenyaGateway, providerName string) time.Duration {
 	timeout := gw.Config.Governance.EffectiveStreamIdleTimeout()
 	if provider, ok := gw.Providers[providerName]; ok && provider.StreamIdleTimeoutSeconds > 0 {
@@ -769,6 +783,7 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 		if timeout > 0 {
 			thinkingTimeout := gw.Config.Governance.EffectiveThinkingStreamIdleTimeout()
 			stallR = newStallReader(o.ctx, o.action.Resp.Body, timeout, thinkingTimeout)
+			stallR.SetKeepaliveInterval(resolveStreamKeepaliveInterval(gw))
 			bodyReader = stallR
 		}
 	} else if _, wrapped := o.action.Resp.Body.(*prefixedReadCloser); wrapped {
@@ -867,7 +882,19 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 		})
 	}
 
-	setupTTFTRecorder(gw, o, transformingReader)
+	// The client-facing keepalive stops at the first effective output,
+	// wired to the reader's own signal — NOT the TTFT recorder's install
+	// conditions: a continuation attempt builds a fresh stall reader
+	// (o.reuse nil) and skips TTFT (zero dispatch instant), so a disable
+	// chained into the TTFT callback via o.reuse would never reach it
+	// (review round 1, findings 1+2). The closure hands the attempt's
+	// effective stall reader to the hook.
+	keepaliveStop := func() {
+		if stallR != nil {
+			stallR.DisableKeepalive()
+		}
+	}
+	setupTTFTRecorder(gw, o, transformingReader, keepaliveStop)
 
 	return transformingReader, contentBuilder, stallR
 }
@@ -897,12 +924,28 @@ func ttftDispatchAtFor(attempt int, dispatchAt time.Time) time.Time {
 // an empty delta, a block close or a role-only handshake; reasoning frames only
 // when the operator opts in), and the elapsed time since the dispatch is recorded
 // per (model, provider) for /statsz and as nenya_ttft_seconds. A zero dispatch
-// instant (see ttftDispatchAtFor) makes it a no-op; a nil tracker still observes
-// the signal when a slow-call threshold is configured.
-func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *stream.SSETransformingReader) {
+// instant (see ttftDispatchAtFor) makes the clock a no-op; a nil tracker still
+// observes the signal when a slow-call threshold is configured. keepaliveStop,
+// when non-nil, is composed into the first-output hook on EVERY install path
+// (including the two skip paths): the client-facing SSE keepalive stops at the
+// first effective output regardless of whether this attempt measures TTFT
+// (review round 1, findings 1+2).
+func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *stream.SSETransformingReader, keepaliveStop func()) {
+	// The keepalive disable uses the operator's include-reasoning flag on
+	// EVERY install path (review round 2, finding 1): with
+	// ttft_include_reasoning set, a reasoning-only first frame stops
+	// emission on attempt 0 and must stop it on a continuation too — the
+	// "stops at the first effective output" contract is not
+	// path-dependent.
+	includeReasoning := gw != nil && gw.Config.Governance.TTFTIncludeReasoningFrames()
 	if gw == nil || (gw.LatencyTracker == nil && o.slowCall == nil) {
 		// Nothing to observe: no tracker to record into and no slow-call
-		// threshold to judge against.
+		// threshold to judge against. The keepalive disable still installs
+		// — emission policy never depends on latency observability
+		// (review round 1, finding 2).
+		if keepaliveStop != nil {
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, includeReasoning)
+		}
 		return
 	}
 	if o.dispatchAt.IsZero() {
@@ -914,13 +957,23 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 			gw.Logger.Debug("skipping TTFT measurement: no dispatch instant",
 				"model", o.target.Model, "provider", o.target.Provider)
 		}
+		// A continuation attempt still stops keepalive emission at its
+		// first effective output (review round 1, finding 1).
+		if keepaliveStop != nil {
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, includeReasoning)
+		}
 		return
 	}
 	target, start := o.target, o.dispatchAt
-	includeReasoning := gw.Config.Governance.TTFTIncludeReasoningFrames()
 	signal := o.slowCall
 	tracker := gw.LatencyTracker
 	r.SetOnFirstEffectiveOutput(func() {
+		if keepaliveStop != nil {
+			// The first effective output passed: the client-facing SSE
+			// keepalive's "before first token" scope is over — stop
+			// emitting on later upstream gaps (issue 9ded4c57).
+			keepaliveStop()
+		}
 		elapsed := time.Since(start)
 		signal.observe(elapsed)
 		if tracker == nil {
@@ -939,7 +992,15 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 // (NENYA-153): the observer charges that failure while the frame is parsed, and
 // the terminal outcome reads this flag so it does not clear the charge with a
 // success. Written and read on the goroutine that drains the stream.
-type upstreamErrorState struct{ seen bool }
+type upstreamErrorState struct {
+	seen bool
+	// refused records a policy-worded rejection frame (NENYA-191): the
+	// observer deliberately spares it — no breaker charge, no seen — and
+	// the terminal outcome may still record the provider's success. The
+	// NENYA-407 terminal routing must spare it too (a refusal is the model
+	// declining content, not a provider fault).
+	refused bool
+}
 
 // upstreamErrorObserver is an SSE observer that detects error events within
 // a 200 OK stream and records them as circuit breaker failures.
@@ -963,6 +1024,9 @@ func (o *upstreamErrorObserver) OnSSEEvent(event stream.SSEEvent) {
 		// A content-policy/safeguard rejection (NENYA-191) is the model
 		// declining the content, not a provider fault: no breaker charge, and
 		// the terminal outcome may still record the provider's success.
+		if o.state != nil {
+			o.state.refused = true
+		}
 		o.gw.Logger.Warn("policy rejection event in stream, not charged to the breaker",
 			"model", o.target.Model, "provider", o.target.Provider)
 		return
@@ -1098,6 +1162,14 @@ type terminalSignals struct {
 	// upstreamErr carries the in-stream error verdict (NENYA-153): the observer
 	// already charged that failure, so the terminal outcome must not clear it.
 	upstreamErr *upstreamErrorState
+	// errorTerminal records that the stream carried an upstream error frame
+	// no later content, reasoning, or upstream finish frame has recovered
+	// from (NENYA-407 review): the captured stream must not reach the
+	// response cache or the MCP auto-save even when the reader did not
+	// synthesize a terminal (converted and Responses-native shapes, and
+	// error frames followed by the upstream's own [DONE], which a
+	// captured-line scan cannot classify).
+	errorTerminal bool
 }
 
 func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter, target routing.UpstreamTarget, agentName string, action upstreamAction, cacheKey string, cooldownDuration time.Duration, payload map[string]any, buf *[]byte, copyErr error, captureBuf *bytes.Buffer, tee *sseTeeWriter, contentBuilder *contentBuilder, stallR *stallReader, reqCtx context.Context, terminal terminalSignals, apiKey *config.ApiKey) streamResult {
@@ -1159,22 +1231,12 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		p.writeTimeoutSSE(gw, w)
 	}
 
-	if terminal.injectedErr && copyErr == nil {
-		// NENYA-27: the reader sanitized a truncated/empty upstream stream
-		// with a synthesized gateway_error terminal. The exchange is a
-		// provider failure (cooldown the target) even though the copy loop
-		// saw a clean EOF, and the truncated output must never reach the
-		// response cache or the MCP auto-save below.
-		reason := "truncated"
-		if !terminal.sawContent {
-			// 352a3a99: an EMPTY stream (no content at all) is a distinct
-			// failure shape from a mid-generation cut — label it so.
-			reason = "empty"
-		}
-		gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
-			"model", target.Model, "provider", target.Provider, "shape", reason)
-		gw.AgentState.RecordFailure(target, cooldownDuration)
-		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
+	// NENYA-27: a GATEWAY-synthesized terminal classifies the exchange as a
+	// provider failure — see sanitizedStreamFailure for the routing
+	// contract (2f1c80a3: every synthesized cut routes here, compound
+	// shapes included — a seen frame's observer charge is respected inside,
+	// a refused frame stays spared while the cut's own charge applies).
+	if p.sanitizedStreamFailure(gw, target, cooldownDuration, terminal, copyErr) {
 		return streamResult{}
 	}
 
@@ -1185,11 +1247,20 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		copyErr:          copyErr,
 		slowCall:         terminal.slowCall,
 		upstreamErr:      terminal.upstreamErr,
+		dispatchAt:       action.DispatchAt,
 	})
 
 	if copyErr == nil {
-		storeStreamCache(gw, cacheKey, captureBuf, tee, payload, reqCtx, terminal.resumable)
-		p.asyncMCPAutoSave(gw, agentName, contentBuilder, apiKey)
+		// NENYA-407 review: a stream that ENDED on an upstream error frame
+		// (the NENYA-337 failed predicate — including error frames followed
+		// by the upstream's own [DONE], which a captured-line scan cannot
+		// classify) is a failed stream: never cached, never auto-saved, on
+		// converted shapes too. Recovering streams (content or finish after
+		// the error) keep their normal outcome.
+		if !terminal.errorTerminal {
+			storeStreamCache(gw, cacheKey, captureBuf, tee, payload, reqCtx, terminal.resumable)
+			p.asyncMCPAutoSave(gw, agentName, contentBuilder, apiKey)
+		}
 		return streamResult{}
 	}
 	if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
@@ -1197,6 +1268,39 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	writeSSEError(gw, w, http.StatusOK, "upstream stream interrupted")
 	return streamResult{}
+}
+
+// sanitizedStreamFailure handles the NENYA-27 sanitized-terminal outcome: a
+// GATEWAY-synthesized terminal (mid-generation cut, empty stream, size limit,
+// scanner overflow) classifies the exchange as a provider failure — cooldown
+// the target — and the truncated output never reaches the response cache or
+// the MCP auto-save (the early return). 2f1c80a3: this contract owns EVERY
+// synthesized cut, including the compound shapes a live upstream error frame
+// rides on (NENYA-407 review): a seen frame was already charged by the
+// observer at parse time (NENYA-153) — one charge per dispatch, so the cut
+// adds telemetry only; a refused frame is deliberately spared (NENYA-191 —
+// no charge ever stems from the refusal), which leaves the cut's own charge
+// to apply — a truncated refusal must not reach the served path's success
+// (the 74407b84 family). Complete exchanges keep their served contracts;
+// raw connection cuts (copyErr != nil) stay on recordStreamResult's generic
+// branch.
+func (p *Proxy) sanitizedStreamFailure(gw *gateway.NenyaGateway, target routing.UpstreamTarget, cooldownDuration time.Duration, terminal terminalSignals, copyErr error) bool {
+	if !terminal.injectedErr || copyErr != nil {
+		return false
+	}
+	reason := "truncated"
+	if !terminal.sawContent {
+		// 352a3a99: an EMPTY stream (no content at all) is a distinct
+		// failure shape from a mid-generation cut — label it so.
+		reason = "empty"
+	}
+	gw.Logger.Warn("upstream stream sanitized with injected gateway_error terminal",
+		"model", target.Model, "provider", target.Provider, "shape", reason)
+	if terminal.upstreamErr == nil || !terminal.upstreamErr.seen {
+		gw.AgentState.RecordFailure(target, cooldownDuration)
+	}
+	gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, reason)
+	return true
 }
 
 func streamErrorReason(err error) string {
@@ -1225,6 +1329,10 @@ type streamOutcome struct {
 	// observer already charged that failure, so the terminal outcome must not
 	// clear it with a success.
 	upstreamErr *upstreamErrorState
+	// dispatchAt is the instant the sweep dispatched to this target
+	// (8c5722d1 item 4): the served outcome's success is guarded on it —
+	// completion evidence must postdate every breaker state transition.
+	dispatchAt time.Time
 }
 
 // recordStreamResult records the outcome of a streaming request to the agent
@@ -1290,7 +1398,11 @@ func recordStreamServedOutcome(gw *gateway.NenyaGateway, o streamOutcome) {
 		return
 	}
 	if !o.target.BYOK {
-		gw.AgentState.RecordSuccess(o.target.CoolKey)
+		// 8c5722d1 item 4: guarded on the dispatch instant — a stale
+		// in-flight completion must not count toward recovery after a
+		// transition (half-open threshold or fresh cooldown). Zero
+		// dispatchAt records unguarded (the delegate's fail-open).
+		gw.AgentState.RecordSuccessFreshAt(o.target.CoolKey, o.dispatchAt)
 	}
 }
 

@@ -51,7 +51,7 @@ func newJudgeWithContract(t *testing.T, contract JudgmentContract, content strin
 		Engine:   config.EngineConfig{Provider: "stub", Model: "judge", TimeoutSeconds: 2},
 	}}
 	judge, err := NewJudge(contract, engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 		Metrics:      infra.NewMetrics(),
@@ -101,7 +101,7 @@ func TestParseVerdict(t *testing.T) {
 
 func TestNewJudgeValidation(t *testing.T) {
 	deps := JudgeDeps{
-		ClientFor:    func(string) *http.Client { return http.DefaultClient },
+		ClientFor:    func(string, string) *http.Client { return http.DefaultClient },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -185,7 +185,7 @@ func TestJudgeAdjudicateWrapsContentInSpotlightEnvelope(t *testing.T) {
 	}}
 	judge, err := NewJudge(JudgmentContract{Name: "probe", System: "s", Verdicts: []string{"benign"}},
 		engine, JudgeDeps{
-			ClientFor:    func(string) *http.Client { return server.Client() },
+			ClientFor:    func(string, string) *http.Client { return server.Client() },
 			InjectAPIKey: func(string, http.Header) error { return nil },
 			Logger:       slog.New(slog.DiscardHandler),
 		})
@@ -268,7 +268,7 @@ func TestJudgeAdjudicateTimeoutBudget(t *testing.T) {
 	}}
 	contract := JudgmentContract{Name: "probe", System: "s", Verdicts: []string{"benign"}, TimeoutSeconds: 1}
 	judge, err := NewJudge(contract, engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	})
@@ -310,7 +310,7 @@ func TestCallEngineChainObserver(t *testing.T) {
 	}
 	var events []event
 	_, err := CallEngineChainObserved(context.Background(),
-		func(string) *http.Client { return good.Client() },
+		func(string, string) *http.Client { return good.Client() },
 		targets, slog.New(slog.DiscardHandler),
 		func(string, http.Header) error { return nil },
 		EngineChainCall{

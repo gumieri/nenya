@@ -716,6 +716,22 @@ type ProviderConfig struct {
 	// 90s (conservative below all known horizons); for google providers
 	// 210 (30s buffer below the 240s cutoff) is a good explicit choice.
 	IdleConnTimeoutSeconds int `json:"idle_conn_timeout_seconds,omitempty"`
+	// H2PingTimeoutSeconds is the HTTP/2 liveness health-check window for
+	// this provider's dedicated transport (http.HTTP2Config.SendPingTimeout):
+	// when no frame arrives within the window the transport sends a ping,
+	// detecting half-open H2 connections before a request fails on them.
+	// 0 = Go default (health checks off — current behavior). Capped at
+	// 3600 (1 hour, MaxH2PingTimeoutSeconds) by validation. Disclosed
+	// scope correction (754306f6
+	// slice 1): this toolchain's HTTP2Config exposes a single
+	// SendPingTimeout window (no separate read-idle field), so the
+	// authored two-knob design collapsed to one.
+	H2PingTimeoutSeconds int `json:"h2_ping_timeout_seconds,omitempty"`
+	// MaxIdleConnsPerHost is the idle-connection pool floor for this
+	// provider's dedicated transport (http.Transport.MaxIdleConnsPerHost).
+	// Go's default of 2 churns connections under bursty fan-out; the
+	// fleet floor is 10. 0 = fleet default. Capped at 1000 by validation.
+	MaxIdleConnsPerHost int `json:"max_idle_conns_per_host,omitempty"`
 	// StreamIdleTimeoutSeconds is the stall detection timeout for SSE streams.
 	// When 0, uses the global governance default. When > 0, overrides the global
 	// default. Capped at 86400 (24 hours) by validation.
@@ -906,10 +922,15 @@ type Provider struct {
 	// (90s, conservative below every known horizon). For google providers a
 	// value of 210 (30s buffer below the 240s cutoff) is recommended.
 	IdleConnTimeoutSeconds int
-	RetryableStatusCodes   []int
-	MaxRetryAttempts       int
-	RetryablePhrases       []string
-	RequestScopedErrors    []RequestScopedErrorRule
+	// H2PingTimeoutSeconds / MaxIdleConnsPerHost mirror ProviderConfig
+	// (754306f6): 0 = Go default (H2 health checks off) / fleet default
+	// (pool floor 10). See the Effective* resolvers below.
+	H2PingTimeoutSeconds int
+	MaxIdleConnsPerHost  int
+	RetryableStatusCodes []int
+	MaxRetryAttempts     int
+	RetryablePhrases     []string
+	RequestScopedErrors  []RequestScopedErrorRule
 	// CABundle is the path to a PEM bundle appended to the system roots for
 	// this provider's TLS connections (NENYA-137). Resolved from
 	// ProviderConfig.CABundle with the network-level global as fallback.
@@ -985,6 +1006,45 @@ const DefaultReasoningHeaderWaitSeconds = 600
 // it sits below every known provider horizon (Google Frontend ~240s),
 // so pooled connections are recycled before upstreams can RST them.
 const DefaultIdleConnTimeoutSeconds = 90
+
+// DefaultMaxIdleConnsPerHost is the fleet-level idle-connection pool floor
+// per host (754306f6), matching newUpstreamTransport's explicit value. Go's
+// default of 2 churns connections under bursty fan-out; 10 is the floor
+// every provider transport gets unless a provider raises it explicitly.
+const DefaultMaxIdleConnsPerHost = 10
+
+// MaxH2PingTimeoutSeconds caps h2_ping_timeout_seconds (754306f6). A
+// liveness window beyond an hour would functionally disable detection —
+// the point of the knob is to catch half-open connections promptly — so
+// the ping cap is deliberately tighter than the generic 24h timeout cap.
+const MaxH2PingTimeoutSeconds = 3600
+
+// EffectiveH2PingTimeout resolves the provider's HTTP/2 liveness
+// health-check window (http.HTTP2Config.SendPingTimeout): the configured
+// seconds when positive, else 0 — the Go default, i.e. health checks off
+// (current behavior preserved for unconfigured providers).
+func (p *Provider) EffectiveH2PingTimeout() time.Duration {
+	if p == nil {
+		return 0
+	}
+	if p.H2PingTimeoutSeconds > 0 {
+		return time.Duration(p.H2PingTimeoutSeconds) * time.Second
+	}
+	return 0
+}
+
+// EffectiveMaxIdleConnsPerHost resolves the provider's idle-connection
+// pool floor: the configured value when positive, else
+// DefaultMaxIdleConnsPerHost (10).
+func (p *Provider) EffectiveMaxIdleConnsPerHost() int {
+	if p == nil {
+		return DefaultMaxIdleConnsPerHost
+	}
+	if p.MaxIdleConnsPerHost > 0 {
+		return p.MaxIdleConnsPerHost
+	}
+	return DefaultMaxIdleConnsPerHost
+}
 
 // EffectiveResponseHeaderTimeout resolves the transport-level
 // time-to-first-byte bound for dispatches to this provider:
@@ -1287,6 +1347,23 @@ type ServerConfig struct {
 	// nil = the 60s default; an explicit 0 disables (the server-wide
 	// WriteTimeout stays 0). Capped at 86400.
 	StreamStallTimeoutSeconds *int `json:"stream_stall_timeout_seconds"`
+	// StreamKeepaliveIntervalSeconds enables the client-facing SSE
+	// keepalive: when set (> 0), the gateway emits an SSE comment line
+	// (": keepalive") on the response stream at this interval during
+	// upstream silence BEFORE the first effective output, so intermediaries
+	// with idle timeouts do not cut the connection. 0/absent = off (the
+	// stream is byte-identical to the pre-feature wire). Emission stops at
+	// the first effective output; a keepalive write re-arms the per-write
+	// client deadline deliberately, so client_stalled then means the client
+	// cannot receive even keepalives, while upstream silence stays bounded
+	// by the stall reader's own timer. Emission requires
+	// governance.stream_idle_timeout_seconds > 0 (the frame rides the
+	// upstream stall reader; with stall detection disabled the knob is
+	// silently inert) and applies to the /v1/chat/completions and
+	// /v1/messages streaming routes only — /v1/responses and /proxy/* SSE
+	// are not armed. Negative or values above 86400 (24h) are rejected at
+	// load.
+	StreamKeepaliveIntervalSeconds *int `json:"stream_keepalive_interval_seconds,omitempty"`
 }
 
 // wasSet returns true if v is non-nil (field was explicitly set by user).
@@ -2031,10 +2108,55 @@ func (g *GovernanceConfig) StreamContinuationSameModelOnly() bool {
 
 // SecretsConfig holds sensitive credentials loaded from systemd credential
 // files or /run/secrets/nenya. Not serialized in the main config file.
+// ProviderKeyExchangeConfig describes how a provider key is obtained by
+// RFC-8693 token exchange instead of being used directly (issue d2e00e40).
+// The key's provider_keys entry holds the SUBJECT credential (also
+// env:/file: resolvable per NENYA-166); the injected value is always the
+// exchanged, short-lived token.
+type ProviderKeyExchangeConfig struct {
+	// TokenEndpoint is the RFC-8693 token endpoint (https enforced).
+	TokenEndpoint string `json:"token_endpoint"`
+	// Subject overrides the subject credential source; empty means the
+	// key's own provider_keys entry (env:/file: resolvable per NENYA-166).
+	Subject string `json:"subject,omitempty"`
+	// GrantType defaults to urn:ietf:params:oauth:grant-type:token-exchange.
+	GrantType string `json:"grant_type,omitempty"`
+	// Scopes is a space-separated scope list for the exchanged token.
+	Scopes string `json:"scopes,omitempty"`
+	// Audience is the RFC-8693 audience/resource parameter.
+	Audience string `json:"audience,omitempty"`
+	// RequestedTokenType is the RFC-8693 requested_token_type (defaults to
+	// urn:ietf:params:oauth:token-type:access_token).
+	RequestedTokenType string `json:"requested_token_type,omitempty"`
+	// SubjectTokenType is the RFC-8693 subject_token_type assertion about
+	// the presented subject (defaults to
+	// urn:ietf:params:oauth:token-type:access_token; validation restricts
+	// the value to the five RFC-8693 token-type URNs).
+	SubjectTokenType string `json:"subject_token_type,omitempty"`
+	// PreRotationSeconds is how long before expiry the refresh exchange
+	// fires (the pre-rotation window, agent-router #2886). Default 60;
+	// capped at 3600 by validation.
+	PreRotationSeconds int `json:"pre_rotation_seconds,omitempty"`
+}
+
 type SecretsConfig struct {
 	ClientToken  string            `json:"client_token,omitempty"`
 	ProviderKeys map[string]string `json:"provider_keys,omitempty"`
-	ApiKeys      map[string]ApiKey `json:"api_keys,omitempty"`
+	// ProviderKeyExchange configures exchanged/short-lived credentials
+	// (issue d2e00e40): a name present in BOTH ProviderKeys and here is
+	// exchanged at the token endpoint — the provider_keys entry is the
+	// SUBJECT credential (never injected), the exchanged short-lived
+	// token is what the gateway injects. Refresh runs on a pre-rotation
+	// timer owned by the exchange registry, carried across reloads.
+	ProviderKeyExchange map[string]ProviderKeyExchangeConfig `json:"provider_key_exchange,omitempty"`
+	// ProviderKeyExchangeSubjects holds the RESOLVED explicit subject
+	// credentials for provider_key_exchange entries (issue d2e00e40).
+	// Populated by ResolveExchangeSubjectReferences at load and on every
+	// SIGHUP from the env:/file: references in
+	// ProviderKeyExchange[name].Subject — never user-authored (json:"-"),
+	// never logged, never injected as a provider key.
+	ProviderKeyExchangeSubjects map[string]string `json:"-"`
+	ApiKeys                     map[string]ApiKey `json:"api_keys,omitempty"`
 	// SecretValues is the literal-value redaction list (NENYA-350 /
 	// Module B Phase 040): values declared here are redacted VERBATIM
 	// from every redacted surface (request content, tool-call arguments,
@@ -2082,6 +2204,15 @@ type ApiKey struct {
 	// TokenBudgetDaily caps the token estimate this key can reserve per
 	// UTC day (0 = unlimited). Estimates are non-refundable reservations.
 	TokenBudgetDaily int `json:"token_budget_daily,omitempty"`
+	// MaxOutputTokensPerRequest caps the output reservation this key can
+	// ask for per request (0 = unlimited): the effective output becomes
+	// min(client cap, model max_output, this ceiling), and a client cap
+	// above the ceiling is clamped in the dispatched payload (72939dae).
+	MaxOutputTokensPerRequest int `json:"max_output_tokens_per_request,omitempty"`
+	// MaxOutputTokensPerDay caps the OUTPUT tokens this key can reserve
+	// per UTC day (0 = unlimited), charged as a non-refundable
+	// pre-dispatch reservation beside TokenBudgetDaily (72939dae).
+	MaxOutputTokensPerDay int `json:"max_output_tokens_per_day,omitempty"`
 	// BudgetTier is the key's priority against provider daily budgets:
 	// "always" (default) is served even when a provider's budget is
 	// exhausted; "fill" is rejected while the provider budget has no
@@ -2881,6 +3012,19 @@ type AgentMCPConfig struct {
 	// some configured server of this agent actually exposes. Empty when
 	// ToolSearch is off.
 	ToolSearchFloor []string `json:"tool_search_floor,omitempty"`
+	// ToolStabilityTTLSeconds (NENYA-396) enables cache-stable tool
+	// declarations when ToolSearch is on: a tool injected for a
+	// conversation stays injected for this many seconds after its last
+	// fresh selection (hysteresis), so the injected declarations region —
+	// part of the provider prompt-cache prefix — stops changing on every
+	// turn, and a tool decays only after the window. Keyed per (agent,
+	// conversation, server). Independently of the TTL, the injected set
+	// serializes in canonical name order whenever ToolSearch is on (the
+	// constant anchor: the same set renders byte-identically regardless of
+	// relevance order). 0/absent = off (fresh relevance selection every
+	// request, as before). Requires tool_search > 0; a negative value, or
+	// a value set while selection is off, is rejected at load.
+	ToolStabilityTTLSeconds int `json:"tool_stability_ttl_seconds,omitempty"`
 	// Instructions is an agent-level override for the injected MCP tool
 	// prompt (NENYA-371): when set, it replaces the per-server sections
 	// and any server-provided instructions with this text (trusted,

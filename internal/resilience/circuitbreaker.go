@@ -608,6 +608,39 @@ func (cb *CircuitBreaker) RecordSuccess(key string) {
 	}
 }
 
+// RecordSuccessFreshAt records a successful request whose dispatch happened
+// at dispatchedAt, ignoring it when a state transition has occurred since:
+// completion evidence from a stale in-flight dispatch predates the breaker's
+// current state and must neither count toward the HalfOpen success threshold
+// (it was never an admitted probe) nor touch an Open circuit (8c5722d1
+// item 4). A zero dispatchedAt (an unmeasured caller) records unguarded via
+// RecordSuccess — the fail-open precedent: an unmeasured call is neither
+// charged nor dropped on a bogus clock. Returns whether the success was
+// recorded (callers drive their own success telemetry off it).
+func (cb *CircuitBreaker) RecordSuccessFreshAt(key string, dispatchedAt time.Time) bool {
+	if dispatchedAt.IsZero() {
+		cb.RecordSuccess(key)
+		return true
+	}
+	cb.mu.Lock()
+	c := cb.circuits[key]
+	// c == nil is a circuit that never transitioned — nothing can be stale,
+	// so the success records (getOrCreate inside RecordSuccess). Only an
+	// EXISTING circuit whose lastChange postdates the dispatch is stale.
+	if c != nil && dispatchedAt.Before(c.lastChange) {
+		cb.mu.Unlock()
+		return false
+	}
+	cb.mu.Unlock()
+	// Decision-then-act: a transition landing between this unlock and
+	// RecordSuccess's re-lock counts the success against the newer state —
+	// acceptable (the dispatch completed while the state was current, and an
+	// Open circuit no-ops a success anyway); the window is microseconds
+	// against the unbounded streaming hole this guard closes.
+	cb.RecordSuccess(key)
+	return true
+}
+
 // RecordSuccessWithModel records a successful request and clears the model
 // lock and backoff. The key parameter is the circuit breaker key
 // (agent:provider:model) and model is used for lock/backoff tracking.
@@ -783,6 +816,25 @@ func (cb *CircuitBreaker) GetModelLockUntil(model string) time.Time {
 		return time.Time{}
 	}
 	return until
+}
+
+// ExtendModelLock extends the key's model lock to cover at least until
+// (monotonic — never shortens an active lock, NENYA-41 semantics). It
+// carries upstream-declared windows (Retry-After / quota-reset fields,
+// merged by the proxy's derive429Cooldown) into the model-lock namespace
+// so bench-driven rejections surface the upstream budget (NENYA-398):
+// the resilience classifier writes the backoff ladder here, the proxy
+// extends it with the upstream-derived cooldown at bench time. No-op on
+// an empty key or zero instant.
+func (cb *CircuitBreaker) ExtendModelLock(key string, until time.Time) {
+	if key == "" || until.IsZero() {
+		return
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if until.After(cb.modelLocks[key]) {
+		cb.modelLocks[key] = until
+	}
 }
 
 // UnlockModel immediately unlocks a model, clearing its cooldown and backoff.

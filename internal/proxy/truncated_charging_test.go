@@ -55,14 +55,19 @@ func chargingChatRequest(t *testing.T, p *Proxy) *httptest.ResponseRecorder {
 
 // newChargingStreamProxy builds a gateway over the given upstream URLs
 // (fallback strategy, breaker opens on ONE charged failure), with optional
-// response cache and empty_stream_as_error.
-func newChargingStreamProxy(t *testing.T, urls []string, cacheOn, emptyFailover bool) *Proxy {
+// response cache, empty_stream_as_error, and a sticky_provider mode
+// ("" = unset; review round 1 of d130a9c1: one shared fixture, no drift).
+func newChargingStreamProxy(t *testing.T, urls []string, cacheOn, emptyFailover bool, sticky string) *Proxy {
 	t.Helper()
 	cfg := testutil.MinimalConfig()
 	cfg.Server.MaxBodyBytes = 10 << 20
 	cfg.Governance.RatelimitMaxRPM = config.PtrTo(0)
 	cfg.Governance.RatelimitMaxTPM = config.PtrTo(100000)
 	cfg.Bouncer.Enabled = config.PtrTo(false)
+	// Explicit (review round 1 [L]): the head-probe transport path
+	// depends on this default — pin it so a default flip fails loudly,
+	// not confusingly.
+	cfg.Governance.EarlyStreamErrorFailover = config.PtrTo(true)
 	if emptyFailover {
 		cfg.Governance.EmptyStreamAsError = config.PtrTo(true)
 	}
@@ -87,6 +92,7 @@ func newChargingStreamProxy(t *testing.T, urls []string, cacheOn, emptyFailover 
 		"test-agent": {
 			Strategy:         "fallback",
 			FailureThreshold: 1, // one charged failure opens the breaker
+			StickyProvider:   sticky,
 			Models:           models,
 		},
 	}
@@ -167,7 +173,7 @@ func TestTruncatedStreamChargesNotCountedAsEmpty(t *testing.T) {
 	}))
 	defer up.Close()
 
-	p := newChargingStreamProxy(t, []string{up.URL}, true, false)
+	p := newChargingStreamProxy(t, []string{up.URL}, true, false, "")
 
 	rec1 := chargingChatRequest(t, p)
 	testutil.AssertResponseStatusCode(t, rec1, http.StatusOK)
@@ -222,7 +228,7 @@ func TestEmpty200FlagOffCountsDistinct(t *testing.T) {
 	}))
 	defer up.Close()
 
-	p := newChargingStreamProxy(t, []string{up.URL}, false, false)
+	p := newChargingStreamProxy(t, []string{up.URL}, false, false, "")
 
 	rec1 := chargingChatRequest(t, p)
 	testutil.AssertResponseStatusCode(t, rec1, http.StatusOK)
@@ -282,7 +288,7 @@ func TestEmpty200FlagOnChargesAndFailsOverCountedOnce(t *testing.T) {
 	}))
 	defer cleanUp.Close()
 
-	p := newChargingStreamProxy(t, []string{emptyUp.URL, cleanUp.URL}, false, true)
+	p := newChargingStreamProxy(t, []string{emptyUp.URL, cleanUp.URL}, false, true, "")
 
 	rec1 := chargingChatRequest(t, p)
 	testutil.AssertResponseStatusCode(t, rec1, http.StatusOK)
@@ -322,7 +328,7 @@ func TestTransportErrorAtHeadChargedNotCountedAsEmpty(t *testing.T) {
 	}))
 	defer up.Close()
 
-	p := newChargingStreamProxy(t, []string{up.URL}, false, false)
+	p := newChargingStreamProxy(t, []string{up.URL}, false, false, "")
 
 	rec1 := chargingChatRequest(t, p)
 	// Exhausted()'s contract: 503 + the exhausted provider_error body.
@@ -358,7 +364,7 @@ func TestCleanStreamServedUncharged(t *testing.T) {
 	}))
 	defer up.Close()
 
-	p := newChargingStreamProxy(t, []string{up.URL}, false, false)
+	p := newChargingStreamProxy(t, []string{up.URL}, false, false, "")
 
 	rec1 := chargingChatRequest(t, p)
 	testutil.AssertResponseStatusCode(t, rec1, http.StatusOK)

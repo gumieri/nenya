@@ -365,7 +365,7 @@ func TestSetupTTFTRecorderIgnoresZeroDispatch(t *testing.T) {
 	setupTTFTRecorder(gw, transformReaderOpts{
 		target:    routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"},
 		agentName: "test-agent",
-	}, r)
+	}, r, nil)
 	if _, err := io.Copy(io.Discard, r); err != nil {
 		t.Fatalf("copy: %v", err)
 	}

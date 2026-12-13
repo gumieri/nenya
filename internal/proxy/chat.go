@@ -539,9 +539,13 @@ func pinHoldThroughBench(req *chatRequest, gw *gateway.NenyaGateway, agent confi
 			return true
 		}
 	}
-	// Model-locked targets are dropped from the list at build; the lock is
-	// keyed by the same CoolKey the builder queries.
-	return gw.AgentState.CB.IsModelLocked(req.ModelName + ":" + pin.Provider + ":" + pin.Model)
+	// Model-locked targets are dropped from the list at build; the hold
+	// queries the same key namespace through the shared constructor
+	// (routing.CoolKeyFor — one build site for the agent:provider:model
+	// key, canonical model component; NENYA-395 remediation: the
+	// verbatim hand composition missed locks written under the
+	// canonical spelling and migrated warm sessions).
+	return gw.AgentState.CB.IsModelLocked(routing.CoolKeyFor(req.ModelName, pin.Provider, pin.Model))
 }
 
 // pinSessionTarget records the first active target as the session's pin when
@@ -961,15 +965,64 @@ func getAgentCooldown(agent config.AgentConfig) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-func handleEmptyAgentTargets(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) ([]routing.UpstreamTarget, string, time.Duration, int, *httpError) {
-	if len(agent.Models) > 0 {
+// earliestModelLockExpiry returns the earliest LIVE model-lock expiry
+// across the agent's configured targets (NENYA-398): the bench horizon a
+// rejection may surface as a machine-readable retry hint. Expired entries
+// are gated here — GetModelLockUntil returns stored instants without a
+// liveness check, and a stale horizon must never surface. Zero when
+// nothing is locked — callers must not invent a horizon.
+func earliestModelLockExpiry(gw *gateway.NenyaGateway, agentName string, agent config.AgentConfig) time.Time {
+	var earliest time.Time
+	for _, m := range agent.Models {
+		until := gw.AgentState.CB.GetModelLockUntil(routing.CoolKeyFor(agentName, m.Provider, m.Model))
+		if until.After(time.Now()) && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+	}
+	return earliest
+}
+
+// benchExclusionError renders the all-models-excluded 413. Two causes land
+// here: a bare context-fit exclusion (no model lock — no horizon, nothing
+// invented) and a bench-driven exclusion (NENYA-398: the classifier's
+// backoff ladder, extended with upstream-declared windows at bench time —
+// the rejection carries the earliest live lock horizon so a transient bench
+// is machine-distinguishable from a context-fit exclusion). Both horizon
+// fields derive from ONE ceil-to-the-second instant so they can never
+// contradict each other (retry_after_seconds counts to the same rounded
+// instant, minimum 1). The 413 status/kind contract is unchanged.
+func benchExclusionError(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) *httpError {
+	hint := earliestModelLockExpiry(gw, req.ModelName, agent)
+	if hint.IsZero() {
 		gw.Logger.Warn("all models excluded by max_context",
 			"agent", req.ModelName, "tokens", req.TokenCount)
-		return nil, "", 0, 0, &httpError{
+		return &httpError{
 			Code:    http.StatusRequestEntityTooLarge,
 			Message: "Request too large for all configured models in this agent",
 			Kind:    infra.ErrorKindPayloadTooLarge,
 		}
+	}
+	// NENYA-398: the exclusion is bench-driven — do not blame context
+	// size in the ops log.
+	gw.Logger.Warn("all models excluded by model lock (bench)",
+		"agent", req.ModelName, "tokens", req.TokenCount,
+		"recover_at", hint.UTC().Format(time.RFC3339))
+	hintCeil := hint.Truncate(time.Second)
+	if hintCeil.Before(hint) {
+		hintCeil = hintCeil.Add(time.Second)
+	}
+	return &httpError{
+		Code:              http.StatusRequestEntityTooLarge,
+		Message:           "Request too large for all configured models in this agent",
+		Kind:              infra.ErrorKindPayloadTooLarge,
+		RecoverAt:         hintCeil,
+		RetryAfterSeconds: int(time.Until(hintCeil).Seconds()) + 1,
+	}
+}
+
+func handleEmptyAgentTargets(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig) ([]routing.UpstreamTarget, string, time.Duration, int, *httpError) {
+	if len(agent.Models) > 0 {
+		return nil, "", 0, 0, benchExclusionError(req, gw, agent)
 	}
 	gw.Logger.Error("agent has no models configured", "agent", req.ModelName)
 	// NENYA-199: the client named an agent that cannot serve any request.
@@ -1438,6 +1491,15 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 	gw.Metrics.RecordGatewayProcessing(r.Method, infra.NormalizeMetricPath(r.URL.Path), time.Since(gwStart))
 
 	if req.HasMCPTools {
+		// Identity output ceilings (issue 72939dae, round-1 MAJOR-1): the
+		// MCP branch returns before the chat retry loop, so the clamp and
+		// the daily output charge run here — the clamp lands on the shared
+		// payload map (the loop re-marshals it per iteration) and the
+		// charge is once per logical request with the loop's own NENYA-188
+		// denial shape.
+		if !admitMCPIdentityCeilings(gw, w, req, apiKey) {
+			return
+		}
 		mcpproxy.ForwardToUpstreamWithMCP(p.mcpHost(), gw, w, r, forwardOptions{
 			Targets:          req.Targets,
 			Payload:          req.Payload,

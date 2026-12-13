@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/mcp/oauth"
 )
 
 const ClientVersion = "0.1.0"
@@ -74,6 +75,12 @@ type ClientConfig struct {
 	IdleTimeout       time.Duration
 	KeepAliveInterval time.Duration
 	Logger            *slog.Logger
+	// OAuth, when armed (7915dcf5 part 2a), drives the upstream
+	// authorization flow for this server: Initialize authorizes BEFORE the
+	// transport connects (fail closed — an armed server never dispatches
+	// unauthenticated, NENYA-183), and the session's bearer rides every
+	// transport request. Nil = plain header auth only.
+	OAuth *oauth.Session
 }
 
 // transportConfig builds the TransportConfig shared by every transport
@@ -88,6 +95,23 @@ func (c *Client) transportConfig() TransportConfig {
 		IdleTimeout:       c.cfg.IdleTimeout,
 		KeepAliveInterval: c.cfg.KeepAliveInterval,
 		Logger:            c.logger,
+		BearerToken:       c.oauthBearer(),
+	}
+}
+
+// oauthBearer maps the armed session's bearer into the transport hook; nil
+// when OAuth is not armed (the pre-wiring wire, byte for byte).
+func (c *Client) oauthBearer() func() (string, bool) {
+	if c.cfg.OAuth == nil {
+		return nil
+	}
+	// Opportunistic refresh-before-expiry (409): every request checks
+	// the expiry window and kicks at most ONE background refresh — the
+	// hook NEVER blocks, and the stale token still serves this request
+	// (the rotation lands for the next one).
+	return func() (string, bool) {
+		c.cfg.OAuth.RefreshIfDue(time.Now())
+		return c.cfg.OAuth.Bearer()
 	}
 }
 
@@ -139,7 +163,60 @@ func (c *Client) currentTransport() Transport {
 	return c.transport
 }
 
+// AuthorizeInteractive runs the armed session's full interactive grant
+// (7915dcf5 part 2a, review round 1 finding 1): discovery, dynamic
+// registration, the loopback authorize with PKCE, the exchange, the sealed
+// save. It is the wiring's out-of-boot recovery path for a server whose
+// store held no tokens at boot (Initialize's fast path fails with
+// oauth.ErrNeedsAuth there); the caller owns the operator window — the
+// session bounds the browser wait to oauth.AuthorizeWaitTimeout. A client
+// without an armed session refuses.
+func (c *Client) AuthorizeInteractive(ctx context.Context) error {
+	if c.cfg.OAuth == nil {
+		return errors.New("oauth is not armed for this client")
+	}
+	return c.cfg.OAuth.Authorize(ctx)
+}
+
+// EnsureAuthorized runs the armed session's NON-interactive fast path: a
+// store hit returns nil, a token-less session returns the wrapped
+// oauth.ErrNeedsAuth, a failed store fails explicitly. The out-of-band
+// sibling watcher polls THIS instead of handshaking, so exactly one
+// Initialize runs per client even when generations share a pending grant
+// (review round 2, finding 1). An unarmed client is trivially authorized.
+func (c *Client) EnsureAuthorized(ctx context.Context) error {
+	if c.cfg.OAuth == nil {
+		return nil
+	}
+	return c.cfg.OAuth.EnsureAuthorized(ctx)
+}
+
+// GrantPending reports whether another grant is in flight for this
+// client's server URL. The out-of-band sibling watcher uses it as the
+// death signal (review round 3, finding 4): a freed slot with no tokens
+// stored means the sibling ended without settling — the operator's
+// printed URL is dead and a fresh one must surface.
+func (c *Client) GrantPending() bool {
+	if c.cfg.OAuth == nil {
+		return false
+	}
+	return oauth.GrantPending(c.cfg.OAuth.ServerURL())
+}
+
 func (c *Client) Initialize(ctx context.Context) error {
+	if c.cfg.OAuth != nil {
+		// 7915dcf5 part 2a: authorize BEFORE the transport connects — an
+		// OAuth-armed server must never dispatch unauthenticated
+		// (NENYA-183's fail-closed contract). EnsureAuthorized is the
+		// NON-interactive fast path (review round 1, finding 1): stored
+		// tokens win, an empty store fails with ErrNeedsAuth and the
+		// wiring completes the grant interactively OUT of the
+		// boot-critical path (Client.AuthorizeInteractive). Either way
+		// the transport connects only with a usable credential.
+		if err := c.cfg.OAuth.EnsureAuthorized(ctx); err != nil {
+			return fmt.Errorf("oauth: %w", err)
+		}
+	}
 	tr := c.currentTransport()
 	if err := tr.Connect(ctx); err != nil {
 		c.markGoneIfRemoved(err)
@@ -274,7 +351,11 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 		// expired the session. Recover single-flight, then replay the
 		// call exactly once — on the transport current after recovery.
 		if recErr := c.Recover(ctx); recErr != nil {
-			return nil, fmt.Errorf("tools/call %s failed: %w (recovery failed: %v)", name, err, recErr)
+			// %w on recErr: the recovery error carries the fence
+			// classification when the refresh inside recovery was
+			// refused — burying it under %v delayed the needs_auth
+			// flip by one failed call (review round 1, finding 1).
+			return nil, fmt.Errorf("tools/call %s failed: %w (recovery failed: %w)", name, err, recErr)
 		}
 		resp, err = c.currentTransport().SendRequest(ctx, "tools/call", params)
 		if err != nil {
@@ -476,7 +557,36 @@ func (c *Client) reinitialize(ctx context.Context) error {
 	c.mu.Unlock()
 
 	_ = old.Close()
+	err := c.Initialize(ctx)
+	if err == nil {
+		return nil
+	}
+	// An upstream 401/403 on the handshake means the bearer went stale
+	// while the session was idle: refresh ONCE, then retry the handshake
+	// exactly once with the rotated bearer (409).
+	if rerr := c.refreshForAuthRetry(ctx, err); rerr != nil {
+		return rerr
+	}
 	return c.Initialize(ctx)
+}
+
+// refreshForAuthRetry reacts to an upstream 401/403 (ErrAuthRejected)
+// during the recovery handshake by refreshing the OAuth session ONCE
+// and reporting whether the caller may retry (nil return). Any other
+// error passes through untouched — a non-auth failure never burns the
+// refresh. A failed refresh wraps the ORIGINAL rejection (never
+// masquerading as a transport error) so callers and the gateway keep
+// the auth classification; a fenced grant (invalid_grant,
+// oauth.ErrGrantFenced) refuses without a retry — the wiring surfaces
+// needs_auth (part 2b) instead of looping the token endpoint.
+func (c *Client) refreshForAuthRetry(ctx context.Context, origErr error) error {
+	if c.cfg.OAuth == nil || !errors.Is(origErr, ErrAuthRejected) {
+		return origErr
+	}
+	if rerr := c.cfg.OAuth.Refresh(ctx); rerr != nil {
+		return fmt.Errorf("%w (token refresh failed, not retried: %w)", origErr, rerr)
+	}
+	return nil
 }
 
 func (c *Client) Close() error {

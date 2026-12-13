@@ -3,11 +3,13 @@ package oauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -191,12 +193,25 @@ func TestSealedTokenStoreRoundTrip(t *testing.T) {
 		t.Fatalf("store file mode = %v, want 0600", st.Mode().Perm())
 	}
 
-	// Wrong key fails closed.
-	other, err := OpenSealedTokenStore(path, []byte("ffff456789abcdef0123456789abcdef"))
-	if err != nil {
-		t.Fatalf("open wrong-key store: %v", err)
+	// Round 2, finding 1: instances are interned by path — a same-path
+	// reopen under a DIFFERENT seal key is refused outright (two keys on
+	// one file is a misconfiguration that would fail every later read on
+	// one of the two).
+	otherKey := []byte("ffff456789abcdef0123456789abcdef")
+	if _, err := OpenSealedTokenStore(path, otherKey); err == nil {
+		t.Fatal("re-opening a store path under a different seal key must be refused")
 	}
-	if _, err := other.Load("alpha"); err == nil || errors.Is(err, ErrNoTokens) {
+	// A wrong key against a FRESH path (the same sealed bytes copied
+	// there) still fails closed on Load.
+	wrongPath := filepath.Join(t.TempDir(), "wrong.enc")
+	if werr := os.WriteFile(wrongPath, raw, 0o600); werr != nil {
+		t.Fatalf("seed wrong-key file: %v", werr)
+	}
+	other, oerr := OpenSealedTokenStore(wrongPath, otherKey)
+	if oerr != nil {
+		t.Fatalf("open wrong-key store: %v", oerr)
+	}
+	if _, lerr := other.Load("alpha"); lerr == nil || errors.Is(lerr, ErrNoTokens) {
 		t.Fatal("a wrong key must fail closed, not yield tokens")
 	}
 
@@ -251,6 +266,97 @@ func TestSealedTokenStoreRoundTrip(t *testing.T) {
 // path-inserted candidate is tried FIRST, non-200 responses fall
 // through, the OIDC fallback never runs once a candidate matched, and
 // a nil client means http.DefaultClient.
+// TestSealedTokenStoreInternedByPath pins the path interning (review
+// round 2, finding 1): every generation and every armed server sharing
+// one token_store_path shares ONE instance, so its Save/Load mutex
+// serializes the whole-file read-merge-write cycle across writers — the
+// file never has two concurrent writers. A different key on the same
+// path is refused at open.
+func TestSealedTokenStoreInternedByPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.enc")
+	keyA := []byte(strings.Repeat("a", 32))
+	s1, err := OpenSealedTokenStore(path, keyA)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	s2, err := OpenSealedTokenStore(path, keyA)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if s1 != s2 {
+		t.Fatal("same path + same key must return the interned instance")
+	}
+	if _, err := OpenSealedTokenStore(path, []byte(strings.Repeat("b", 32))); err == nil {
+		t.Fatal("a different key on an interned path must be refused")
+	}
+	// Cross-handle visibility is inherent to interning: a save through
+	// one handle is a load through the other.
+	if err := s1.Save("srv-x", StoredTokens{AccessToken: pinTokenAlpha}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if got, lerr := s2.Load("srv-x"); lerr != nil || got.AccessToken != pinTokenAlpha {
+		t.Fatalf("interned visibility: %v %+v", lerr, got)
+	}
+}
+
+// TestSealedTokenStoreConcurrentSavesPreserveBothServers exercises the
+// interned instance under concurrent writers: interleaved Saves for
+// several servers must ALL land and never fail (the old two-instance
+// shape lost updates and, with its fixed temp filename, could interleave
+// Remove/Write/Rename into a torn store — review round 2, finding 1).
+func TestSealedTokenStoreConcurrentSavesPreserveBothServers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.enc")
+	store, err := OpenSealedTokenStore(path, []byte(strings.Repeat("c", 32)))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	const writers = 8
+	const rounds = 5
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers*rounds)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			server := fmt.Sprintf("srv-%d", w)
+			for i := 0; i < rounds; i++ {
+				if serr := store.Save(server, StoredTokens{AccessToken: pinTokenAlpha, ClientID: server}); serr != nil {
+					errCh <- serr
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for serr := range errCh {
+		t.Fatalf("a concurrent save must never fail: %v", serr)
+	}
+	for w := 0; w < writers; w++ {
+		got, lerr := store.Load(fmt.Sprintf("srv-%d", w))
+		if lerr != nil || got.AccessToken != pinTokenAlpha {
+			t.Fatalf("server srv-%d lost its tokens: %v %+v", w, lerr, got)
+		}
+	}
+}
+
+// TestOpenSealedTokenStoreRejectsShortKeys pins the exported-API guard
+// (review round 3, finding 1): the key floor applies BEFORE the interning
+// identity check — a short key against an ALREADY-OPEN path must return
+// the documented refusal, not panic on the [:32] slice; a short key on a
+// fresh path is refused by the constructor floor either way.
+func TestOpenSealedTokenStoreRejectsShortKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.enc")
+	if _, err := OpenSealedTokenStore(path, []byte(strings.Repeat("k", 32))); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := OpenSealedTokenStore(path, []byte("short")); err == nil {
+		t.Fatal("a short key against an OPEN path must be refused, not panic")
+	}
+	if _, err := OpenSealedTokenStore(filepath.Join(t.TempDir(), "other.enc"), []byte("short")); err == nil {
+		t.Fatal("a short key against a fresh path must be refused")
+	}
+}
+
 func TestFetchServerMetadataCandidates(t *testing.T) {
 	metadata := []byte(`{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/a","token_endpoint":"https://auth.example.com/t"}`)
 	var hits []string

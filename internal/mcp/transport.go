@@ -54,7 +54,48 @@ type TransportConfig struct {
 	IdleTimeout       time.Duration
 	KeepAliveInterval time.Duration
 	Logger            *slog.Logger
+	// BearerToken, when armed (7915dcf5 part 2a), supplies the OAuth
+	// access token stamped on EVERY outgoing MCP request — the legacy SSE
+	// handshake, the message POSTs, and the streamable POST/DELETE. The
+	// hook overrides a static Authorization header: for an OAuth-armed
+	// server the token IS the credential (NENYA-183 — an armed server
+	// must not degrade into a static or absent credential). An armed hook
+	// that yields no token REFUSES the request (review round 1, finding
+	// 2) — recovery re-authorization follows. Nil = plain header auth
+	// only, byte-identical to the pre-wiring wire.
+	BearerToken func() (string, bool)
 }
+
+// applyTransportHeaders stamps the configured static headers and — when
+// armed — the OAuth bearer onto an outgoing MCP request. Shared by the
+// legacy HTTP+SSE transport (setHeaders) and the streamable transport
+// (POST/DELETE) so the injection cannot drift between wire shapes. An
+// ARMED hook that yields no token REFUSES the request (review round 1,
+// finding 2): the transport must never degrade an armed server into a
+// static or absent credential (NENYA-183) — the refusal surfaces as the
+// request's error and recovery re-authorization follows.
+func applyTransportHeaders(req *http.Request, cfg TransportConfig) error {
+	var tok string
+	if cfg.BearerToken != nil {
+		t, ok := cfg.BearerToken()
+		t = strings.TrimSpace(t)
+		if !ok || t == "" {
+			return fmt.Errorf("oauth bearer armed but the session produced no token: refusing the request (%w)", errBearerUnarmed)
+		}
+		tok = t
+	}
+	for k, v := range cfg.Headers {
+		req.Header.Set(k, v)
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return nil
+}
+
+// errBearerUnarmed classifies the armed-but-unarmed refusal for callers
+// that need to distinguish it from wire failures.
+var errBearerUnarmed = errors.New("bearer unarmed")
 
 func (c *TransportConfig) setDefaults() {
 	if c.Logger == nil {
@@ -338,13 +379,12 @@ func (t *HTTPTransport) Connect(ctx context.Context) error {
 	// cannot kill the stream after Connect returns. The per-request client
 	// timeout is likewise bypassed — it would kill the stream mid-session.
 	sseCtx, sseCancel := context.WithCancel(t.streamCtx)
-	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, sseURLStr, http.NoBody)
-	if err != nil {
+	req, herr := t.newSSEHandshakeRequest(sseCtx, sseURLStr)
+	if herr != nil {
 		sseCancel()
 		connectFailed()
-		return fmt.Errorf("creating SSE request: %w", err)
+		return herr
 	}
-	t.setHeaders(req)
 
 	// connectCtx (caller-bounded) bounds the total connect phase including
 	// the endpoint-event read below (via readEndpointWithTimeout). The SSE
@@ -591,7 +631,12 @@ func (t *HTTPTransport) sendHTTPPost(ctx context.Context, endpoint string, reqBy
 		if reqErr != nil {
 			return nil, fmt.Errorf("creating POST request: %w", reqErr)
 		}
-		t.setHeaders(httpReq)
+		if herr := t.setHeaders(httpReq); herr != nil {
+			// Armed-but-unarmed cannot heal inside this retry loop —
+			// only re-authorization can. Refuse permanently (review
+			// round 1, finding 2).
+			return nil, &util.PermanentError{Err: fmt.Errorf("stamping POST headers: %w", herr)}
+		}
 		httpReq.Header.Set("Content-Type", "application/json")
 
 		resp, doErr := t.httpClient.Do(httpReq)
@@ -883,11 +928,27 @@ func (t *HTTPTransport) Close() error {
 	return nil
 }
 
-func (t *HTTPTransport) setHeaders(req *http.Request) {
-	for k, v := range t.cfg.Headers {
-		req.Header.Set(k, v)
+// newSSEHandshakeRequest builds the legacy handshake GET and stamps the
+// transport headers; an armed-but-unarmed bearer refuses here (review
+// round 1, finding 2). Extracted so Connect stays under the complexity
+// gate; the returned error names the failing construction step.
+func (t *HTTPTransport) newSSEHandshakeRequest(ctx context.Context, sseURLStr string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sseURLStr, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("creating SSE request: %w", err)
+	}
+	if err := t.setHeaders(req); err != nil {
+		return nil, fmt.Errorf("stamping request headers: %w", err)
+	}
+	return req, nil
+}
+
+func (t *HTTPTransport) setHeaders(req *http.Request) error {
+	if err := applyTransportHeaders(req, t.cfg); err != nil {
+		return err
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	return nil
 }
 
 func (t *HTTPTransport) keepaliveLoop() {

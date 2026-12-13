@@ -193,15 +193,21 @@ func imageDimensions(mediaType, encoded string) (int, int) {
 	}
 }
 
-// decodeHeader base64-decodes the leading imageHeaderProbeBytes of the payload,
-// aligned to a 4-byte quantum so a truncated input still decodes.
-func decodeHeader(encoded string) []byte {
+// decodeHeaderN base64-decodes the leading maxChars characters of the
+// payload, aligned to a 4-byte quantum so a truncated input still decodes.
+// The three accepted spellings (padded standard, unpadded standard, unpadded
+// URL-safe) keep their decode order — byte-identical tolerance with the
+// previous single-shot reader.
+func decodeHeaderN(encoded string, maxChars int) []byte {
 	probe := encoded
-	if len(probe) > imageHeaderProbeBytes {
-		probe = probe[:imageHeaderProbeBytes]
+	if len(probe) > maxChars {
+		probe = probe[:maxChars]
 	}
 	if pad := len(probe) % 4; pad != 0 {
 		probe = probe[:len(probe)-pad]
+	}
+	if probe == "" {
+		return nil
 	}
 	decoded, err := base64.StdEncoding.DecodeString(probe)
 	if err == nil {
@@ -217,6 +223,25 @@ func decodeHeader(encoded string) []byte {
 		return decoded
 	}
 	return nil
+}
+
+// decodeHeader base64-decodes the container header in two phases (8c5722d1
+// item 3): a small first segment decides PNG, GIF, and WebP — their
+// signatures and dimension fields all sit in the first bytes — so the common
+// containers allocate under a hundred bytes instead of the full ~48 KiB
+// probe window. Only JPEG escalates: its frame header can sit behind tens of
+// KiB of EXIF. An unrecognized or too-short segment keeps the full-window
+// behavior, so the media-type-steered parsers see the same bytes as before.
+func decodeHeader(encoded string) []byte {
+	const segmentChars = 128 // ~96 decoded bytes
+	seg := decodeHeaderN(encoded, segmentChars)
+	if len(seg) >= 4 && hasJPEGSignature(seg) {
+		return decodeHeaderN(encoded, imageHeaderProbeBytes)
+	}
+	if len(seg) >= 8 && (hasPNGSignature(seg) || hasGIFSignature(seg) || hasWebPSignature(seg)) {
+		return seg
+	}
+	return decodeHeaderN(encoded, imageHeaderProbeBytes)
 }
 
 func hasPNGSignature(b []byte) bool {

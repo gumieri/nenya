@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -46,6 +47,11 @@ type SealedTokenStore struct {
 	path string
 	aead cipher.AEAD
 
+	// key retains the derived AES key for the interning identity check
+	// (review round 2, finding 1): a same-path reopen under a DIFFERENT
+	// key is refused rather than silently reading with the first key.
+	key []byte
+
 	// mu serializes the whole-file read-modify-write cycles: Save/
 	// Load/Clear each rewrite the store, and part 2's refresh loops run
 	// concurrently per server — without the lock, concurrent Saves lose
@@ -54,9 +60,51 @@ type SealedTokenStore struct {
 	mu sync.Mutex
 }
 
+// storeMu / storeByPath intern instances by path (review round 2,
+// finding 1): the gateway constructs one store per armed server per boot
+// AND per reload, and the deliberate all-servers-in-one-file design
+// points several servers at ONE path — without interning, two instances
+// over the same file raced their whole-file read-merge-write cycles and,
+// through the old fixed temp filename, their Remove/Write/Rename.
+var (
+	storeMu     sync.Mutex
+	storeByPath = map[string]*SealedTokenStore{}
+)
+
 // OpenSealedTokenStore opens (or creates on first Save) the store at
-// path under key. The key must resolve to at least 32 bytes.
+// path under key. The key must resolve to at least 32 bytes. Instances
+// are INTERNED by path: the same path+key returns the one shared
+// instance, so its mutex also serializes the write cycle across gateway
+// generations and armed servers sharing the file; the same path under a
+// DIFFERENT key is refused outright (a misconfiguration that would
+// otherwise fail every later read on one of the two keys).
 func OpenSealedTokenStore(path string, key []byte) (*SealedTokenStore, error) {
+	// The floor guards the interning identity check below, not just the
+	// constructor (review round 3, finding 1): key[:32] on the HIT path
+	// panicked for a short key where the miss path refused — one exported
+	// contract, enforced once, up front.
+	if len(key) < minSealKeyLen {
+		return nil, fmt.Errorf("seal key must be at least %d bytes", minSealKeyLen)
+	}
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	if s, ok := storeByPath[path]; ok {
+		if string(s.key) != string(key[:32]) {
+			return nil, fmt.Errorf("token store %s is already open under a different seal key", path)
+		}
+		return s, nil
+	}
+	s, err := openSealedTokenStore(path, key)
+	if err != nil {
+		return nil, err
+	}
+	storeByPath[path] = s
+	return s, nil
+}
+
+// openSealedTokenStore is the bare constructor; OpenSealedTokenStore
+// interns around it.
+func openSealedTokenStore(path string, key []byte) (*SealedTokenStore, error) {
 	if path == "" {
 		return nil, fmt.Errorf("token store requires a path")
 	}
@@ -71,7 +119,7 @@ func OpenSealedTokenStore(path string, key []byte) (*SealedTokenStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("token store GCM: %w", err)
 	}
-	return &SealedTokenStore{path: path, aead: aead}, nil
+	return &SealedTokenStore{path: path, aead: aead, key: key[:32]}, nil
 }
 
 // storePayload is the sealed plaintext: every server's tokens in one
@@ -110,22 +158,31 @@ func (s *SealedTokenStore) saveRaw(payload storePayload) error {
 		return fmt.Errorf("encoding token store payload: %w", err)
 	}
 	nonce := make([]byte, s.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return fmt.Errorf("token store nonce: %w", err)
+	if _, nerr := rand.Read(nonce); nerr != nil {
+		return fmt.Errorf("token store nonce: %w", nerr)
 	}
 	sealed := s.aead.Seal(nil, nonce, plaintext, storeMagic)
 	out := append(append(append([]byte{}, storeMagic...), nonce...), sealed...)
 	// Atomic replace (no fsync — a power cut can leave the new file
 	// short; tokens are recoverable by re-authorization, and a crashed
-	// write still leaves the PREVIOUS store intact on disk). The residue
-	// is removed first so a stale temp from an interrupted write cannot
-	// carry a foreign mode into the rename.
-	tmp := s.path + ".tmp"
-	_ = os.Remove(tmp)
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return fmt.Errorf("writing token store: %w", err)
+	// write still leaves the PREVIOUS store intact on disk). The temp
+	// file is UNIQUE per write (review round 2, finding 1): a fixed name
+	// let two writers' Remove/Write/Rename interleave into an ENOENT
+	// rename or a torn ciphertext renamed into place — CreateTemp keeps
+	// each writer's rename atomic and per-writer (created 0600).
+	tmp, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating token store temp file: %w", err)
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(out)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("writing token store: %w", errors.Join(werr, cerr))
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("replacing token store: %w", err)
 	}
 	return nil

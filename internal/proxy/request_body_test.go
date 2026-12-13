@@ -215,6 +215,45 @@ func TestDecodedBudgetBackpressure503(t *testing.T) {
 	}
 }
 
+// TestDecodeBackpressureDenialReasonDecodeFailed pins the operator-decided
+// rename (1105c62b, decision 2026-12-13): the decode-budget backpressure
+// 503 is a decompression-budget refusal, not a rate limit — the auth-denial
+// sample must carry reason="decode_failed" (previously the odd
+// rate_limited mapping). The shipped Grafana panel groups
+// nenya_auth_denials_total by (reason), so it picks the new value up
+// automatically; external alerts pinned to the old value must migrate
+// (CHANGELOG Unreleased). Behavioral RED pre-fix: the sample carried
+// reason="rate_limited".
+func TestDecodeBackpressureDenialReasonDecodeFailed(t *testing.T) {
+	up := newCapturingChatUpstream(t)
+	p := newSessionProxy(t, up.srv.URL)
+	prev := decodedBudgetMultiplier
+	decodedBudgetMultiplier = 0
+	t.Cleanup(func() { decodedBudgetMultiplier = prev })
+
+	compressed := gzippedBody(t, gzipTestBody)
+	rec, _ := gzipChatRequest(t, p, compressed, http.Header{"Content-Encoding": {"gzip"}})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 backpressure: %s", rec.Code, rec.Body.String())
+	}
+	var prom bytes.Buffer
+	p.Gateway().Metrics.WritePrometheus(&prom)
+	// Sample lines only: the series' HELP/TYPE lines are serialized
+	// unconditionally, so a bare-name Contains cannot fail (the
+	// HELP/TYPE-immune idiom; 8c5722d1 rounds 1-2).
+	found := false
+	for _, line := range strings.Split(prom.String(), "\n") {
+		if strings.HasPrefix(line, "nenya_auth_denials_total{") && strings.Contains(line, `reason="decode_failed"`) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf(`the decode backpressure denial must record reason="decode_failed"; metrics:
+%s`, prom.String())
+	}
+}
+
 // TestIdentityEncodingUntouched pins the no-op path: no Content-Encoding
 // (or identity) reads exactly as before.
 func TestIdentityEncodingUntouched(t *testing.T) {

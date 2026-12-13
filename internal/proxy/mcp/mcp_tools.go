@@ -21,6 +21,7 @@ import (
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/mcp"
+	"github.com/nenya/internal/mcp/oauth"
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/stream"
 	"github.com/nenya/internal/util"
@@ -42,6 +43,55 @@ func (b *BufferedSSE) UsageChunk() map[string]interface{} {
 		return nil
 	}
 	return chunks[len(chunks)-1]
+}
+
+// Interrupted reports whether the buffered SSE response carried data
+// frames but ended without any recognized terminal marker — the
+// buffered equivalent of the streaming path's content-then-cut
+// (74407b84). Terminal evidence: the accumulator's parsed FinishReason
+// (set only from a non-empty finish_reason — the null that canonical
+// OpenAI-compat chunks carry on EVERY intermediate chunk never counts,
+// round-2), the SSE terminal lines ("data: [DONE]" in its spaced and
+// compact spellings, "event: message_stop"), and the Responses terminal
+// events. Error, empty, and policy-blocked buffers classify on their
+// own paths and are never Interrupted. Evidence-free cuts (data frames
+// with no extractable content or tool calls, no terminal evidence) ARE
+// Interrupted: a cut with no usable payload must not record a success
+// either (round-2).
+func (b *BufferedSSE) Interrupted() bool {
+	if b == nil || b.EmptyResponse || b.ExfilBlocked || b.CanaryBlocked || b.StreamError {
+		return false
+	}
+	if b.FinishReason != "" {
+		return false
+	}
+	for rest := b.RawBytes; len(rest) > 0; {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		switch string(bytes.TrimSpace(line)) {
+		case "data: [DONE]", "data:[DONE]", "event: message_stop":
+			return false
+		}
+	}
+	if bytes.Contains(b.RawBytes, []byte(`"message_stop"`)) ||
+		bytes.Contains(b.RawBytes, []byte(`"response.completed"`)) ||
+		bytes.Contains(b.RawBytes, []byte(`"response.failed"`)) {
+		return false
+	}
+	return true
+}
+
+// servedOutcomeEligible reports whether a buffered round served to the
+// client may resolve the breaker outcome: error, blocked, empty, and
+// interrupted buffers resolve on their own paths instead (74407b84
+// round-2: named predicate so HandleStreamThrough's guard and
+// applyRoundOutcome's tail cannot drift).
+func (b *BufferedSSE) servedOutcomeEligible() bool {
+	return !b.StreamError && !b.ExfilBlocked && !b.CanaryBlocked && !b.EmptyResponse && !b.MalformedAssembly && !b.Interrupted()
 }
 
 // UsageChunks parses RawBytes ONCE (cached) and returns every data chunk
@@ -430,7 +480,7 @@ func (acc *SSEAccumulator) processToolCallChunk(tc map[string]any) {
 	}
 
 	if id, ok := tc["id"].(string); ok && id != "" {
-		acc.TCIDAccum[idx] = id
+		acc.noteToolID(idx, id)
 	}
 
 	if extra, ok := tc["extra_content"]; ok {
@@ -443,7 +493,7 @@ func (acc *SSEAccumulator) processToolCallChunk(tc map[string]any) {
 	}
 
 	if name, ok := fn["name"].(string); ok && name != "" {
-		acc.TCNameAccum[idx] = name
+		acc.noteToolName(idx, name)
 	}
 
 	if argsAny, ok := fn["arguments"]; ok {
@@ -606,10 +656,10 @@ func (acc *SSEAccumulator) anthropicBlockStart(chunk map[string]any) {
 		return
 	}
 	if id, ok := cb["id"].(string); ok && id != "" {
-		acc.TCIDAccum[idx] = id
+		acc.noteToolID(idx, id)
 	}
 	if name, ok := cb["name"].(string); ok && name != "" {
-		acc.TCNameAccum[idx] = name
+		acc.noteToolName(idx, name)
 	}
 	// Anthropic sends the parsed input at start when it is empty and streams
 	// the rest via input_json_delta — seed the accumulator so a complete
@@ -747,6 +797,32 @@ func boundedIndex(v any) (int, bool) {
 	return int(f), true
 }
 
+// noteToolID records a tool-call id for an index, flagging the detectable
+// gluing conflict (1864b13b, operator decision: fail-closed): a DIFFERENT id
+// under one index means a protocol-violating emitter is gluing two calls
+// into one accumulator — the loop would execute one mangled call and
+// silently lose the second. Identical repetition stays legal and idempotent.
+// TCConflictDetail is last-conflict-wins: the flag persists, the detail
+// names only the most recent pair (1864b13b round-1 NIT-2).
+func (acc *SSEAccumulator) noteToolID(idx int, id string) {
+	if prev, ok := acc.TCIDAccum[idx]; ok && prev != id {
+		acc.TCIdentityConflict = true
+		acc.TCConflictDetail = fmt.Sprintf("index %d: tool id %q conflicts with earlier %q", idx, id, prev)
+		return
+	}
+	acc.TCIDAccum[idx] = id
+}
+
+// noteToolName is noteToolID's name namespace.
+func (acc *SSEAccumulator) noteToolName(idx int, name string) {
+	if prev, ok := acc.TCNameAccum[idx]; ok && prev != name {
+		acc.TCIdentityConflict = true
+		acc.TCConflictDetail = fmt.Sprintf("index %d: tool name %q conflicts with earlier %q", idx, name, prev)
+		return
+	}
+	acc.TCNameAccum[idx] = name
+}
+
 // buildToolCalls assembles the final tool call list from accumulators.
 func (acc *SSEAccumulator) BuildToolCalls() []MCPToolCall {
 	indices := make([]int, 0, len(acc.TCNameAccum))
@@ -814,16 +890,18 @@ func (acc *SSEAccumulator) Result() *BufferedSSE {
 	}
 
 	return &bufferedSSE{
-		RawBytes:         []byte(acc.Raw.String()),
-		ToolCalls:        toolCalls,
-		AssistantMessage: assistantMsg,
-		FinishReason:     acc.FinishReason,
-		HasContent:       acc.HasContent,
-		Model:            acc.Model,
-		ProviderName:     "",
-		ReasoningContent: reasoningStr,
-		StreamError:      acc.StreamError,
-		EmptyResponse:    acc.DataLines == 0,
+		RawBytes:               []byte(acc.Raw.String()),
+		ToolCalls:              toolCalls,
+		MalformedAssembly:      acc.TCIdentityConflict,
+		AssemblyConflictDetail: acc.TCConflictDetail,
+		AssistantMessage:       assistantMsg,
+		FinishReason:           acc.FinishReason,
+		HasContent:             acc.HasContent,
+		Model:                  acc.Model,
+		ProviderName:           "",
+		ReasoningContent:       reasoningStr,
+		StreamError:            acc.StreamError,
+		EmptyResponse:          acc.DataLines == 0,
 	}
 }
 
@@ -1099,6 +1177,12 @@ func recordMCPCallOutcome(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, rout
 					"server", route.ServerName, "cooldown", gateway.MCPCredentialRejectionCooldown().String())
 				gw.Metrics.IncMCPCredentialRejection(route.ServerName)
 			}
+			// A DEFINITIVE auth state (a fenced grant or a tokenless
+			// session — the client-level refresh heal already ran and
+			// failed, 409) surfaces as needs_auth; bare rejections stay
+			// on the cooldown alone. No provider-side cooldown or
+			// breaker is charged here (NENYA-42).
+			markMCPNeedsAuth(gw, route.ServerName, err)
 			gw.MarkMCPCredentialRejected(route.ServerName, "credential rejected")
 		}
 		ctxLogger.Warn("MCP tool call failed",
@@ -1120,6 +1204,25 @@ func recordMCPCallOutcome(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, rout
 		"duration_ms", duration.Milliseconds(),
 		"result_bytes", textLen)
 	return result
+}
+
+// markMCPNeedsAuth flips the server's status to needs_auth when a call
+// error carries a DEFINITIVE auth state (409): a fenced refresh grant
+// (oauth.ErrGrantFenced) or a tokenless session (oauth.ErrNeedsAuth).
+// Bare rejections (mcp.ErrAuthRejected without a fence — a tool-ACL
+// 403, a transient 401) stay on the NENYA-183 unavailable cooldown:
+// the status surface names needs_auth only when re-authorization is
+// genuinely required. The flip is a status write plus its counter —
+// no provider-side cooldown or breaker charge (NENYA-42).
+func markMCPNeedsAuth(gw *gateway.NenyaGateway, serverName string, err error) {
+	if gw == nil || err == nil {
+		return
+	}
+	if !errors.Is(err, oauth.ErrGrantFenced) && !errors.Is(err, oauth.ErrNeedsAuth) {
+		return
+	}
+	gw.SetMCPServerStatus(serverName, gateway.MCPServerStatusNeedsAuth, err)
+	gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusNeedsAuth)
 }
 
 // mcpDispatchRefusal returns the model-facing refusal text and the operator

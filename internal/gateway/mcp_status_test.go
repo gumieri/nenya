@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/testutil"
 )
 
@@ -63,6 +64,30 @@ func TestSetMCPServerStatusClosedSet(t *testing.T) {
 	gw.SetMCPServerStatus("srv", "weird", nil)
 	if _, ok := gw.MCPServerStatusSnapshot()["srv"]; ok {
 		t.Fatal("an unknown status must be refused")
+	}
+}
+
+// The fenced-grant status (409) joins the closed set: needs_auth
+// surfaces in the snapshot verbatim, with the fence reason. The boot
+// asymmetry resolves here — arming failure = unavailable[] (the wiring
+// pin), a RUNTIME dead grant = needs_auth (never failed).
+func TestSetMCPServerStatusNeedsAuth(t *testing.T) {
+	gw := &NenyaGateway{Metrics: infra.NewMetrics()}
+	gw.SetMCPServerStatus("srv", MCPServerStatusNeedsAuth, errTestFailure{})
+	// Production records the counter alongside the status write (the
+	// flip helper does both); the pin mirrors that shape.
+	gw.Metrics.RecordMCPServerStatus("srv", MCPServerStatusNeedsAuth)
+	entry, ok := gw.MCPServerStatusSnapshot()["srv"]
+	if !ok || entry.Status != MCPServerStatusNeedsAuth {
+		t.Fatalf("needs_auth must be accepted and stored: %+v ok=%v", entry, ok)
+	}
+	if entry.LastError != "boom" {
+		t.Fatalf("the fence reason must surface: %+v", entry)
+	}
+	var sb strings.Builder
+	gw.Metrics.WritePrometheus(&sb)
+	if !strings.Contains(sb.String(), `status="needs_auth"`) {
+		t.Fatalf("needs_auth must be counted verbatim:\n%s", sb.String())
 	}
 }
 

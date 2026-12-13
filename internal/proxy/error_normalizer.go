@@ -52,6 +52,13 @@ type GatewayError struct {
 // Clients expect errors in this format for OpenAI wire format.
 type OpenAIErrorEnvelope struct {
 	Error OpenAIErrorObject `json:"error"`
+	// TargetsFailed/TargetsSkipped carry the failover attribution ledger on
+	// exhaustion errors (88839603): dispatched-and-failed targets with their
+	// failure class, and guard-skipped targets (never dispatched) with their
+	// skip reason. Additive and omitempty — responses without a ledger are
+	// byte-identical to the pre-88839603 wire.
+	TargetsFailed  []failoverEvent `json:"targets_failed,omitempty"`
+	TargetsSkipped []failoverEvent `json:"targets_skipped,omitempty"`
 }
 
 // OpenAIErrorObject is the public error object exposed to clients in OpenAI format.
@@ -605,6 +612,19 @@ func mapErrorKind(errType ErrorType) infra.ErrorKind {
 	}
 }
 
+// writeGatewayErrorLedger is writeGatewayError with the failover attribution
+// ledger (88839603): the exhaustion 503 names targets_failed distinctly from
+// targets_skipped. Both arrays are omitted when empty.
+func writeGatewayErrorLedger(w http.ResponseWriter, statusCode int, errType ErrorType, message string, failed, skipped []failoverEvent) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(OpenAIErrorEnvelope{
+		Error:          OpenAIErrorObject{Type: errType, Message: message, ErrorKind: mapErrorKind(errType)},
+		TargetsFailed:  failed,
+		TargetsSkipped: skipped,
+	})
+}
+
 // writeGatewayStreamError writes an OpenAI-compatible error as an SSE event
 // followed by [DONE]. Use this for streaming requests that fail before headers
 // are written, so the client receives a properly terminated SSE stream.
@@ -612,16 +632,53 @@ func mapErrorKind(errType ErrorType) infra.ErrorKind {
 // a mid-stream terminal must instead go through a writer that re-arms the
 // client-stall deadline (writeSSEError/writeStallSSE/writeBlockedSSEPayload),
 // otherwise the deadline left armed by the last streamed chunk drops it.
+// NENYA-434: the structured error_kind rides at the payload's TOP level,
+// joining NENYA-406's in-band terminal convention (the reader's injected
+// gateway_error frames and the stall/timeout frames carry it there — one
+// shape for clients that classify terminals programmatically). The nested
+// error.error_kind stays: it is the shipped shape existing clients read;
+// the hoist is additive.
 func writeGatewayStreamError(w http.ResponseWriter, statusCode int, errType ErrorType, message string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(statusCode)
 	errPayload := map[string]any{
+		"error_kind": string(mapErrorKind(errType)),
 		"error": map[string]any{
 			"message":    message,
 			"type":       string(errType),
 			"error_kind": string(mapErrorKind(errType)),
 		},
+	}
+	errBytes, _ := json.Marshal(errPayload)
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", errBytes)
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// writeGatewayStreamErrorLedger is writeGatewayStreamError with the failover
+// attribution ledger (88839603); the NENYA-434 top-level error_kind join
+// carries the arrays additively. Same contract as its base: call before any
+// client-visible bytes.
+func writeGatewayStreamErrorLedger(w http.ResponseWriter, statusCode int, errType ErrorType, message string, failed, skipped []failoverEvent) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(statusCode)
+	errPayload := map[string]any{
+		"error_kind": string(mapErrorKind(errType)),
+		"error": map[string]any{
+			"message":    message,
+			"type":       string(errType),
+			"error_kind": string(mapErrorKind(errType)),
+		},
+	}
+	if len(failed) > 0 {
+		errPayload["targets_failed"] = failed
+	}
+	if len(skipped) > 0 {
+		errPayload["targets_skipped"] = skipped
 	}
 	errBytes, _ := json.Marshal(errPayload)
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", errBytes)

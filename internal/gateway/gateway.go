@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/local"
 	"github.com/nenya/internal/mcp"
+	"github.com/nenya/internal/mcp/oauth"
 	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/pseudonym"
 	"github.com/nenya/internal/routing"
@@ -66,6 +69,10 @@ type NenyaGateway struct {
 	Config       config.Config
 	Client       *http.Client
 	OllamaClient *http.Client
+	// PolicyHash fingerprints the serving policy — merged config plus
+	// resolved credentials (8c5722d1 item 5). A SIGHUP whose freshly loaded
+	// policy hashes equal skips the rebuild entirely.
+	PolicyHash uint64
 	// drain gates request admission against disposal (AUD-07 / NENYA-215):
 	// in-flight requests hold the gateway alive across a reload until the
 	// swapped-out instance's CloseWhenDrained finishes. Zero value ready.
@@ -152,6 +159,10 @@ type NenyaGateway struct {
 	Embedder          infra.EmbeddingProvider
 	MCPClients        map[string]*mcp.Client
 	MCPToolIndex      *mcp.ToolRegistry
+	// ToolSelectionMemo carries the NENYA-396 TTL-preservation state for
+	// cache-stable MCP tool declarations, keyed per (agent, conversation,
+	// server). Survives gateway reloads: stale entries decay by TTL.
+	ToolSelectionMemo *infra.ToolSelectionMemo
 	// mcpUnavailable records configured MCP servers that are NOT usable,
 	// keyed by server name, with the reason (NENYA-183): a server missing a
 	// declared required header (recorded at construction) or one that refused
@@ -167,24 +178,43 @@ type NenyaGateway struct {
 	// last discovery attempt (NENYA-152): ok | discovering | failed, with the
 	// last error and the time the status was set, surfaced in /statsz so a
 	// dead server is visible without grepping logs.
-	mcpStatusMu    sync.RWMutex
-	mcpStatus      map[string]MCPServerStatusEntry
-	ModelCatalog   *discovery.ModelCatalog
-	HealthRegistry *discovery.HealthRegistry
-	LatencyTracker *infra.LatencyTracker
+	mcpStatusMu sync.RWMutex
+	mcpStatus   map[string]MCPServerStatusEntry
+
+	// mcpGrantMu / mcpGrantCancels track the pending out-of-band OAuth
+	// grants (review round 2, finding 4): Close cancels them so their
+	// loopback listeners die with the gateway instead of outliving it.
+	mcpGrantMu      sync.Mutex
+	mcpGrantCancels []context.CancelFunc
+	ModelCatalog    *discovery.ModelCatalog
+	HealthRegistry  *discovery.HealthRegistry
+	LatencyTracker  *infra.LatencyTracker
 	// CacheState observes per-(model, provider) cache warmth at the usage
 	// sites, so reorder decisions and /statsz can account for cache warmth
 	// (NENYA-190).
-	CacheState         *infra.CacheStateTracker
-	CostTracker        *infra.CostTracker
-	BillingTracker     *billing.BillingTracker
-	QuotaFetcher       *billing.QuotaFetcher
-	AccountManager     *auth.AccountManager
-	SecureMem          *security.SecureMem
-	ClientTokenRef     security.SecureToken
-	ProviderKeyTokens  map[string]security.SecureToken
-	LocalEngineManager *local.EngineManager
-	InterceptorChain   *pipeline.InterceptorChain
+	CacheState        *infra.CacheStateTracker
+	CostTracker       *infra.CostTracker
+	BillingTracker    *billing.BillingTracker
+	QuotaFetcher      *billing.QuotaFetcher
+	AccountManager    *auth.AccountManager
+	SecureMem         *security.SecureMem
+	ClientTokenRef    security.SecureToken
+	ProviderKeyTokens map[string]security.SecureToken
+	// exchangeReg owns THIS gateway's exchanged/short-lived credentials
+	// (issue d2e00e40): every gateway builds a fresh registry (reload
+	// hands ownership to the new gateway's instance — the old one keeps
+	// serving its own view until drained), and Close stops it.
+	exchangeReg *exchangeRegistry
+	// exchangeClient is the client this gateway's registry exchanges with
+	// (fleet transport clone + 30s timeout rebuilt PER GATEWAY in
+	// production so network-policy changes reach new STS calls — m4).
+	exchangeClient *http.Client
+	// exchangeClientOverride is the test-injected client carried across
+	// reloads (httptest certs are unknown to the fleet transport); nil in
+	// production (review round 2, MINOR-1).
+	exchangeClientOverride *http.Client
+	LocalEngineManager     *local.EngineManager
+	InterceptorChain       *pipeline.InterceptorChain
 	// MCPSecurityChain is the deterministic security subset of
 	// InterceptorChain (redact/entropy/injection tier-1): re-run by the MCP
 	// multi-turn loop on tool results appended mid-conversation, which never
@@ -203,7 +233,7 @@ type NenyaGateway struct {
 // metrics, MCP clients, and starts dynamic model discovery plus the
 // service-lifetime quota poller.
 func New(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger) *NenyaGateway {
-	return newGateway(ctx, cfg, secrets, logger, true, nil)
+	return newGateway(ctx, cfg, secrets, logger, true, nil, nil)
 }
 
 // newGateway is New with control over the quota poller start (AUD-08 /
@@ -213,7 +243,7 @@ func New(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, 
 // orphaned fresh tracker while the live one loses its poller the moment
 // the old gateway drains (polled quota exhaustion goes dead). Reload
 // starts the poller itself, after the carry.
-func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger, startQuota bool, carriedMetrics *infra.Metrics) *NenyaGateway {
+func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsConfig, logger *slog.Logger, startQuota bool, carriedMetrics *infra.Metrics, exchangeClientOverride *http.Client) *NenyaGateway {
 	cfg = mergeBuiltInProviders(cfg)
 	// The fleet network policy is resolved (and its CA bundle read) once
 	// per start and threaded to every transport construction site.
@@ -269,7 +299,29 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 
 	sealSecureMem(sm, logger, metrics)
 
-	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers)
+	// Exchanged/short-lived credentials (issue d2e00e40): EVERY gateway
+	// owns a FRESH registry (review round 1, B1/M1/M2 — a shared instance
+	// let the old gateway's Close kill the new lifecycle, let reconcile
+	// mutate serving state pre-swap, and leaked the subject during the
+	// drain window). The old gateway keeps serving its own view until it
+	// drains and closes; the new gateway's registry seeds ASYNCHRONOUSLY
+	// on its own context, so boot and reload never block on STS round-
+	// trips and a slow or failing STS cannot stall them (a key stays
+	// configured-but-absent and dispatch refuses — never an ambient
+	// fallback, GHSA-vjv9). The exchange client keeps the fleet transport
+	// policy with a tight, non-default 30s timeout and is REBUILT per
+	// gateway, so network-policy changes apply to new STS calls
+	// (review round 1, m4). Tests inject a trusted client via the
+	// override (httptest certs are unknown to the fleet transport).
+	// Keep the ORIGINAL param untouched (review round 2, MINOR-1): prod
+	// passes nil and must store nil so Reload rebuilds the client per
+	// gateway; tests pass the injected client so it is carried.
+	exchangeClient := exchangeClientOverride
+	if exchangeClient == nil {
+		exchangeClient = &http.Client{Transport: baseTransport.Clone(), Timeout: 30 * time.Second}
+	}
+	exchangeReg := buildExchangeRegistry(ctx, exchangeClient, secrets, sm, providerKeyTokens, logger, metrics)
+	keyProvider := buildKeyProvider(sm, providerKeyTokens, providers, exchangeReg)
 
 	// Discovery fetches keep the fetcher's tight timeouts (5s dial/TLS,
 	// 10s response header) instead of the dispatch defaults: a stalled
@@ -285,12 +337,21 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	discoveryTransport.ResponseHeaderTimeout = 10 * time.Second
 	discoveryTransport.IdleConnTimeout = 10 * time.Second
 	discoveryClient := &http.Client{Transport: discoveryTransport}
+	// Bounded seed wait (review round 2, MAJOR-1): discovery runs
+	// synchronously right after the registry build — without this, an
+	// async seed that loses the race leaves exchange-configured providers
+	// silently undiscovered until the next SIGHUP. Bounded (5s cap, only
+	// when exchange keys are configured; terminal failures settle
+	// immediately); stragglers surface as visible injectAuth refusals via
+	// the discovery gate.
+	exchangeReg.waitForSeeds(5 * time.Second)
 	mergedCatalog, healthRegistry := performModelDiscovery(ctx, &cfg, providers, discoveryDeps{
-		discoveryClient: discoveryClient,
-		ollamaClient:    ollamaClient,
-		metrics:         metrics,
-		keyProvider:     keyProvider,
-		logger:          logger,
+		discoveryClient:    discoveryClient,
+		ollamaClient:       ollamaClient,
+		metrics:            metrics,
+		keyProvider:        keyProvider,
+		exchangeConfigured: exchangeReg.configured,
+		logger:             logger,
 	})
 
 	secretPatterns, blockedPatterns := compilePatterns(cfg, logger)
@@ -301,6 +362,9 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	gw := buildGateway(cfg, secrets, secureClient, reasoningClient, ollamaClient, providers,
 		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
 		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
+	gw.exchangeReg = exchangeReg
+	gw.exchangeClient = exchangeClient
+	gw.exchangeClientOverride = exchangeClientOverride
 	gw.ProviderClients = buildProviderClients(baseTransport, providers, global, cfg.Network, logger)
 
 	gw.Metrics = metrics
@@ -328,6 +392,12 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 
 	adapter.InitWithDeps(logger, gw.ThoughtSigCache, ExtractContentText)
 
+	// 8c5722d1 item 5: fingerprint the EFFECTIVE policy (post
+	// mergeBuiltInProviders, with resolved credentials) so a SIGHUP carrying
+	// a policy-identical document can skip the rebuild. A hash of 0 (marshal
+	// failure) disables the skip.
+	gw.PolicyHash = config.EffectivePolicyHash(&cfg, secrets)
+
 	return gw
 }
 
@@ -337,8 +407,634 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 // cannot be stored securely (e.g., SecureMem not available), the gateway continues
 // with reduced security rather than failing entirely. Operators should ensure
 // secure_memory_required=true in production to enforce secure storage.
-func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider) func(providerName string) ([]byte, bool) {
+// exchangedCredential is one exchanged provider key's runtime state (issue
+// d2e00e40): the exchange spec, the short-lived token (rotation buffer —
+// wiped on rotate, NEVER in SecureMem which seals read-only at boot), the
+// expiry, and the pre-rotation refresh timer.
+type exchangedCredential struct {
+	cfg           config.ProviderKeyExchangeConfig
+	sm            *security.SecureMem  // table-subject keys: subject lives in SecureMem
+	subjectRef    security.SecureToken // SecureMem ref for table-subject keys
+	subjectStatic []byte               // explicit-subject keys: the load-resolved env:/file: value
+	current       []byte               // the short-lived exchanged token
+	expiresAt     time.Time
+	timer         *time.Timer
+}
+
+// subjectCredential resolves the subject credential for one exchange: the
+// SecureMem-resident provider_keys entry for table-subject keys, or the
+// load-resolved explicit reference for explicit-subject keys. It is read
+// per exchange call and never copied into the registry.
+func (ec *exchangedCredential) subjectCredential() ([]byte, bool) {
+	if ec.sm != nil {
+		tok, ok := ec.sm.GetToken(ec.subjectRef)
+		if !ok || len(tok) == 0 {
+			return nil, false
+		}
+		return tok, true
+	}
+	return ec.subjectStatic, true
+}
+
+// exchangeRegistry owns the exchanged-credential runtime (issue d2e00e40):
+// one exchanger per exchanged provider key, ONE REGISTRY PER GATEWAY.
+// Every gateway builds a fresh registry on its own context; reload hands
+// ownership to the new gateway's instance — the old gateway keeps serving
+// its own view until it drains, and its Close cancels only its own
+// context. (A shared or carried registry was review round 1 BLOCKING B1:
+// the old gateway's Close killed the new lifecycle, pre-swap reconcile
+// leaked the subject, and no-op SIGHUPs blocked reload on STS I/O.)
+type exchangeRegistry struct {
+	mu             sync.Mutex
+	entries        map[string]*exchangedCredential
+	configuredKeys map[string]bool // names the fresh document declares exchanged
+	// seedSettled marks configured keys whose initial seed terminated —
+	// landed OR failed terminally (review round 2, MAJOR-1): the bounded
+	// pre-discovery wait must not burn its cap on a permanently failing
+	// seed.
+	seedSettled map[string]bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	client      *http.Client
+	logger      *slog.Logger
+	// metrics reports exchange operations/outcomes (review round 1 m5);
+	// nil = no reporting. *infra.Metrics implements exchangeMetrics.
+	metrics exchangeMetrics
+}
+
+// exchangeMetrics is the narrow metrics surface the exchange registry
+// reports through (issue d2e00e40, review round 1 m5): *infra.Metrics
+// implements it; tests record with a fake. The concrete method is
+// nil-receiver-safe, so a typed-nil *infra.Metrics is fine.
+type exchangeMetrics interface {
+	RecordExchange(operation, outcome string)
+}
+
+func newExchangeRegistry(ctx context.Context, client *http.Client, logger *slog.Logger) *exchangeRegistry {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	regCtx, cancel := context.WithCancel(ctx)
+	return &exchangeRegistry{
+		entries:        make(map[string]*exchangedCredential),
+		configuredKeys: make(map[string]bool),
+		seedSettled:    make(map[string]bool),
+		ctx:            regCtx,
+		cancel:         cancel,
+		client:         client,
+		logger:         logger,
+	}
+}
+
+// pendingSeeds reports how many configured exchange keys have neither a
+// live entry nor a terminally settled seed (landed or permanently
+// failed) — the outstanding work the pre-discovery seed wait covers
+// (review round 2, MAJOR-1).
+func (r *exchangeRegistry) pendingSeeds() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := 0
+	for name := range r.configuredKeys {
+		if _, settled := r.seedSettled[name]; settled {
+			continue
+		}
+		if _, ok := r.entries[name]; !ok {
+			pending++
+		}
+	}
+	return pending
+}
+
+// waitForSeeds blocks, bounded by timeout, until every configured exchange
+// key has settled its initial seed. Called by the gateway before
+// synchronous discovery so exchanged providers are not silently
+// undiscovered (review round 2, MAJOR-1). No-op on a nil registry.
+func (r *exchangeRegistry) waitForSeeds(timeout time.Duration) {
+	if r == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for r.pendingSeeds() > 0 {
+		if time.Now().After(deadline) || r.ctx.Err() != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// configured reports whether the fresh document names providerName as an
+// exchanged key. For a configured key the lookup paths must serve the
+// exchanged token or REFUSE — the static-table subject is never a fallback.
+func (r *exchangeRegistry) configured(name string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.configuredKeys[name]
+}
+
+// lookup returns a COPY of the current short-lived token for an exchanged
+// key — callers get an immutable snapshot so a concurrent refresh's
+// wipe-on-swap can never race a reader over the handed-out buffer.
+func (r *exchangeRegistry) lookup(name string) ([]byte, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ec, ok := r.entries[name]
+	if !ok {
+		return nil, false
+	}
+	out := make([]byte, len(ec.current))
+	copy(out, ec.current)
+	return out, true
+}
+
+// exchangeTokenFor resolves the injected credential for an exchanged key
+// (the single guarded seam, review round 1 n1): (token, true, true) when
+// the key is exchange-configured and seeded; (nil, false, true) when
+// configured-but-absent (seed in flight, dropped, refused — callers MUST
+// refuse and never fall to the subject, GHSA-vjv9); (nil, false, false)
+// when the key is not exchange-configured (the caller's own fallback
+// chain applies). Nil-receiver safe.
+func (r *exchangeRegistry) exchangeTokenFor(name string) ([]byte, bool, bool) {
+	if !r.configured(name) {
+		return nil, false, false
+	}
+	tok, ok := r.lookup(name)
+	return tok, ok, true
+}
+
+// owned reports whether name still maps to ec — called with r.mu held. A
+// refresh that raced a teardown (dropEntry or stopAll) must not mutate,
+// delete, or re-arm against an entry that is no longer its own.
+func (r *exchangeRegistry) owned(name string, ec *exchangedCredential) bool {
+	return r.entries[name] == ec
+}
+
+// stopAll cancels the registry context and stops every refresh timer —
+// called from the OWNING gateway's Close (every gateway owns a fresh
+// registry; a reload hands ownership to the new gateway's instance, so
+// stopping this one never touches the new lifecycle).
+func (r *exchangeRegistry) stopAll() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	for _, ec := range r.entries {
+		if ec.timer != nil {
+			ec.timer.Stop()
+		}
+		// Wipe-on-destroy (review round 1, m2): the short-lived token and
+		// an explicit subject must not survive teardown in heap memory.
+		for i := range ec.current {
+			ec.current[i] = 0
+		}
+		for i := range ec.subjectStatic {
+			ec.subjectStatic[i] = 0
+		}
+	}
+	r.mu.Unlock()
+	r.cancel()
+}
+
+// register performs the initial exchange for one key and arms the
+// pre-rotation refresh timer, marking the key exchange-configured (the
+// shadowing guarantee holds BY CONSTRUCTION, review round 1 n1: an entry
+// exists only for an exchange-configured key, so the single
+// exchangeTokenFor seam is total). On failure the key is simply absent
+// from the registry — the key provider lookup falls through to the
+// fail-closed refusal (never an ambient fallback, GHSA-vjv9).
+func (r *exchangeRegistry) register(name string, ec *exchangedCredential) error {
+	subject, ok := ec.subjectCredential()
+	if !ok || len(subject) == 0 {
+		if r.metrics != nil {
+			r.metrics.RecordExchange("initial_exchange", "exchange_failed")
+		}
+		return fmt.Errorf("no subject credential available for exchange")
+	}
+	tok, expiresIn, err := r.exchange(ec.cfg, subject)
+	if err != nil {
+		if r.metrics != nil {
+			r.metrics.RecordExchange("initial_exchange", "exchange_failed")
+		}
+		return err
+	}
+	r.mu.Lock()
+	if r.ctx.Err() != nil {
+		// The registry stopped while this exchange was in flight (review
+		// round 2, NIT-2): never insert a live token into a torn-down
+		// registry.
+		r.mu.Unlock()
+		for i := range tok {
+			tok[i] = 0
+		}
+		return fmt.Errorf("registry stopped before the seed landed")
+	}
+	r.configuredKeys[name] = true
+	ec.current = tok
+	ec.expiresAt = time.Now().Add(expiresIn)
+	r.entries[name] = ec
+	r.mu.Unlock()
+	if r.metrics != nil {
+		r.metrics.RecordExchange("initial_exchange", "success")
+	}
+	r.armRefresh(name, ec)
+	return nil
+}
+
+// exchange performs one RFC-8693 token-exchange request and returns the
+// access token with its lifetime. A non-2xx, non-JSON, tokenless, or
+// expiryless response fails the exchange — the key stays absent (or the
+// previous token stays served), never a failure sentinel.
+func (r *exchangeRegistry) exchange(cfg config.ProviderKeyExchangeConfig, subject []byte) ([]byte, time.Duration, error) {
+	if !strings.HasPrefix(cfg.TokenEndpoint, "https://") {
+		return nil, 0, fmt.Errorf("token endpoint must be https")
+	}
+	grantType := cfg.GrantType
+	if grantType == "" {
+		grantType = "urn:ietf:params:oauth:grant-type:token-exchange"
+	}
+	form := url.Values{}
+	form.Set("grant_type", grantType)
+	form.Set("subject_token", string(subject))
+	// subject_token_type asserts the presented subject's type (n3): the
+	// configured RFC-8693 URN wins; unset keeps the access_token default.
+	form.Set("subject_token_type", subjectTokenTypeFormValue(cfg.SubjectTokenType))
+	if cfg.Scopes != "" {
+		form.Set("scope", cfg.Scopes)
+	}
+	if cfg.Audience != "" {
+		form.Set("audience", cfg.Audience)
+	}
+	if cfg.RequestedTokenType != "" {
+		form.Set("requested_token_type", cfg.RequestedTokenType)
+	}
+	reqCtx, cancel := context.WithTimeout(r.ctx, 25*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, 0, fmt.Errorf("build exchange request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("token exchange request: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return nil, 0, fmt.Errorf("token exchange response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, 0, classifyExchangeError(resp.StatusCode, body)
+	}
+	var payload struct {
+		AccessToken string `json:"access_token"`
+		TokenType   string `json:"token_type"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, 0, fmt.Errorf("token endpoint response is not valid JSON: %w", err)
+	}
+	if payload.AccessToken == "" {
+		return nil, 0, fmt.Errorf("token endpoint returned no access_token")
+	}
+	if payload.ExpiresIn <= 0 {
+		return nil, 0, fmt.Errorf("token endpoint returned no positive expires_in")
+	}
+	// Overflow guard (review round 1, m1): see clampExpiresIn — a hostile
+	// expires_in must not wrap time.Duration into a 1 Hz refresh loop.
+	expiresIn := clampExpiresIn(payload.ExpiresIn)
+	return []byte(payload.AccessToken), time.Duration(expiresIn) * time.Second, nil
+}
+
+// clampExpiresIn bounds a token-endpoint lifetime to MaxInt64/time.Second
+// seconds (~292y): a hostile expires_in (~9.2e18) would wrap
+// time.Duration into a negative value — expiresAt in the past,
+// armRefresh's 1s floor, a 1 Hz re-exchange loop for process life
+// (review round 1, m1; repo overflow-prevention guideline §7).
+func clampExpiresIn(seconds int64) int64 {
+	if seconds > int64(math.MaxInt64)/int64(time.Second) {
+		return int64(math.MaxInt64) / int64(time.Second)
+	}
+	return seconds
+}
+
+// subjectTokenTypeFormValue resolves the RFC-8693 subject_token_type form
+// value: the configured URN wins; unset keeps the access_token default
+// (review round 1, n3).
+func subjectTokenTypeFormValue(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	return "urn:ietf:params:oauth:token-type:access_token"
+}
+
+// exchangeErrorKind classifies a token-exchange failure for the refresh
+// policy: request-scoped faults are configuration/identity-level (the STS
+// refused THIS client/subject/request) and must not be retried, while
+// retryable faults may recover.
+type exchangeErrorKind string
+
+const (
+	exchangeErrRequestScoped exchangeErrorKind = "request_scoped"
+	exchangeErrRetryable     exchangeErrorKind = "retryable"
+)
+
+// exchangeError is a classified token-exchange failure (issue d2e00e40,
+// RFC 6749 §5.2 / RFC 8693 §3.3). Exchange failures are identity/config
+// level: they NEVER touch provider health, cooldown, or breaker state —
+// the registry holds no references to any of them.
+type exchangeError struct {
+	Kind exchangeErrorKind
+	Code string // the OAuth error code, or "" for transport/HTTP-level
+	err  error
+}
+
+func (e *exchangeError) Error() string {
+	return fmt.Sprintf("token exchange (%s, code=%q): %v", e.Kind, e.Code, e.err)
+}
+
+func (e *exchangeError) Unwrap() error { return e.err }
+
+// requestScopedOAuthErrors are the RFC 6749 §5.2 / RFC 8693 §3.3 codes that
+// identify a client/subject/request fault: retrying cannot recover.
+var requestScopedOAuthErrors = map[string]bool{
+	"invalid_request":       true,
+	"invalid_target":        true,
+	"invalid_client":        true,
+	"unauthorized_client":   true,
+	"access_denied":         true,
+	"invalid_subject_token": true,
+	"invalid_actor_token":   true,
+	"invalid_resource":      true,
+}
+
+// classifyExchangeError maps a non-2xx token-endpoint response to its
+// failure class: an OAuth error object with a request-scoped code (RFC 6749
+// §5.2 / RFC 8693 §3.3) is request-scoped; every other non-2xx — including
+// unrecognized codes, 5xx, and bodies without an error field — is
+// retryable.
+func classifyExchangeError(status int, body []byte) *exchangeError {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	code := ""
+	if err := json.Unmarshal(body, &payload); err == nil {
+		code = payload.Error
+	}
+	kind := exchangeErrRetryable
+	if requestScopedOAuthErrors[code] {
+		kind = exchangeErrRequestScoped
+	}
+	return &exchangeError{Kind: kind, Code: code, err: fmt.Errorf("token endpoint returned %d", status)}
+}
+
+// armRefresh schedules the pre-rotation re-exchange at expires_in −
+// pre_rotation (default 60s; floor 1s). The timer runs on the registry's
+// own long-lived context: reload carries the registry, only stopAll
+// cancels it (the #2723 trap).
+func (r *exchangeRegistry) armRefresh(name string, ec *exchangedCredential) {
+	pre := time.Duration(ec.cfg.PreRotationSeconds) * time.Second
+	if pre == 0 {
+		pre = 60 * time.Second
+	}
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached (replaced or torn down mid-flight): never re-arm.
+		r.mu.Unlock()
+		return
+	}
+	delay := refreshDelay(time.Until(ec.expiresAt), pre)
+	ec.timer = time.AfterFunc(delay, func() { r.refresh(name, ec) })
+	r.mu.Unlock()
+}
+
+// refreshDelay computes the next pre-rotation refresh delay for a token
+// with the given remaining lifetime and pre-rotation window. The window is
+// capped at half the observed lifetime so a token whose lifetime is
+// shorter than the configured window cannot drive a 1 Hz re-exchange
+// loop (review round 1, m3). A non-positive delay floors at 1s.
+func refreshDelay(lifetime, pre time.Duration) time.Duration {
+	if pre > lifetime/2 {
+		pre = lifetime / 2
+	}
+	delay := lifetime - pre
+	if delay <= 0 {
+		delay = time.Second
+	}
+	return delay
+}
+
+// refresh re-exchanges one key before expiry: a failure logs and arms a
+// 30s retry while the previously served token stays in place — a failed
+// refresh never blanks the key mid-request. The replaced token buffer is
+// wiped on swap.
+func (r *exchangeRegistry) refresh(name string, ec *exchangedCredential) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached (dropped or torn down) before this refresh started:
+		// never exchange for a credential that is no longer ours.
+		r.mu.Unlock()
+		return
+	}
+	subject, ok := ec.subjectCredential()
+	if !ok || len(subject) == 0 {
+		r.mu.Unlock()
+		r.logger.Warn("exchanged token refresh has no subject credential; retrying", "key", name)
+		if r.metrics != nil {
+			r.metrics.RecordExchange("refresh", "retryable_failure")
+		}
+		r.retryRefresh(name, ec)
+		return
+	}
+	// Snapshot the subject under the lock (review round 2, MINOR-3):
+	// stopAll's wipe is serialized against this read, so a concurrent
+	// Close can never race the subject bytes into the exchange form.
+	subjectSnapshot := append([]byte(nil), subject...)
+	r.mu.Unlock()
+	tok, expiresIn, err := r.exchange(ec.cfg, subjectSnapshot)
+	for i := range subjectSnapshot {
+		subjectSnapshot[i] = 0
+	}
+	if err != nil {
+		r.handleRefreshFailure(name, ec, err)
+		return
+	}
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// The entry was detached (dropped or torn down) while this
+		// refresh was in flight: discard the fetched token — the live
+		// entry manages its own lifecycle.
+		r.mu.Unlock()
+		for i := range tok {
+			tok[i] = 0
+		}
+		return
+	}
+	old := ec.current
+	ec.current = tok
+	ec.expiresAt = time.Now().Add(expiresIn)
+	r.mu.Unlock()
+	for i := range old {
+		old[i] = 0
+	}
+	if r.metrics != nil {
+		r.metrics.RecordExchange("refresh", "success")
+	}
+	r.armRefresh(name, ec)
+}
+
+// dropEntry removes an entry with the detached-identity guard: a no-op when
+// the entry was replaced mid-flight (the live entry is not ours to drop).
+// The token and subject buffers are wiped. Called from the request-scoped
+// refresh-failure path.
+func (r *exchangeRegistry) dropEntry(name string, ec *exchangedCredential) {
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached: the live entry (if any) is not ours to drop.
+		r.mu.Unlock()
+		return
+	}
+	if ec.timer != nil {
+		ec.timer.Stop()
+	}
+	old := ec.current
+	subject := ec.subjectStatic
+	delete(r.entries, name)
+	r.mu.Unlock()
+	for i := range old {
+		old[i] = 0
+	}
+	for i := range subject {
+		subject[i] = 0
+	}
+}
+
+// handleRefreshFailure applies the refresh failure policy (issue
+// d2e00e40): request-scoped STS refusals drop the entry so dispatch
+// refuses (identity-level fault — no retry, never provider
+// health/cooldown/breaker state); retryable failures keep the last token
+// served and arm the 30s backoff. Outcomes report to the metrics surface
+// with the closed vocabulary (review round 1, m5).
+func (r *exchangeRegistry) handleRefreshFailure(name string, ec *exchangedCredential, err error) {
+	var xerr *exchangeError
+	if errors.As(err, &xerr) && xerr.Kind == exchangeErrRequestScoped {
+		// The STS refused THIS client/subject: retrying cannot recover.
+		// Drop the entry so dispatch refuses (configured-but-absent).
+		r.logger.Error("exchanged token refresh refused request-scoped; dropping the key so dispatch fails closed", "key", name, "code", xerr.Code, "err", err)
+		if r.metrics != nil {
+			r.metrics.RecordExchange("refresh", "request_scoped_drop")
+		}
+		r.dropEntry(name, ec)
+		return
+	}
+	r.logger.Warn("exchanged token refresh failed; retrying", "key", name, "err", err)
+	if r.metrics != nil {
+		r.metrics.RecordExchange("refresh", "retryable_failure")
+	}
+	r.retryRefresh(name, ec)
+}
+
+// retryRefresh arms a bounded backoff re-attempt on the registry context.
+func (r *exchangeRegistry) retryRefresh(name string, ec *exchangedCredential) {
+	r.mu.Lock()
+	if !r.owned(name, ec) {
+		// Detached: never re-arm a dead credential.
+		r.mu.Unlock()
+		return
+	}
+	ec.timer = time.AfterFunc(30*time.Second, func() { r.refresh(name, ec) })
+	r.mu.Unlock()
+}
+
+// buildExchangeRegistry constructs the exchanged-credential registry for
+// ONE gateway (issue d2e00e40): entries are validated synchronously
+// (credential source only — no I/O), then each initial exchange runs
+// ASYNCHRONOUSLY on the registry's own context so boot and reload never
+// block on STS round-trips (review round 1, M2/M4). A key stays
+// configured-but-absent until its exchange lands; a failed source or
+// exchange is logged and the key refuses dispatch (fail-closed, never an
+// ambient fallback). One goroutine per key, terminated by stopAll (context
+// cancellation aborts the in-flight exchange). Returns nil when nothing is
+// configured.
+func buildExchangeRegistry(ctx context.Context, client *http.Client, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, logger *slog.Logger, metrics *infra.Metrics) *exchangeRegistry {
+	if secrets == nil || len(secrets.ProviderKeyExchange) == 0 {
+		return nil
+	}
+	reg := newExchangeRegistry(ctx, client, logger)
+	reg.metrics = metrics
+	for name, xc := range secrets.ProviderKeyExchange {
+		reg.mu.Lock()
+		reg.configuredKeys[name] = true
+		reg.mu.Unlock()
+		ec, err := exchangeCredentialFromConfig(xc, name, secrets, sm, providerKeyTokens)
+		if err != nil {
+			logger.Warn("exchanged credential unusable, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
+			if metrics != nil {
+				metrics.RecordExchange("initial_exchange", "refused_source")
+			}
+			reg.mu.Lock()
+			reg.seedSettled[name] = true
+			reg.mu.Unlock()
+			continue
+		}
+		go func(name string, ec *exchangedCredential) {
+			if err := reg.register(name, ec); err != nil {
+				reg.mu.Lock()
+				reg.seedSettled[name] = true
+				reg.mu.Unlock()
+				reg.logger.Warn("initial token exchange failed, dispatch refuses for this key (fail-closed)", "key", name, "err", err)
+			}
+		}(name, ec)
+	}
+	return reg
+}
+
+// exchangeCredentialFromConfig resolves one exchange entry into a runtime
+// credential: the explicit subject's load-resolved env:/file: value, or the
+// table-subject key's SecureMem reference. Shared by first boot and reload
+// reconcile so both paths apply identical fail-closed rules.
+func exchangeCredentialFromConfig(xc config.ProviderKeyExchangeConfig, name string, secrets *config.SecretsConfig, sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken) (*exchangedCredential, error) {
+	ec := &exchangedCredential{cfg: xc}
+	if xc.Subject != "" {
+		resolved := secrets.ProviderKeyExchangeSubjects[name]
+		if resolved == "" {
+			return nil, fmt.Errorf("explicit subject reference not resolved at load")
+		}
+		ec.subjectStatic = []byte(resolved)
+		return ec, nil
+	}
+	if ref, ok := providerKeyTokens[name]; ok && sm != nil {
+		ec.sm, ec.subjectRef = sm, ref
+		return ec, nil
+	}
+	return nil, fmt.Errorf("no provider_keys subject entry")
+}
+
+func buildKeyProvider(sm *security.SecureMem, providerKeyTokens map[string]security.SecureToken, providers map[string]*config.Provider, registry *exchangeRegistry) func(providerName string) ([]byte, bool) {
 	return func(providerName string) ([]byte, bool) {
+		if registry != nil {
+			if tok, found, configured := registry.exchangeTokenFor(providerName); configured {
+				// A configured exchanged key NEVER falls back to its
+				// static-table subject: serve the exchanged token or
+				// refuse (GHSA-vjv9 — the subject is never injected).
+				return tok, found
+			}
+		}
 		if sm != nil && providerKeyTokens != nil {
 			if ref, ok := providerKeyTokens[providerName]; ok {
 				return sm.GetToken(ref)
@@ -447,7 +1143,7 @@ func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
 		ExpectContinueTimeout: 1 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   10,
+		MaxIdleConnsPerHost:   config.DefaultMaxIdleConnsPerHost,
 	}
 }
 
@@ -525,11 +1221,11 @@ func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Clie
 }
 
 // ClientForModel is the (provider, model) convenience form of ClientForTarget
-// for dispatch sites that carry no UpstreamTarget (responses dispatch and the
-// chat round-trip). The engine chain is NOT wired here yet:
-// pipeline.ClientResolver remains provider-only, so bouncer/judgment/
-// summarization engine calls keep the fleet client (tracked as a follow-up
-// work item).
+// for dispatch sites that carry no UpstreamTarget (responses dispatch, the
+// chat round-trip, and — NENYA-410 — the engine chain: pipeline.ClientResolver
+// takes (provider, model), so bouncer/judgment/summarization engine calls
+// select the reasoning-class headroom exactly like the chat/responses
+// dispatches).
 func (g *NenyaGateway) ClientForModel(providerName, model string) *http.Client {
 	return g.ClientForTarget(routing.UpstreamTarget{Provider: providerName, Model: model})
 }
@@ -568,7 +1264,11 @@ type discoveryDeps struct {
 	ollamaClient    *http.Client
 	metrics         *infra.Metrics
 	keyProvider     func(string) ([]byte, bool)
-	logger          *slog.Logger
+	// exchangeConfigured reports whether a provider's credential is
+	// exchange-managed (issue d2e00e40); the fetcher's injectAuth uses it
+	// to forbid the static-key subject fallback (GHSA-vjv9). Nil-safe.
+	exchangeConfigured func(string) bool
+	logger             *slog.Logger
 }
 
 // recordNonChatDrops logs a discovery drop report and turns it into the
@@ -599,6 +1299,7 @@ func performModelDiscovery(ctx context.Context, cfg *config.Config, providers ma
 	fetcher := discovery.NewDiscoveryFetcher(cfg.Governance.EffectiveMaxRetryAttempts(), deps.discoveryClient).
 		WithMetrics(deps.metrics).
 		WithKeyProvider(deps.keyProvider).
+		WithExchangeConfigured(deps.exchangeConfigured).
 		WithOllamaClient(deps.ollamaClient)
 	catalog := fetcher.FetchAll(ctx, providers, deps.logger)
 	// Belt and braces: the fetch filter above already dropped the classified
@@ -808,6 +1509,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 		Embedder:            nil,
 		MCPClients:          mcpClients,
 		MCPToolIndex:        mcp.NewToolRegistry(),
+		ToolSelectionMemo:   infra.NewToolSelectionMemo(nil),
 		mcpUnavailable:      mcpUnavailable,
 		ModelCatalog:        mergedCatalog,
 		HealthRegistry:      healthRegistry,
@@ -1062,6 +1764,28 @@ func (g *NenyaGateway) CountTokens(text string) int {
 	return n
 }
 
+// applyCalibrationRatio applies the model's learned cl100k drift ratio
+// (NENYA-135) to a composed estimate — the shared guard block of
+// CalibratedCountTokens and CalibratedRequestTokens. A non-finite or unit
+// ratio passes the raw estimate through (programmatically-built configs
+// bypassing validation must not poison the conversion, §7); math.Round
+// (half away from zero) keeps the calibrated estimate from silently
+// shrinking on fractional ratios; a non-positive result falls back to raw.
+func (g *NenyaGateway) applyCalibrationRatio(n int, model string) int {
+	if n == 0 {
+		return 0
+	}
+	ratio := g.Calibration.Ratio(model)
+	if ratio == 1.0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return n
+	}
+	calibrated := int(math.Round(float64(n) * ratio))
+	if calibrated <= 0 {
+		return n
+	}
+	return calibrated
+}
+
 // CalibratedCountTokens estimates tokens like CountTokens, then applies the
 // model's learned cl100k drift ratio (NENYA-135): actual prompt tokens
 // observed from the upstream usage payload divided by dispatched cl100k
@@ -1070,23 +1794,21 @@ func (g *NenyaGateway) CountTokens(text string) int {
 // trimming, per-target input budgets); raw CountTokens stays for
 // model-agnostic call sites. Unobserved models calibrate to exactly 1.0.
 func (g *NenyaGateway) CalibratedCountTokens(text string, model string) int {
-	n := g.CountTokens(text)
-	if n == 0 {
-		return 0
-	}
-	ratio := g.Calibration.Ratio(model)
-	if ratio == 1.0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-		// Non-finite ratios (programmatically-built configs bypassing
-		// validation) must not poison the conversion below (§7).
-		return n
-	}
-	// math.Round (half away from zero) keeps the calibrated estimate from
-	// silently shrinking on fractional ratios.
-	calibrated := int(math.Round(float64(n) * ratio))
-	if calibrated <= 0 {
-		return n
-	}
-	return calibrated
+	return g.applyCalibrationRatio(g.CountTokens(text), model)
+}
+
+// CalibratedRequestTokens estimates the tokens a chat request costs like
+// CountRequestTokens, then applies the model's learned cl100k drift ratio
+// (NENYA-135) read from the payload's "model" field: the calibrated
+// counterpart of CountRequestTokens for model-aware, budget-critical sites
+// that see the full request payload (the count_tokens endpoint, 6e4343be —
+// the NENYA-135 loop records exactly this composed measure as its
+// regression input, so the ratio corrects it directly). Unobserved models
+// and a missing model field calibrate to exactly 1.0 (the raw composed
+// estimate).
+func (g *NenyaGateway) CalibratedRequestTokens(payload map[string]interface{}) int {
+	model, _ := payload["model"].(string)
+	return g.applyCalibrationRatio(g.CountRequestTokens(payload), model)
 }
 
 // newCalibrationTracker builds the calibration tracker from governance
@@ -1426,6 +2148,11 @@ func newResponseCache(cfg config.Config, logger *slog.Logger, metrics *infra.Met
 // drain goroutine could be armed on the same instance, so the two paths
 // cannot double-Close in practice — keep it that way when touching either.
 func (g *NenyaGateway) Close() {
+	// Pending out-of-band OAuth grants die first: their loopback
+	// listeners close with the canceled contexts (review round 2,
+	// finding 4), and a grant mid-Initialize loses to the client closed
+	// gate below.
+	g.cancelMCPGrants()
 	if g.ResponseCache != nil {
 		g.ResponseCache.Stop()
 	}
@@ -1439,6 +2166,9 @@ func (g *NenyaGateway) Close() {
 		_ = client.Close()
 		g.Logger.Debug("MCP client closed", "server", name)
 	}
+	// Exchanged credentials (issue d2e00e40): stop the refresh timers with
+	// the process — reload carries the registry, only Close kills it.
+	g.exchangeReg.stopAll()
 	if g.SecureMem != nil {
 		g.SecureMem.Destroy()
 		g.ProviderKeyTokens = nil
@@ -1483,7 +2213,11 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// AUD-17: build against the CARRIED metrics so the new ResponseCache and
 	// MCP transports report into the process-wide instance instead of an
 	// orphaned one (the field assignment below then matches what they hold).
-	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics)
+	// Exchanged credentials: the NEW gateway builds its OWN fresh registry
+	// inside newGateway (per-gateway ownership — review round 1, B1/M1/M2);
+	// this gateway keeps serving its own view until it drains and closes,
+	// and its Close stops only its own registry.
+	newGW := newGateway(ctx, cfg, secrets, g.Logger, false, g.Metrics, g.exchangeClientOverride)
 
 	newGW.Stats = g.Stats
 	newGW.Metrics = g.Metrics
@@ -1502,6 +2236,12 @@ func (g *NenyaGateway) Reload(ctx context.Context, cfg config.Config, secrets *c
 	// safe to carry across reloads too: unaffected conversations keep their
 	// frozen head rather than re-freezing once.
 	newGW.WindowHeads = g.WindowHeads
+	// ToolSelectionMemo is keyed by agent + conversation + server and holds
+	// names only (no config identity), so it is carried across reloads like
+	// TfidfSelections: a SIGHUP must not reset NENYA-396 retention windows —
+	// a reset would shrink every injected set once and re-miss the provider
+	// prefix cache.
+	newGW.ToolSelectionMemo = g.ToolSelectionMemo
 	newGW.BillingTracker = g.BillingTracker
 	// The audit writer outlives configs: reloads must never fork the
 	// hash chain by reopening the file (NENYA-362).
@@ -1575,6 +2315,24 @@ func buildMCPClients(cfg config.Config, secrets *config.SecretsConfig, logger *s
 			unavailable[name] = "missing required header " + missing
 			continue
 		}
+		var oauthSession *oauth.Session
+		if serverCfg.OAuth != nil && serverCfg.OAuth.Enabled {
+			// 7915dcf5 part 2a: arm the OAuth session fail-closed — the
+			// same contract as the header resolution above. A seal key or
+			// client secret that does not resolve takes the server out of
+			// service; connecting unauthenticated is never an option.
+			session, err := buildMCPOAuthSession(cfg, *serverCfg.OAuth, serverCfg.URL, logger)
+			if err != nil {
+				logger.Error("MCP server OAuth configuration failed to arm, refusing to connect",
+					"server", name, "err", err)
+				// Finding 10: /statsz is unauthenticated — the sanitized
+				// reason only; the detailed chain (secret-file paths, env
+				// names) stays in the gateway log.
+				unavailable[name] = mcpOAuthArmingFailure
+				continue
+			}
+			oauthSession = session
+		}
 		client := mcp.NewClient(mcp.ClientConfig{
 			Name:              "nenya",
 			URL:               serverCfg.URL,
@@ -1583,6 +2341,7 @@ func buildMCPClients(cfg config.Config, secrets *config.SecretsConfig, logger *s
 			RequestTimeout:    time.Duration(serverCfg.Timeout) * time.Second,
 			KeepAliveInterval: time.Duration(serverCfg.KeepAliveInterval) * time.Second,
 			Logger:            logger,
+			OAuth:             oauthSession,
 		})
 		clients[name] = client
 	}
@@ -1630,6 +2389,14 @@ const (
 	// state is visible in /statsz instead of the server silently dropping
 	// out of the injected set.
 	MCPServerStatusStale = "stale"
+	// MCPServerStatusNeedsAuth marks a server whose OAuth credential is
+	// DEFINITIVELY unusable at runtime (409): a fenced refresh grant
+	// (invalid_grant) or a tokenless session. The boot asymmetry
+	// resolves here — an arming failure lands in unavailable[] (the
+	// wiring pin), a RUNTIME dead grant lands in needs_auth (never
+	// failed) — and dispatch stays fail-closed under the NENYA-183
+	// credential cooldown until a fresh grant heals the server.
+	MCPServerStatusNeedsAuth = "needs_auth"
 )
 
 // MCPServerStatusEntry is the last discovery outcome for one configured MCP
@@ -1655,7 +2422,7 @@ func (g *NenyaGateway) SetMCPServerStatus(server, status string, lastErr error) 
 		return
 	}
 	switch status {
-	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed, MCPServerStatusStale:
+	case MCPServerStatusOK, MCPServerStatusDiscovering, MCPServerStatusFailed, MCPServerStatusStale, MCPServerStatusNeedsAuth:
 	default:
 		return
 	}
@@ -1865,6 +2632,279 @@ func (g *NenyaGateway) MCPUnavailableSnapshot() map[string]string {
 	return out
 }
 
+// buildMCPOAuthSession arms one server's OAuth session (7915dcf5 part 2a):
+// the seal key and the pre-registered client secret resolve HERE, on every
+// boot and reload — secret references (env:/file: only, never inline),
+// bounded by cfg.EffectiveSecretResolutionTimeout (review round 1,
+// finding 3: the config package's nil-safe default+cap helper, not a
+// re-implementation), fail-closed. A vanished or undersized key takes the
+// server out of service (the caller skips the client) instead of degrading
+// the credential; the client secret, when configured, must ride the same
+// reference discipline. The session's HTTP client carries its own
+// per-request bound, so discovery, DCR and the code exchange cannot hang
+// the boot on a dead authorization server; the interactive grant runs out
+// of the boot-critical path with its own window (review round 1, finding 1).
+func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL string, logger *slog.Logger) (*oauth.Session, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.EffectiveSecretResolutionTimeout())
+	defer cancel()
+	if o.TokenStorePath == "" {
+		return nil, fmt.Errorf("token_store_path is required when OAuth is enabled")
+	}
+	if o.RedirectURI == "" {
+		return nil, fmt.Errorf("redirect_uri is required when OAuth is enabled")
+	}
+	if o.ClientSecret != "" && o.ClientID == "" {
+		return nil, fmt.Errorf("client_secret requires a pre-registered client_id")
+	}
+	sealKey, err := oauth.ResolveSealKey(ctx, o.SealKey)
+	if err != nil {
+		return nil, fmt.Errorf("seal key: %w", err)
+	}
+	clientSecret := ""
+	if o.ClientSecret != "" {
+		resolved, serr := oauth.ResolveSecretRef(ctx, o.ClientSecret)
+		if serr != nil {
+			return nil, fmt.Errorf("client secret: %w", serr)
+		}
+		clientSecret = resolved
+	}
+	store, err := oauth.OpenSealedTokenStore(o.TokenStorePath, sealKey)
+	if err != nil {
+		return nil, fmt.Errorf("token store: %w", err)
+	}
+	return oauth.NewSession(oauth.SessionConfig{
+		ServerURL:      serverURL,
+		ClientID:       o.ClientID,
+		ClientSecret:   clientSecret,
+		Scopes:         o.Scopes,
+		RedirectURI:    o.RedirectURI,
+		Store:          store,
+		HTTPClient:     &http.Client{Timeout: 15 * time.Second},
+		Logger:         logger,
+		OnAuthorizeURL: nil, // the session logs the authorize URL at WARN
+	})
+}
+
+// mcpOAuthArmingFailure is the sanitized /statsz unavailable reason for an
+// OAuth-armed server whose arming failed (review round 1, finding 10):
+// /statsz is unauthenticated, so the detailed chain — which carries
+// secret-file paths and env variable names — stays in the gateway log.
+const mcpOAuthArmingFailure = "oauth arming failed (details in the gateway log)"
+
+// spawnOAuthInteractiveGrant completes an OAuth-armed server's first grant
+// out of the boot-critical path (7915dcf5 review round 1, finding 1): the
+// boot/reload context is bounded far below the operator's browser visit,
+// so the grant rides a dedicated AuthorizeWaitTimeout window derived from
+// context.Background — a documented fire-and-forget-with-bound goroutine.
+// Lifecycle: ends on the grant, when the overall window (twice the
+// operator wait — one grant plus one honest re-claim) is spent, or when
+// the gateway Close cancels it (the cancel handle is registered below;
+// the loopback listener closes with the canceled context). A generation
+// whose slot is held by another WATCHES that holder and completes from
+// its tokens; a holder that dies without tokens is re-claimed only when
+// the slot is genuinely free and the window can still serve a fresh URL
+// (review rounds 3-4). On success the client is connected and its tools
+// populate live (per-request injection reads the client; the tool
+// registry registers exactly as the boot path would). On failure the
+// server's status records why.
+func (g *NenyaGateway) spawnOAuthInteractiveGrant(name string, client *mcp.Client, logger *slog.Logger) {
+	// The cancel handle is tracked on the gateway: Close cancels pending
+	// grants (their loopback listeners close with them), and pins tear
+	// down leak-free (review round 2, finding 4).
+	actx, cancel := context.WithCancel(context.Background())
+	g.mcpGrantMu.Lock()
+	g.mcpGrantCancels = append(g.mcpGrantCancels, cancel)
+	g.mcpGrantMu.Unlock()
+	go func() {
+		defer cancel()
+		// The spawn's OVERALL budget is twice the operator window: one
+		// grant plus one honest re-claim (review round 4, finding 2) —
+		// Close still cancels everything immediately.
+		octx, ocancel := context.WithTimeout(actx, 2*oauth.AuthorizeWaitTimeout)
+		defer ocancel()
+		var authErr error
+		for {
+			actx2, acancel2, ok := nextGrantAttempt(octx)
+			if !ok {
+				authErr = errGrantWindowSpent
+				break
+			}
+			authErr = client.AuthorizeInteractive(actx2)
+			if authErr == nil || !errors.Is(authErr, oauth.ErrGrantPending) {
+				acancel2()
+				break // granted, or a real failure — handled below
+			}
+			// Review round 2, finding 1: another generation holds the
+			// slot — do NOT run a second consent; watch for its tokens.
+			// The watch runs inside the SAME attempt window (the old
+			// bctx semantics): canceling the context before the watch
+			// would start it on a dead context (round-4 restructure
+			// regression, caught by the composition pins).
+			logger.Warn("MCP OAuth grant already in flight for this server; watching for its tokens",
+				"server", name)
+			authErr = g.awaitSiblingGrant(actx2, client)
+			acancel2()
+			if authErr == nil {
+				break // the holder's tokens landed — complete below
+			}
+			if !errors.Is(authErr, errSiblingGrantLost) {
+				break // real failure (store error, cancel, window spent)
+			}
+			// Review rounds 3-4: the holder died WITHOUT tokens — the
+			// printed URL is dead. Re-claim only when the slot is
+			// genuinely free AND the window can still serve a fresh URL;
+			// a third generation re-arming the slot drives another watch
+			// instead. Bounded by octx: every branch consumes an attempt
+			// or a watch cycle.
+			if !client.GrantPending() && grantWindowOK(octx) {
+				logger.Warn("sibling OAuth grant ended without tokens; re-attempting the grant with a fresh URL",
+					"server", name)
+				continue
+			}
+			if client.GrantPending() {
+				continue // a third generation holds the slot — watch again
+			}
+			authErr = errGrantWindowSpent
+			break
+		}
+		if authErr != nil {
+			logger.Error("MCP OAuth interactive grant failed", "server", name, "err", authErr)
+			g.SetMCPServerStatus(name, MCPServerStatusFailed, authErr)
+			g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+			return
+		}
+		_ = g.completeGrantedClient(name, client, octx, logger)
+	}()
+}
+
+// errGrantWindowSpent reports that the watched grant holder ended
+// without tokens and the spawn's remaining window cannot honestly serve
+// a fresh URL — printing one that dies on the deadline is the round-4
+// finding-2 defect. The server lands Failed with this reason and heals
+// on the next reload/restart.
+var errGrantWindowSpent = errors.New("sibling grant ended without tokens with too little window left to re-attempt")
+
+// reclaimMinWindow is the least remaining overall window a re-claim may
+// run in: below it, discovery + bind + DCR + a browser visit cannot fit.
+const reclaimMinWindow = 30 * time.Second
+
+// grantWindowOK reports whether octx's remaining window can still serve
+// a fresh grant attempt (review round 4, finding 2's floor).
+func grantWindowOK(octx context.Context) bool {
+	dl, ok := octx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(dl) >= reclaimMinWindow
+}
+
+// nextGrantAttempt derives the next grant attempt's context: a FULL
+// AuthorizeWaitTimeout when the overall budget allows, capped by the
+// remaining overall window, refused outright below the floor.
+func nextGrantAttempt(octx context.Context) (context.Context, context.CancelFunc, bool) {
+	rem := time.Duration(-1)
+	if dl, ok := octx.Deadline(); ok {
+		rem = time.Until(dl)
+		if rem < reclaimMinWindow {
+			return nil, nil, false
+		}
+	}
+	w := oauth.AuthorizeWaitTimeout
+	if rem >= 0 && rem < w {
+		w = rem
+	}
+	ctx, cancel := context.WithTimeout(octx, w)
+	return ctx, cancel, true
+}
+
+// errSiblingGrantLost reports that the watched grant slot freed WITHOUT
+// tokens: the slot-holder was canceled (gateway Close) or failed, so
+// the operator's printed URL points at a dead listener and the watcher
+// should re-claim while its window is open.
+var errSiblingGrantLost = errors.New("oauth sibling grant ended without tokens")
+
+// awaitSiblingGrant polls the store-backed fast path until the grant
+// holding the slot lands its tokens, then lets completeGrantedClient run
+// the client's SINGLE Initialize. "Sibling" means whichever generation
+// currently HOLDS the slot — this generation never holds it inside the
+// watch (its own claim returned ErrGrantPending), so the death signal is
+// unambiguous: the probe fires only after EnsureAuthorized returned
+// ErrNeedsAuth, so a holder that SETTLES (tokens land before its
+// deferred slot release) completes the watch instead of reading as
+// dead. Each tick runs EnsureAuthorized (its ctx parameter is reserved
+// for 409's flow context — no attempt bound applies here; the wait's
+// real exits are token success, explicit failure, ctx cancel, and the
+// death probe). Never a handshake here: a second concurrent stream would
+// race the holder's responses on shared fixtures and does no useful work
+// before tokens exist.
+func (g *NenyaGateway) awaitSiblingGrant(ctx context.Context, client *mcp.Client) error {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := client.EnsureAuthorized(ctx)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, oauth.ErrNeedsAuth) {
+			return fmt.Errorf("waiting for the sibling grant: %w", err)
+		}
+		// Sibling-death watch (review round 3, finding 4): a freed slot
+		// with no tokens means the sibling ended without settling — the
+		// operator's URL is dead; report so the caller re-claims.
+		if !client.GrantPending() {
+			return errSiblingGrantLost
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("sibling grant wait: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// completeGrantedClient connects an authorized client and lands its tools:
+// the same tail the boot path runs (Initialize → RefreshTools → registry
+// → status OK). Every failure records status Failed with the reason.
+func (g *NenyaGateway) completeGrantedClient(name string, client *mcp.Client, ctx context.Context, logger *slog.Logger) error {
+	initCtx, icancel := context.WithTimeout(ctx, 15*time.Second)
+	err := client.Initialize(initCtx)
+	icancel()
+	if err == nil {
+		var tools []mcp.Tool
+		toolsCtx, tcancel := context.WithTimeout(ctx, 15*time.Second)
+		tools, err = client.RefreshTools(toolsCtx)
+		tcancel()
+		if err == nil {
+			g.MCPToolIndex.Register(name, tools)
+			g.SetMCPServerStatus(name, MCPServerStatusOK, nil)
+			g.Metrics.RecordMCPServerStatus(name, MCPServerStatusOK)
+			logger.Info("MCP server authorized interactively",
+				"server", name, "tools", len(tools))
+			return nil
+		}
+		err = fmt.Errorf("tools/list: %w", err)
+	} else {
+		err = fmt.Errorf("connect: %w", err)
+	}
+	logger.Error("MCP OAuth grant failed to complete", "server", name, "err", err)
+	g.SetMCPServerStatus(name, MCPServerStatusFailed, err)
+	g.Metrics.RecordMCPServerStatus(name, MCPServerStatusFailed)
+	return err
+}
+
+// cancelMCPGrants cancels every pending out-of-band OAuth grant — their
+// loopback listeners close with them. Called from Close (shutdown); pins
+// use it for leak-free teardown.
+func (g *NenyaGateway) cancelMCPGrants() {
+	g.mcpGrantMu.Lock()
+	cancels := g.mcpGrantCancels
+	g.mcpGrantCancels = nil
+	g.mcpGrantMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
 // missingRequiredHeader reports the first declared header that carries no
 // value, or "" when every one is present (NENYA-183).
 //
@@ -1917,6 +2957,21 @@ func (g *NenyaGateway) buildMCPToolIndex(ctx context.Context, logger *slog.Logge
 		err := client.Initialize(initCtx)
 		cancel()
 		if err != nil {
+			if errors.Is(err, oauth.ErrNeedsAuth) {
+				// Review round 1, finding 1: the interactive grant can
+				// never fit a bounded boot context (New runs under the
+				// 60s startup budget). The fast path reported needs_auth,
+				// so the grant runs OUT of the boot-critical path with a
+				// dedicated window — the URL prints at WARN for the
+				// operator, and a successful grant connects the client
+				// and populates its tools live (injection reads the
+				// client per request). Status stays discovering until
+				// the grant settles; 409/2b adds the needs_auth state.
+				logger.Warn("MCP server requires an interactive OAuth grant; running it out of band",
+					"server", name)
+				g.spawnOAuthInteractiveGrant(name, client, logger)
+				continue
+			}
 			if errors.Is(err, mcp.ErrAuthRejected) {
 				// A declared/expected credential was refused: record it so a
 				// request selecting this server fails closed (NENYA-183)
@@ -1999,6 +3054,13 @@ func (g *NenyaGateway) AgentHasMCPServer(agentName, serverName string) bool {
 }
 
 func (g *NenyaGateway) GetProviderAPIKey(providerName string) ([]byte, bool) {
+	// A configured exchanged key serves the exchanged token or REFUSES —
+	// never the SecureMem subject (GHSA-vjv9); exchange state shadows the
+	// static table (issue d2e00e40): the injected value is always the
+	// short-lived token, never the subject.
+	if tok, found, configured := g.exchangeReg.exchangeTokenFor(providerName); configured {
+		return tok, found
+	}
 	if g.SecureMem != nil {
 		g.tokMu.RLock()
 		ref, ok := g.ProviderKeyTokens[providerName]
@@ -2129,6 +3191,13 @@ func (g *NenyaGateway) selectPreferredAccountKey(ctx context.Context, providerNa
 // Returns the key, the selected account name (empty if not using multi-account), and
 // whether a key was found.
 func (g *NenyaGateway) GetProviderAPIKeyForModel(ctx context.Context, providerName, model string) ([]byte, string, bool) {
+	// A configured exchanged key serves the exchanged token or REFUSES —
+	// never an account's subject credential (GHSA-vjv9); exchange state
+	// shadows account selection too (issue d2e00e40): accounts hold only
+	// the subject credential, which must never be injected directly.
+	if tok, found, configured := g.exchangeReg.exchangeTokenFor(providerName); configured {
+		return tok, "", found
+	}
 	if g.AccountManager != nil {
 		if key, accountID, ok := g.selectAccountKey(ctx, providerName, model); ok {
 			return key, accountID, true

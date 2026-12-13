@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
@@ -23,7 +25,34 @@ func writeHTTPError(w http.ResponseWriter, herr *httpError) {
 	if kind == "" {
 		kind = infra.ErrorKindInvalidRequest
 	}
+	if herr.RetryAfterSeconds > 0 {
+		writeStructuredErrorHint(w, herr.Code, kind, herr.Message, herr.RetryAfterSeconds, herr.RecoverAt)
+		return
+	}
 	writeStructuredError(w, herr.Code, kind, herr.Message)
+}
+
+// writeStructuredErrorHint renders the structured error with a machine-
+// readable recovery horizon (NENYA-398): retry_after_seconds/recover_at in
+// the body and the Retry-After header in seconds. Only bench-driven
+// rejections with a known horizon use it — rejections without a horizon
+// keep writeStructuredError so neither field is ever invented.
+func writeStructuredErrorHint(w http.ResponseWriter, statusCode int, kind infra.ErrorKind, msg string, retryAfterSeconds int, recoverAt time.Time) {
+	if w == nil {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+	w.WriteHeader(statusCode)
+	resp := infra.ErrorResponse{
+		Error: infra.ErrorBody{
+			Message:           msg,
+			RetryAfterSeconds: retryAfterSeconds,
+			RecoverAt:         recoverAt.UTC().Format(time.RFC3339),
+		},
+		Kind: kind,
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // statusClientClosed is a non-standard sentinel status (nginx convention)

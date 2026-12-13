@@ -210,9 +210,15 @@ func extractOpenAIOutput(response map[string]interface{}) (string, error) {
 }
 
 // ClientResolver returns the HTTP client for dispatching engine requests to
-// the named provider (e.g. gateway.NenyaGateway.ClientFor). This lets engine
-// targets honor per-provider response-header timeouts.
-type ClientResolver func(providerName string) *http.Client
+// the named provider and model (e.g. gateway.NenyaGateway.ClientForModel).
+// The model axis is load-bearing (NENYA-410): reasoning-capable engine
+// models must ride the reasoning-class header-wait headroom
+// (gw.ReasoningClient, governance.reasoning_header_wait_seconds) instead
+// of the fleet client's 30s, exactly like the chat/responses dispatches —
+// a provider-only resolver makes reasoning engine calls time out at the
+// fleet header wait and fall through the chain. This lets engine targets
+// keep honoring per-provider response-header timeouts as well.
+type ClientResolver func(providerName, model string) *http.Client
 
 // EngineCallObserver observes one engine-chain attempt. provider is
 // the target's provider name; err is nil for a successful attempt.
@@ -290,7 +296,10 @@ func CallEngineChainObserved(ctx context.Context, clientFor ClientResolver,
 			"attempt", attempt,
 			"total", total)
 
-		client := clientFor(target.Provider.Name)
+		// NENYA-410: the target's model rides the resolution so
+		// reasoning-capable engine models select the reasoning-class
+		// header-wait headroom (gw.ClientForModel → ReasoningClient).
+		client := clientFor(target.Provider.Name, target.Engine.Model)
 		if client == nil {
 			err := fmt.Errorf("engine chain: client resolver returned nil client for provider %q", target.Provider.Name)
 			if call.Observer != nil {

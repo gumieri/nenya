@@ -90,6 +90,22 @@ type stallReader struct {
 	// by the background reader so it is returned only after buffered bytes have
 	// been drained, never deadlocking or dropping the stream tail.
 	pendingErr error
+	// keepaliveC ticks at the client-keepalive interval when the client-
+	// facing SSE keepalive is enabled (SetKeepaliveInterval): Read returns
+	// the keepalive frame AS READ DATA per tick (never a sentinel), so the
+	// frame flows to the client between upstream bytes; a tick longer than
+	// the caller buffer stashes its tail in remainBuf. The ticker goroutine
+	// terminates on keepaliveStop (Stop/Close/DrainBuffered) or
+	// request-context cancellation.
+	keepaliveC        <-chan time.Time
+	keepaliveStop     chan struct{}
+	keepaliveStopOnce sync.Once
+	keepaliveOnce     sync.Once
+	// keepaliveOn gates the tick→frame conversion: armed by
+	// SetKeepaliveInterval, cleared at the first effective output
+	// (DisableKeepalive, wired to the transforming reader's
+	// first-effective-output signal) — emission stops at the first token.
+	keepaliveOn atomic.Bool
 }
 
 // activeTimeout returns the appropriate timeout based on the current thinking state.
@@ -117,6 +133,50 @@ func (sr *stallReader) SetThinkingActive(active bool) {
 		sr.timer.Reset(sr.activeTimeout())
 	}
 	sr.mu.Unlock()
+}
+
+// SetKeepaliveInterval enables the client-facing SSE keepalive tick
+// (issue 9ded4c57): once per interval, Read returns the keepalive frame AS
+// READ DATA (never a sentinel — the frame flows through the transforming
+// reader's scanner as an ordinary SSE comment). Idempotent and no-op for
+// d <= 0 (the knob is off). The ticker goroutine terminates on
+// keepaliveStop (Close/DrainBuffered) or request-context cancellation.
+func (sr *stallReader) SetKeepaliveInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	sr.keepaliveOnce.Do(func() {
+		sr.keepaliveOn.Store(true)
+		stop := make(chan struct{})
+		ticker := time.NewTicker(d)
+		sr.keepaliveStop = stop
+		sr.keepaliveC = ticker.C
+		go func() {
+			select {
+			case <-stop:
+			case <-sr.ctx.Done():
+			}
+			ticker.Stop()
+		}()
+	})
+}
+
+// DisableKeepalive stops the tick→frame conversion (the first effective
+// output passed — the keepalive's "before first token" scope); later ticks
+// fall back into Read's select and wait for real events. One-way by
+// contract: emission is never re-armed mid-stream (review round 1).
+func (sr *stallReader) DisableKeepalive() {
+	sr.keepaliveOn.Store(false)
+}
+
+// stopKeepalive tears the keepalive ticker down; idempotent and safe before
+// SetKeepaliveInterval (nil stop channel).
+func (sr *stallReader) stopKeepalive() {
+	sr.keepaliveStopOnce.Do(func() {
+		if sr.keepaliveStop != nil {
+			close(sr.keepaliveStop)
+		}
+	})
 }
 
 // newStallReader creates a stallReader that reads from src with the given
@@ -149,6 +209,7 @@ func newStallReader(ctx context.Context, src io.Reader, timeout, thinkingTimeout
 // Read blocked waiting on data wakes promptly. The srcCloser.Close() error is
 // returned (first call wins).
 func (sr *stallReader) Close() error {
+	sr.stopKeepalive()
 	sr.srcOnce.Do(func() {
 		if sr.srcCloser != nil {
 			sr.srcErr = sr.srcCloser.Close()
@@ -173,6 +234,7 @@ func (sr *stallReader) Close() error {
 // imminent; a short bounded receive after the non-blocking sweep catches it and
 // returns its pooled buffer instead of stranding it.
 func (sr *stallReader) DrainBuffered() {
+	sr.stopKeepalive()
 	sr.mu.Lock()
 	sr.remainBuf = nil
 	sr.remainPos = 0
@@ -266,16 +328,50 @@ func (sr *stallReader) Read(p []byte) (int, error) {
 	}
 	sr.mu.Unlock()
 
-	select {
-	case <-sr.stallCh:
-		return 0, errStreamStalled
-	case <-sr.ctx.Done():
-		// Request teardown (client disconnect, server shutdown) must
-		// interrupt a blocked read immediately: leaving it parked lets
-		// upstream inference (and billing) run on for a dead client.
-		return 0, sr.ctx.Err()
-	case rr := <-sr.ch:
-		return sr.serveResult(p, rr)
+	for {
+		select {
+		case <-sr.stallCh:
+			return 0, errStreamStalled
+		case <-sr.keepaliveC:
+			// nil channel when the keepalive is disabled: this case never
+			// fires (receive-from-nil blocks forever, so the select ignores
+			// it — the idiomatic off-path). When enabled, the tick returns
+			// the SSE comment frame AS DATA — progress-guaranteed,
+			// scanner-safe (see keepaliveFrame), never a sentinel the
+			// layers above could misinterpret. A disabled tick (first
+			// effective output already passed) falls back into the select
+			// and keeps waiting for real events. The tick does NOT reset
+			// the stall timer: that clock keeps bounding upstream silence.
+			sr.mu.Lock()
+			if sr.stalled {
+				// Teardown won the race against this buffered tick: report
+				// the stall instead of one last frame (review round 1,
+				// finding 10).
+				sr.mu.Unlock()
+				return 0, errStreamStalled
+			}
+			if sr.keepaliveOn.Load() {
+				n := copy(p, keepaliveFrame)
+				if n < len(keepaliveFrame) {
+					// Caller buffer smaller than the frame: stash the tail
+					// like serveResult — a truncated, unterminated comment
+					// must never reach the wire (review round 1, finding 3).
+					sr.remainBuf = []byte(keepaliveFrame[n:])
+					sr.remainPos = 0
+				}
+				sr.mu.Unlock()
+				return n, nil
+			}
+			sr.mu.Unlock()
+			continue
+		case <-sr.ctx.Done():
+			// Request teardown (client disconnect, server shutdown) must
+			// interrupt a blocked read immediately: leaving it parked lets
+			// upstream inference (and billing) run on for a dead client.
+			return 0, sr.ctx.Err()
+		case rr := <-sr.ch:
+			return sr.serveResult(p, rr)
+		}
 	}
 }
 
@@ -326,6 +422,10 @@ func (sr *stallReader) serveResult(p []byte, rr readResult) (int, error) {
 // Safe to call multiple times. The closeOnce.Do pattern ensures the channel
 // is closed exactly once even when Stop races with the timer callback.
 func (sr *stallReader) Stop() {
+	// The normal completion path (handleStreamDone → DrainPending → Stop)
+	// never reaches Close: tear the keepalive ticker down here too so it
+	// does not outlive the response (review round 1, finding 4).
+	sr.stopKeepalive()
 	sr.mu.Lock()
 	sr.timer.Stop()
 	if !sr.stalled {
@@ -467,9 +567,26 @@ func (t *sseTeeWriter) Write(p []byte) (int, error) {
 
 // copyStream copies data from src to dst using the provided buffer, respecting context cancellation.
 // Returns the number of bytes copied and any error encountered. A reader
-// violating the io.Reader contract with repeated (0, nil) reads is cut off
-// after maxConsecutiveZeroReads iterations (NENYA-332: the loop previously
-// busy-spun on such a reader, bounded only by ctx cancellation).
+// keepaliveFrame is the client-facing SSE keepalive: an SSE comment line,
+// which every parser ignores (no chunk semantics, no content). The stall
+// reader's tick INJECTS it AS READ DATA (never a sentinel — the round-1
+// leak: a sentinel through the transforming reader's scanner terminalized
+// it and hot-spun copyStream into an unbounded ResponseRecorder, the
+// deterministic proxy.test OOM of 2026-12-12): the bytes flow through the
+// scanner as an ordinary comment line — the transformer already classifies
+// keepalive comments and passes them verbatim (transformSSEData →
+// notifySSEObserver "keepalive") — so the scanner never sees a non-data
+// source error and the (0, nil) no-progress contract is never tested. A
+// string constant: immutable, shared across requests without a mutable
+// []byte (review round 1, finding 11).
+const keepaliveFrame = ": keepalive\n\n"
+
+// copyStream copies data from src to dst using the provided buffer,
+// respecting context cancellation. Returns the number of bytes copied and
+// any error encountered. A reader violating the io.Reader contract with
+// repeated (0, nil) reads is cut off after maxConsecutiveZeroReads
+// iterations (NENYA-332: the loop previously busy-spun on such a reader,
+// bounded only by ctx cancellation).
 func copyStream(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) (int64, error) {
 	if len(buf) == 0 {
 		buf = make([]byte, streamBufferSize)

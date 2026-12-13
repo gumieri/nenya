@@ -243,14 +243,22 @@ type SSETransformingReader struct {
 	canaryWatcher       *CanaryWatcher
 	streamEntropyFilter *StreamEntropyFilter
 	// lastSurface is the wire shape of the last content-bearing chunk,
-	// recorded so the exfil guard's terminal flush (NENYA-205) can
-	// synthesize the held tail format-identically to the stream.
+	// the FALLBACK flush surface for legacy single-surface paths
+	// (FlushExfilHeldFrame) and for keys with no recorded surface; the
+	// streaming flush synthesizes per bucket from lastSurfaces
+	// (NENYA-427).
 	lastSurface exfilSurface
-	buffer      []byte
-	pos         int
-	err         error
-	closed      bool
-	sawDone     bool
+	// lastSurfaces records, PER model-text key (NENYA-427), the wire
+	// shape of the last chunk that carried text for that key — the
+	// terminal flush synthesizes each surface bucket's held tail in its
+	// OWN surface's shape (a reasoning-held tail must not flush as
+	// answer text).
+	lastSurfaces map[string]exfilSurface
+	buffer       []byte
+	pos          int
+	err          error
+	closed       bool
+	sawDone      bool
 	// lastResponseModel is the last model an upstream chunk reported (any
 	// chunk, not only usage-bearing ones — aggregators often omit it on
 	// the final usage-only chunk). Fed to the usage callback for
@@ -325,6 +333,13 @@ type SSETransformingReader struct {
 	// anthropic-finish suppression) stay untouched for recovering error
 	// frames and streams that continue past an error.
 	sawErrorTerminal bool
+
+	// upstreamErrorMessage carries the message of the LAST upstream error
+	// frame seen (NENYA-407): the error-terminal classification forwards
+	// it inside the gateway's structured retryable terminal, so the
+	// client keeps the upstream's detail alongside the gateway
+	// classification. Empty when the frame carried no message.
+	upstreamErrorMessage string
 
 	// tailDrained/drainedTail memoize the transformer's held tail
 	// (NENYA-337): handleScannerDone drains before classifying, the
@@ -646,8 +661,14 @@ func (r *SSETransformingReader) ResetCounters() {
 	// NENYA-337: the error-terminal cell and the memoized transformer tail
 	// are per-stream state too — a pooled reader must not inherit the prior
 	// stream's classification or held close. sawResumableStop predates this
-	// reset's last touch and belongs here for the same reason.
+	// reset's last touch and belongs here for the same reason. NENYA-407
+	// review: the captured upstream error message and the Responses surface
+	// flags are the same per-stream classification class — reset them too.
 	r.sawErrorTerminal = false
+	r.upstreamErrorMessage = ""
+	r.sawResponsesFrame = false
+	r.sawResponsesTerminal = false
+	r.sawRawResponsesDelta = false
 	r.tailDrained = false
 	r.drainedTail = nil
 	r.sawResumableStop = false
@@ -676,6 +697,7 @@ func (r *SSETransformingReader) ResetCounters() {
 	r.err = nil
 	r.closed = false
 	r.lastSurface = exfilSurface{}
+	r.lastSurfaces = nil
 	r.lastResponseModel = ""
 	// Clear the one-shot first-output hook (NENYA-178): a caller that reuses
 	// this reader must re-register it to measure a further stream. The
@@ -693,6 +715,20 @@ func (r *SSETransformingReader) ResetCounters() {
 // decides whether to resume the stream instead of terminating it.
 func (r *SSETransformingReader) SetSuppressCutError(v bool) {
 	r.suppressCutError = v
+}
+
+// EndedOnErrorTerminal reports whether the stream carried an upstream error
+// frame that no later content, reasoning, or upstream finish frame has
+// recovered from (the NENYA-337 last-signal rule — the [DONE] sentinel and
+// the reader's synthetic finishes do NOT clear the flag, NENYA-407 review:
+// an aggregator that emits an answer then an error frame then [DONE] ends
+// through the sentinel cell, so a captured-line scan cannot classify it).
+// The proxy gates the response cache and the MCP auto-save on it: the
+// failed answer is never cached, never auto-saved. Recovering streams
+// (content or a real finish frame after the error) clear the flag and keep
+// their normal outcome.
+func (r *SSETransformingReader) EndedOnErrorTerminal() bool {
+	return r.sawErrorTerminal
 }
 
 // trackStreamProgress records the terminal-state signals used to classify a
@@ -778,6 +814,7 @@ func (r *SSETransformingReader) trackProgressLine(line []byte) {
 	// gating, injected terminal all keyed off the normal flags).
 	if IsStreamErrorPayload(parsed) || IsResponseFailedEvent(parsed) {
 		r.sawErrorTerminal = true
+		r.captureUpstreamErrorMessage(parsed)
 		return
 	}
 	if r.progressContent(parsed) {
@@ -1078,7 +1115,7 @@ func (r *SSETransformingReader) Read(p []byte) (int, error) {
 	}
 
 	if r.discarding && !errors.Is(r.err, ErrTransformedSizeExceeded) {
-		r.injectErrorBuffer("transformed output exceeded maximum size")
+		r.injectErrorBuffer("transformed output exceeded maximum size", "internal_error")
 		r.err = ErrTransformedSizeExceeded
 		return r.Read(p)
 	}

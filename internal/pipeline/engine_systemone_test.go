@@ -51,7 +51,7 @@ func systemOneJudgeStub(t *testing.T, choice string, confidence float64, withCha
 		})
 	}
 	judge, err := NewJudge(SummaryFidelityContract(), engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      infra.NewMetrics(),
@@ -193,7 +193,7 @@ func TestSystemOneAbsentConfidenceDefaultsToDecisive(t *testing.T) {
 		Engine:   config.EngineConfig{Provider: "s1", Model: "laya", TimeoutSeconds: 2},
 	}}
 	judge, err := NewJudge(SummaryFidelityContract(), engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      infra.NewMetrics(),
@@ -237,7 +237,7 @@ func TestSystemOnePermanent4xxNotRetried(t *testing.T) {
 		Engine:   config.EngineConfig{Provider: "s1", Model: "laya", TimeoutSeconds: 2},
 	}}
 	judge, err := NewJudge(SummaryFidelityContract(), engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      infra.NewMetrics(),

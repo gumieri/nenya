@@ -1082,3 +1082,112 @@ func TestTransformIncomingAnthropicNativeBodyWithoutType(t *testing.T) {
 		t.Fatalf("an OpenAI body with a system field must not be converted: %s", kept)
 	}
 }
+
+// Guard pins for issue d2e00e40 (GoModel GHSA-vjv9 class): a provider whose
+// auth style needs a credential but resolves none must refuse dispatch and
+// NEVER fall back to ambient host credentials (the advisory: a keyless entry
+// sent the host's AWS_BEARER_TOKEN_BEDROCK to an operator-set URL). Nenya
+// fails closed today (resolveCredential: "provider %s has no API key
+// configured"; the files/passthrough paths write "Provider not configured").
+// These pins guard the exchanged-credential mode against reintroducing an
+// ambient fallback: even with the advisory's exact environment variable set
+// in the test process, the refusal path must not read it and must not attach
+// any credential. GREEN-by-design (the fail-closed exists) — disclosed as a
+// regression guard, not a RED-first feature pin.
+
+type fakeKeyEntry struct {
+	key     []byte
+	account string
+}
+
+// staticKeyProvider is a fixed key table standing in for the gateway's
+// SecureMem-backed key provider.
+type staticKeyProvider struct {
+	keys map[string]fakeKeyEntry
+}
+
+func (s *staticKeyProvider) GetProviderAPIKey(providerName string) ([]byte, bool) {
+	k, ok := s.keys[providerName]
+	return k.key, ok
+}
+
+func (s *staticKeyProvider) GetProviderAPIKeyForModel(_ context.Context, providerName, _ string) ([]byte, string, bool) {
+	k, ok := s.keys[providerName]
+	return k.key, k.account, ok
+}
+
+type fakeGatewayModel struct {
+	providers map[string]*config.Provider
+	keys      *staticKeyProvider
+}
+
+func (f *fakeGatewayModel) GetProviderAPIKey(p string) ([]byte, bool) {
+	return f.keys.GetProviderAPIKey(p)
+}
+
+func (f *fakeGatewayModel) GetProviderAPIKeyForModel(ctx context.Context, p, m string) ([]byte, string, bool) {
+	return f.keys.GetProviderAPIKeyForModel(ctx, p, m)
+}
+
+func (f *fakeGatewayModel) GetProvidersMap() map[string]*config.Provider {
+	return f.providers
+}
+
+// TestCredentialRefusalNeverFallsBackToAmbient pins the fail-closed refusal:
+// a credential-needing provider with no configured key refuses dispatch,
+// attaches no credential header, and never reads ambient host credentials.
+func TestCredentialRefusalNeverFallsBackToAmbient(t *testing.T) {
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "ghsa-vjv9-decoy-credential")
+	gw := &fakeGatewayModel{
+		providers: map[string]*config.Provider{
+			"bedrock-probe": {AuthStyle: "bearer"},
+		},
+		keys: &staticKeyProvider{keys: map[string]fakeKeyEntry{}},
+	}
+	headers := http.Header{}
+	err := InjectAPIKeyWithGatewayCtx(context.Background(), "bedrock-probe", "test-model", gw, headers, "")
+	if err == nil {
+		t.Fatalf("a credential-needing provider with no configured key must refuse dispatch, got nil error")
+	}
+	if !strings.Contains(err.Error(), "no API key configured") {
+		t.Fatalf("refusal must name the missing credential, got: %v", err)
+	}
+	if len(headers) != 0 {
+		t.Fatalf("a refused dispatch must attach no credential headers, got %v", headers)
+	}
+	for _, values := range headers {
+		for _, v := range values {
+			if strings.Contains(v, "ghsa-vjv9-decoy-credential") {
+				t.Fatalf("ambient host credential leaked into dispatch headers: %v", headers)
+			}
+		}
+	}
+}
+
+// TestCredentialInjectionUsesResolvedKey pins the happy path the exchanged
+// mode must preserve: a resolved key is injected via the provider adapter's
+// auth style, and the preselected credential wins over the key table.
+func TestCredentialInjectionUsesResolvedKey(t *testing.T) {
+	gw := &fakeGatewayModel{
+		providers: map[string]*config.Provider{
+			"probe": {AuthStyle: "bearer"},
+		},
+		keys: &staticKeyProvider{keys: map[string]fakeKeyEntry{
+			"probe": {key: []byte("table-key")},
+		}},
+	}
+	headers := http.Header{}
+	if err := InjectAPIKeyWithGatewayCtx(context.Background(), "probe", "test-model", gw, headers, ""); err != nil {
+		t.Fatalf("inject with configured key: %v", err)
+	}
+	if got := headers.Get("Authorization"); got != "Bearer table-key" {
+		t.Fatalf("Authorization = %q, want Bearer table-key", got)
+	}
+	headers = http.Header{}
+	if err := InjectAPIKeyWithGatewayCtx(context.Background(), "probe", "test-model", gw, headers, "preselected-key"); err != nil {
+		t.Fatalf("inject with preselected credential: %v", err)
+	}
+	if got := headers.Get("Authorization"); got != "Bearer preselected-key" {
+		t.Fatalf("Authorization = %q, want Bearer preselected-key", got)
+	}
+}

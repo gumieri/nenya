@@ -48,7 +48,7 @@ func TestWindowSummaryFallbackNotCached(t *testing.T) {
 	deps := WindowDeps{
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Providers:    map[string]*config.Provider{"engine-provider": provider},
-		ClientFor:    func(string) *http.Client { return up.Client() },
+		ClientFor:    func(string, string) *http.Client { return up.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		CountTokens:  func(string) int { return 1 },
 		SummaryCache: cache,

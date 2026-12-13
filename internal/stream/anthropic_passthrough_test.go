@@ -2,10 +2,58 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+// TestRepeatedContentBlockStartDistinctIdentityFailsClosed pins 1864b13b
+// (operator decision: fail-closed): a repeated content_block_start with a
+// DIFFERENT identity under one index is a protocol-violating emitter gluing
+// two blocks — the transformer must emit an in-band error frame, latch the
+// index (subsequent deltas consumed), and never orphan the first block's
+// accumulated args onto the second call. Identical repetition stays legal.
+func TestRepeatedContentBlockStartDistinctIdentityFailsClosed(t *testing.T) {
+	start := func(id, name string) []byte {
+		return []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"` + id + `","name":"` + name + `"}}`)
+	}
+	delta := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}`)
+
+	// Distinct identity under the same index: in-band error frame, then
+	// the index latches.
+	tr := NewAnthropicTransformer()
+	if _, err := tr.TransformSSEChunk(context.Background(), start("toolu_aaa", "get_weather")); err != nil {
+		t.Fatalf("first block start: %v", err)
+	}
+	out, err := tr.TransformSSEChunk(context.Background(), start("toolu_bbb", "get_time"))
+	if err != nil {
+		t.Fatalf("a conflicting start must fail closed in-band, not error: %v", err)
+	}
+	if !strings.Contains(string(out), `"error"`) {
+		t.Fatalf("a distinct-identity repeated start must emit an in-band error frame (pre-fix it silently overwrote the block), got: %s", out)
+	}
+	consumed, err := tr.TransformSSEChunk(context.Background(), delta)
+	if err == nil || len(consumed) != 0 {
+		t.Fatalf("deltas for a latched conflicted index must be consumed, got out=%s err=%v", consumed, err)
+	}
+
+	// Identical repetition is legal: no error frame, deltas keep flowing.
+	tr2 := NewAnthropicTransformer()
+	if _, err := tr2.TransformSSEChunk(context.Background(), start("toolu_aaa", "get_weather")); err != nil {
+		t.Fatalf("first block start: %v", err)
+	}
+	repeat, repErr := tr2.TransformSSEChunk(context.Background(), start("toolu_aaa", "get_weather"))
+	if repErr != nil && !errors.Is(repErr, ErrEventConsumed) {
+		t.Fatalf("identical repetition must stay legal: %v", repErr)
+	}
+	if strings.Contains(string(repeat), `"error"`) {
+		t.Fatalf("identical repetition must not emit an error frame, got: %s", repeat)
+	}
+	if _, deltaErr := tr2.TransformSSEChunk(context.Background(), delta); deltaErr != nil {
+		t.Fatalf("deltas must keep flowing after a legal repetition: %v", deltaErr)
+	}
+}
 
 // A complete native-Anthropic passthrough stream (nil transformer — the
 // NENYA-176 anthropic-client/anthropic-upstream path) must end exactly where

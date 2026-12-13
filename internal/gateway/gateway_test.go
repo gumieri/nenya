@@ -953,3 +953,981 @@ func TestMCPUnavailableMarkSemantics(t *testing.T) {
 		t.Fatal("ClearMCPUnavailable must re-enable the server")
 	}
 }
+
+// ---- exchanged-credential runtime pins (issue d2e00e40, slice 2) ----
+
+func exchangeTestLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// TestExchangedKeyServesExchangedToken (P2): the injected credential for an
+// exchanged key is the short-lived token returned by the token endpoint —
+// never the subject credential, and the exchange authenticates with the
+// subject, not the table key.
+func TestExchangedKeyServesExchangedToken(t *testing.T) {
+	var mu sync.Mutex
+	var gotSubject string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		gotSubject = r.PostFormValue("subject_token")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"exchanged-token-A","token_type":"access_token","expires_in":300}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	tok, ok := reg.lookup("sts")
+	if !ok || string(tok) != "exchanged-token-A" {
+		t.Fatalf("registry must serve the exchanged token, got ok=%v tok=%q", ok, tok)
+	}
+	// The key provider must serve the EXCHANGED token even when the static
+	// table still holds the subject credential.
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer"}}
+	kp := buildKeyProvider(nil, nil, providers, reg)
+	k, ok := kp("sts")
+	if !ok || string(k) != "exchanged-token-A" {
+		t.Fatalf("key provider must serve the exchanged token, not the subject, got ok=%v k=%q", ok, k)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotSubject != "subject-cred" {
+		t.Fatalf("exchange must authenticate with the subject credential, got subject_token=%q", gotSubject)
+	}
+}
+
+// TestExchangedKeyNoRegistryServesTable (P2 control): without a registry the
+// key provider keeps the legacy behavior — table credential or fail-closed.
+// The registry only ever SHADOWS an existing key; it never invents one.
+func TestExchangedKeyNoRegistryServesTable(t *testing.T) {
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer", APIKey: "subject-cred"}}
+	kp := buildKeyProvider(nil, nil, providers, nil)
+	k, ok := kp("sts")
+	if !ok || string(k) != "subject-cred" {
+		t.Fatalf("legacy table behavior must be preserved without a registry, got ok=%v k=%q", ok, k)
+	}
+	kp2 := buildKeyProvider(nil, nil, map[string]*config.Provider{"sts": {AuthStyle: "bearer"}}, nil)
+	if k, ok := kp2("sts"); ok {
+		t.Fatalf("no key anywhere must stay fail-closed, got %q", k)
+	}
+}
+
+// TestExchangedRegisterFailClosed: a failing or malformed token endpoint
+// must make register return an error and leave the key ABSENT (lookup
+// false) — dispatch then refuses instead of falling back (GHSA-vjv9).
+func TestExchangedRegisterFailClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code int
+	}{
+		{"http-400", `{"error":"invalid_request"}`, http.StatusBadRequest},
+		{"malformed-json", `{"access_token":`, http.StatusOK},
+		{"missing-expires-in", `{"access_token":"x","token_type":"access_token"}`, http.StatusOK},
+		{"zero-expires-in", `{"access_token":"x","expires_in":0}`, http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+			if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}); err == nil {
+				t.Fatalf("register must fail closed on a %s token endpoint", tc.name)
+			}
+			if tok, ok := reg.lookup("sts"); ok {
+				t.Fatalf("a failed exchange must leave the key absent, got %q", tok)
+			}
+		})
+	}
+}
+
+// TestExchangedKeyPreRotationRefresh (P3): the refresh timer re-exchanges
+// with the subject credential before expiry and the registry serves the NEW
+// token afterward.
+func TestExchangedKeyPreRotationRefresh(t *testing.T) {
+	var mu sync.Mutex
+	served := 0
+	refreshed := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		served++
+		n := served
+		mu.Unlock()
+		if n == 2 {
+			close(refreshed)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"exchanged-token-A","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"exchanged-token-B","token_type":"access_token","expires_in":2}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	// expires_in 2s, pre-rotation 1s → the refresh exchange fires after ~1s.
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "exchanged-token-A" {
+		t.Fatalf("registry must serve the initial token, got ok=%v tok=%q", ok, tok)
+	}
+	select {
+	case <-refreshed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("pre-rotation refresh never fired")
+	}
+	// The handler closes `refreshed` when the refresh REQUEST arrives; the
+	// registry's token swap lands after the response is processed — poll
+	// briefly for the swap instead of racing it.
+	deadline := time.Now().Add(10 * time.Second)
+	var tok []byte
+	var ok bool
+	for {
+		tok, ok = reg.lookup("sts")
+		if ok && string(tok) == "exchanged-token-B" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("registry never served the refreshed token (ok=%v tok=%q)", ok, tok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestBuildExchangeRegistryTableSubject pins the table-subject path
+// end-to-end: the subject credential stays in SecureMem (provider_keys
+// entry), the registry is built from the secrets document, and the served
+// token is the exchanged one — the subject reaches only the token endpoint.
+func TestBuildExchangeRegistryTableSubject(t *testing.T) {
+	var mu sync.Mutex
+	var gotSubject string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		gotSubject = r.PostFormValue("subject_token")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"exchanged-token-A","token_type":"access_token","expires_in":300}`))
+	}))
+	defer srv.Close()
+	logger := exchangeTestLogger()
+	sm, _ := initSecureMem(&config.SecretsConfig{ClientToken: "client-token-0123456789"}, logger, nil, nil)
+	if sm == nil {
+		t.Fatalf("secure memory unavailable; the table-subject pin needs it")
+	}
+	defer sm.Destroy()
+	secrets := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srv.URL},
+		},
+	}
+	providerKeyTokens := initProviderKeyTokens(sm, secrets, logger, nil)
+	reg := buildExchangeRegistry(context.Background(), srv.Client(), secrets, sm, providerKeyTokens, logger, nil)
+	if reg == nil {
+		t.Fatalf("registry must build for an exchanged-key config")
+	}
+	defer reg.stopAll()
+	// Seeding is asynchronous (review round 1, M2/M4) — poll for the
+	// initial exchange to land.
+	var tok []byte
+	var ok bool
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tok, ok = reg.lookup("sts")
+		if ok && string(tok) == "exchanged-token-A" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("registry never served the exchanged token, got ok=%v tok=%q", ok, tok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotSubject != "subject-cred" {
+		t.Fatalf("exchange must authenticate with the SecureMem subject credential, got subject_token=%q", gotSubject)
+	}
+}
+
+// ---- slice 3 pins (reload reconcile + configured-key refusal) ----
+
+// exchangeReloadGateway builds a minimal gateway via newGateway (the
+// reload_quota_test pattern) so Reload can be exercised in-process. The
+// exchange client override lets the fresh registry trust httptest
+// certificates (the fleet transport cannot).
+func exchangeReloadGateway(t *testing.T, ctx context.Context, cfg *config.Config, secrets *config.SecretsConfig, exchangeClient *http.Client) *NenyaGateway {
+	t.Helper()
+	gw := newGateway(ctx, *cfg, secrets, exchangeTestLogger(), false, nil, exchangeClient)
+	t.Cleanup(gw.Close)
+	return gw
+}
+
+// ---- slice 4 pins (STS error classification + refresh policy) ----
+
+// TestExchangeErrorClassification pins the RFC 6749 §5.2 / RFC 8693 §3.3
+// table: request-scoped codes (client/subject/request faults — retrying
+// cannot recover) vs retryable (server faults, unknown codes, errorless
+// bodies).
+func TestExchangeErrorClassification(t *testing.T) {
+	requestScoped := []string{"invalid_request", "invalid_target", "invalid_client",
+		"unauthorized_client", "access_denied", "invalid_subject_token",
+		"invalid_actor_token", "invalid_resource"}
+	for _, code := range requestScoped {
+		body := []byte(`{"error":"` + code + `"}`)
+		xerr := classifyExchangeError(400, body)
+		if xerr.Kind != exchangeErrRequestScoped {
+			t.Errorf("OAuth code %q must classify request_scoped, got %q", code, xerr.Kind)
+		}
+	}
+	retryable := []struct{ code, body string }{
+		{"server_error", `{"error":"server_error"}`},
+		{"temporarily_unavailable", `{"error":"temporarily_unavailable"}`},
+		{"some_future_code", `{"error":"some_future_code"}`},
+		{"", `{"no_error_field":true}`},
+	}
+	for _, tc := range retryable {
+		xerr := classifyExchangeError(503, []byte(tc.body))
+		if xerr.Kind != exchangeErrRetryable {
+			t.Errorf("body %s must classify retryable, got %q", tc.body, xerr.Kind)
+		}
+	}
+}
+
+// TestRefreshRequestScopedDropsEntry: a request-scoped refresh failure
+// (the STS refused this client — invalid_client) drops the entry so
+// dispatch refuses (configured-but-absent), and NO retry request is sent.
+func TestRefreshRequestScopedDropsEntry(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"first-token","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := reg.lookup("sts"); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a request-scoped refresh failure must drop the entry (dispatch refuses)")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond) // no-retry window
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 2 {
+		t.Fatalf("a request-scoped failure must not retry, got %d hits", hits)
+	}
+}
+
+// TestRefreshRetryableKeepsTokenAndRetries (control, GREEN-by-design —
+// pins the retained behavior against the slice-4 policy change): a
+// retryable refresh failure (5xx / temporarily_unavailable) keeps the last
+// good token served and retries.
+func TestRefreshRetryableKeepsTokenAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"first-token","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"temporarily_unavailable"}`))
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	if err := reg.register("sts", &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "first-token" {
+		t.Fatalf("registry must keep serving the last good token, got ok=%v %q", ok, tok)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		h := hits
+		mu.Unlock()
+		if h >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("refresh never fired (hits=%d)", h)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The last good token stays served and the entry survives. The 30s
+	// backoff makes a FIRED retry unobservable in a bounded window, so the
+	// armed retry timer is the observable contract here.
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "first-token" {
+		t.Fatalf("registry must keep serving the last good token, got ok=%v %q", ok, tok)
+	}
+	reg.mu.Lock()
+	timerArmed := reg.entries["sts"] != nil && reg.entries["sts"].timer != nil
+	reg.mu.Unlock()
+	if !timerArmed {
+		t.Fatalf("a retryable failure must arm a retry timer")
+	}
+}
+
+// TestRefreshDetachedEntryNoInterference: a refresh holding a DETACHED
+// entry (the registry moved on — reconcile replaced it mid-flight) must
+// neither delete nor re-arm against the live entry: the request-scoped
+// drop path must not remove the NEW entry, and no timer may survive on
+// the detached credential.
+func TestRefreshDetachedEntryNoInterference(t *testing.T) {
+	var muA, muB sync.Mutex
+	hitsA, hitsB := 0, 0
+	srvA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muA.Lock()
+		hitsA++
+		n := hitsA
+		muA.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"a-first","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muB.Lock()
+		hitsB++
+		muB.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"b-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srvB.Close()
+	reg := newExchangeRegistry(context.Background(), srvA.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	ecOld := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srvA.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ecOld); err != nil {
+		t.Fatalf("initial exchange: %v", err)
+	}
+	// Simulate reconcile having replaced the entry while a refresh of the
+	// OLD credential is about to run: reconcile stops the old timer when
+	// it tears the entry down — do the same here.
+	reg.mu.Lock()
+	if ecOld.timer != nil {
+		ecOld.timer.Stop()
+	}
+	reg.mu.Unlock()
+	ecNew := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srvB.URL}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ecNew); err != nil {
+		t.Fatalf("replacement exchange: %v", err)
+	}
+	reg.mu.Lock()
+	stillNew := reg.entries["sts"] == ecNew
+	reg.mu.Unlock()
+	if !stillNew {
+		t.Fatalf("setup: the replacement entry must be live")
+	}
+	// Run the OLD credential's refresh (the detached path).
+	reg.refresh("sts", ecOld)
+	// The NEW entry must survive the old credential's request-scoped drop.
+	if tok, ok := reg.lookup("sts"); !ok || string(tok) != "b-token" {
+		t.Fatalf("the detached refresh must not remove the live entry, got ok=%v %q", ok, tok)
+	}
+	reg.mu.Lock()
+	liveArmed := reg.entries["sts"] != nil && reg.entries["sts"].timer != nil
+	reg.mu.Unlock()
+	if !liveArmed {
+		t.Fatalf("the live entry must keep its refresh timer armed")
+	}
+	time.Sleep(150 * time.Millisecond)
+	muA.Lock()
+	a := hitsA
+	muA.Unlock()
+	muB.Lock()
+	b := hitsB
+	muB.Unlock()
+	if a != 1 {
+		t.Fatalf("the detached credential must not touch its endpoint after detach (owned-at-start), got %d hits", a)
+	}
+	if b != 1 {
+		t.Fatalf("the live entry's endpoint must be untouched by the detached refresh, got %d hits", b)
+	}
+}
+
+// ---- round-2 slice 8 pins ----
+
+// TestWaitForSeedsBoundedAndTerminal (review round 2, MAJOR-1 companion):
+// pendingSeeds counts configured-but-unseeded keys; waitForSeeds returns
+// as soon as the outstanding seeds settle — landed OR failed terminally —
+// and is bounded by its timeout (a permanently failing seed must not burn
+// the full cap).
+func TestWaitForSeedsBoundedAndTerminal(t *testing.T) {
+	reg := newExchangeRegistry(context.Background(), nil, exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["a"] = true
+	reg.configuredKeys["b"] = true
+	reg.mu.Unlock()
+	if got := reg.pendingSeeds(); got != 2 {
+		t.Fatalf("two configured-unseeded keys must be pending, got %d", got)
+	}
+	// a settles terminally (source refused — never seeds), b lands after a
+	// short delay.
+	reg.mu.Lock()
+	reg.seedSettled["a"] = true
+	reg.mu.Unlock()
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		reg.mu.Lock()
+		reg.entries["b"] = &exchangedCredential{}
+		reg.mu.Unlock()
+	}()
+	start := time.Now()
+	reg.waitForSeeds(3 * time.Second)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("waitForSeeds must return when outstanding seeds settle, took %v", elapsed)
+	}
+	if got := reg.pendingSeeds(); got != 0 {
+		t.Fatalf("all seeds settled, pending = %d", got)
+	}
+}
+
+// TestReloadRebuildsProdExchangeClient (review round 2, MINOR-1 / m4): a
+// gateway built WITHOUT a test override rebuilds its exchange client on
+// every reload (network-policy changes reach new STS calls); the test
+// override is carried so httptest seeds keep working.
+func TestReloadRebuildsProdExchangeClient(t *testing.T) {
+	ctx := context.Background()
+	secrets := &config.SecretsConfig{ClientToken: "client-token-0123456789"}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets, nil)
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets)
+	t.Cleanup(gw2.Close)
+	if gw1.exchangeClient == nil || gw2.exchangeClient == nil {
+		t.Fatalf("both gateways must own an exchange client")
+	}
+	if gw1.exchangeClient == gw2.exchangeClient {
+		t.Fatalf("prod reloads must REBUILD the exchange client (m4: network-policy changes must reach new STS calls)")
+	}
+	if gw1.exchangeClientOverride != nil || gw2.exchangeClientOverride != nil {
+		t.Fatalf("prod gateways must not carry a test override")
+	}
+}
+
+// TestExchangedTokenForRefusesConfiguredButAbsent (review round 2, MINOR-2 —
+// restored coverage): the fail-closed seam — a key the document declares
+// exchanged but whose seed is absent (in flight, dropped, refused)
+// REFUSES: the static-table subject is never a fallback. The three call
+// sites (buildKeyProvider, GetProviderAPIKey, GetProviderAPIKeyForModel)
+// share this one guarded path. Disclosed: the behavior is already correct
+// (verified by the round-2 reviewer); this restores the regression guard
+// deleted with the slice-3 pins, so there is no RED — the deletion was
+// the regression.
+func TestExchangedTokenForRefusesConfiguredButAbsent(t *testing.T) {
+	reg := newExchangeRegistry(context.Background(), nil, exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true // configured per the fresh document...
+	reg.mu.Unlock()                  // ...but no entry: seed absent
+	tok, found, configured := reg.exchangeTokenFor("sts")
+	if !configured {
+		t.Fatalf("the key is configured; the tri-state must say so")
+	}
+	if found {
+		t.Fatalf("a configured-but-absent key must not serve a token, got %q", tok)
+	}
+	if _, found2, configured2 := reg.exchangeTokenFor("plain"); configured2 || found2 {
+		t.Fatalf("an unconfigured key must not claim exchange state, got configured=%v found=%v", configured2, found2)
+	}
+	// End-to-end through the key-provider seam: the subject sitting in the
+	// static table must NOT leak when the exchange key is configured but
+	// its seed is absent.
+	providers := map[string]*config.Provider{"sts": {AuthStyle: "bearer", APIKey: "subject-cred"}}
+	kp := buildKeyProvider(nil, nil, providers, reg)
+	if k, ok := kp("sts"); ok {
+		t.Fatalf("the key provider must refuse a configured-but-absent exchange key, served %q", k)
+	}
+}
+
+// TestRefreshSubjectSnapshotRaceStress (review round 2, MINOR-3): refresh
+// must take the subject under the registry lock so stopAll's wipe can
+// never race the subject bytes into the exchange form. Run under -race;
+// the pre-fix window (subjectCredential read unguarded vs wipe under mu)
+// is disclosed in the slice-8 record with whatever this observed.
+func TestRefreshSubjectSnapshotRaceStress(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"access_token","expires_in":3600}`))
+		}))
+		reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+		reg.mu.Lock()
+		reg.configuredKeys["sts"] = true
+		reg.mu.Unlock()
+		ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}
+		if err := reg.register("sts", ec); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+		reg.mu.Lock()
+		ec.expiresAt = time.Now().Add(time.Millisecond)
+		reg.mu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reg.refresh("sts", ec)
+		}()
+		time.Sleep(200 * time.Microsecond)
+		reg.stopAll()
+		srv.Close()
+		<-done
+	}
+}
+
+// ---- slice 5 pins (structural review remediation: per-gateway registries) ----
+
+// TestReloadCloseOrderKeepsNewRefresh (B1, reviewer-suggested): closing the
+// OLD gateway after a reload must NOT kill the NEW gateway's refresh
+// lifecycle — the old gateway owns only its own registry.
+func TestReloadCloseOrderKeepsNewRefresh(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"access_token":"rot-A","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		if n == 2 {
+			_, _ = w.Write([]byte(`{"access_token":"rot-B","token_type":"access_token","expires_in":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"rot-C","token_type":"access_token","expires_in":2}`))
+	}))
+	defer srv.Close()
+	secrets := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srv.URL, PreRotationSeconds: 1},
+		},
+	}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets, srv.Client())
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets)
+	t.Cleanup(gw2.Close)
+	// Close the OLD gateway explicitly BEFORE asserting the new lifecycle.
+	gw1.Close()
+	// The new gateway's seed + pre-rotation refresh (~1s) must still fire.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tok, ok := gw2.GetProviderAPIKey("sts")
+		if ok && string(tok) == "rot-C" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("closing the old gateway killed the new gateway's refresh (ok=%v tok=%q)", ok, tok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestReloadBuildsFreshRegistryForNewDoc (B1/M1/M2 structural): every
+// reload builds a FRESH registry for the new gateway; the old gateway keeps
+// serving its OWN view (old token, old configured set) until it is closed.
+func TestReloadBuildsFreshRegistryForNewDoc(t *testing.T) {
+	ctx := context.Background()
+	srvA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"endpoint-A-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"endpoint-B-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srvB.Close()
+	secrets1 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srvA.URL},
+		},
+	}
+	secrets2 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srvB.URL},
+		},
+	}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets1, srvA.Client())
+	// Seeding is asynchronous — wait for gw1's initial exchange to land.
+	deadline0 := time.Now().Add(10 * time.Second)
+	for {
+		got, ok := gw1.GetProviderAPIKey("sts")
+		if ok && string(got) == "endpoint-A-token" {
+			break
+		}
+		if time.Now().After(deadline0) {
+			t.Fatalf("initial gateway never served the exchanged token (ok=%v)", ok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, ok := gw1.GetProviderAPIKey("sts"); !ok || string(got) != "endpoint-A-token" {
+		t.Fatalf("initial gateway must serve the exchanged token, got ok=%v %q", ok, got)
+	}
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets2)
+	t.Cleanup(gw2.Close)
+	if gw2.exchangeReg == gw1.exchangeReg {
+		t.Fatalf("a reload must build a FRESH registry (shared instances are the B1/M1/M2 bug class)")
+	}
+	// The new gateway serves the NEW doc's token (poll — seeded on its own
+	// registry).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tok, ok := gw2.GetProviderAPIKey("sts")
+		if ok && string(tok) == "endpoint-B-token" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the new gateway never served the new doc's token (ok=%v tok=%q)", ok, tok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The OLD gateway keeps serving its OWN view until closed.
+	if got, ok := gw1.GetProviderAPIKey("sts"); !ok || string(got) != "endpoint-A-token" {
+		t.Fatalf("the old gateway must keep serving its own registry view during the drain window, got ok=%v %q", ok, got)
+	}
+}
+
+// TestReloadRemovedKeyRevertsOnNewGateway: after a reload that drops the
+// exchange entry, the NEW gateway reverts the key to its plain
+// provider_keys credential, while the OLD gateway keeps serving its own
+// exchanged view during the drain window — never the subject (M1).
+func TestReloadRemovedKeyRevertsOnNewGateway(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"endpoint-A-token","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	secrets1 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+		ProviderKeyExchange: map[string]config.ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: srv.URL},
+		},
+	}
+	secrets2 := &config.SecretsConfig{
+		ClientToken:  "client-token-0123456789",
+		ProviderKeys: map[string]string{"sts": "subject-cred"},
+	}
+	cfg := testConfig()
+	gw1 := exchangeReloadGateway(t, ctx, &cfg, secrets1, srv.Client())
+	// Seeding is asynchronous — wait for gw1's initial exchange to land.
+	deadlineSeed := time.Now().Add(10 * time.Second)
+	for {
+		got, ok := gw1.GetProviderAPIKey("sts")
+		if ok && string(got) == "endpoint-A-token" {
+			break
+		}
+		if time.Now().After(deadlineSeed) {
+			t.Fatalf("initial gateway never served the exchanged token (ok=%v)", ok)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, ok := gw1.GetProviderAPIKey("sts"); !ok || string(got) != "endpoint-A-token" {
+		t.Fatalf("initial gateway must serve the exchanged token, got ok=%v %q", ok, got)
+	}
+	cfg2 := testConfig()
+	gw2 := gw1.Reload(ctx, cfg2, secrets2)
+	t.Cleanup(gw2.Close)
+	got, ok := gw2.GetProviderAPIKey("sts")
+	if !ok || string(got) != "subject-cred" {
+		t.Fatalf("the new gateway must revert a removed exchange key to its plain provider_keys credential, got ok=%v %q", ok, got)
+	}
+	if tok, ok := gw2.exchangeReg.lookup("sts"); ok {
+		t.Fatalf("the new registry must not hold a removed key, got %q", tok)
+	}
+	// OLD gateway drain window: still its OWN exchanged view — never the
+	// subject (the M1 breach).
+	got1, ok1 := gw1.GetProviderAPIKey("sts")
+	if !ok1 || string(got1) != "endpoint-A-token" {
+		t.Fatalf("the old gateway must keep serving its own exchanged view during the drain window, got ok=%v %q", ok1, got1)
+	}
+}
+
+// ---- slice 7b pins (review round 1: m5 metrics surface) ----
+
+// recordingExchangeMetrics is a fake exchangeMetrics recording the
+// operation/outcome calls in order.
+type recordingExchangeMetrics struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (r *recordingExchangeMetrics) RecordExchange(operation, outcome string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, operation+"/"+outcome)
+}
+
+// TestExchangeRegistryRecordsMetrics: the registry reports its exchange
+// transitions through the injected metrics surface with the closed outcome
+// vocabulary — initial success, mid-life refresh success, retryable
+// failure, request-scoped drop.
+func TestExchangeRegistryRecordsMetrics(t *testing.T) {
+	var mu sync.Mutex
+	mode := 1 // 1 = success, 2 = retryable (server_error), 3 = request-scoped (invalid_client)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		m := mode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch m {
+		case 1:
+			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"access_token","expires_in":3600}`))
+		case 2:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"server_error"}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+		}
+	}))
+	defer srv.Close()
+	rec := &recordingExchangeMetrics{}
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	reg.metrics = rec
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ec); err != nil {
+		t.Fatalf("seed exchange: %v", err)
+	}
+	mu.Lock()
+	mode = 1
+	mu.Unlock()
+	reg.mu.Lock()
+	ec.expiresAt = time.Now().Add(time.Second)
+	reg.mu.Unlock()
+	reg.refresh("sts", ec) // refresh/success (re-exchange + re-arm)
+	mu.Lock()
+	mode = 2
+	mu.Unlock()
+	reg.mu.Lock()
+	ec.expiresAt = time.Now().Add(time.Second)
+	reg.mu.Unlock()
+	reg.refresh("sts", ec) // refresh/retryable_failure (token kept, retry armed)
+	mu.Lock()
+	mode = 3
+	mu.Unlock()
+	reg.refresh("sts", ec) // refresh/request_scoped_drop (entry dropped)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	want := []string{"initial_exchange/success", "refresh/success", "refresh/retryable_failure", "refresh/request_scoped_drop"}
+	if len(rec.calls) != len(want) {
+		t.Fatalf("expected %v, got %v", want, rec.calls)
+	}
+	for i, w := range want {
+		if rec.calls[i] != w {
+			t.Fatalf("call %d = %q, want %q (all: %v)", i, rec.calls[i], w, rec.calls)
+		}
+	}
+}
+
+// TestExchangeHostileExpiresInDoesNotHammer (m1): a hostile expires_in
+// (~9.2e18) must not overflow time.Duration into a negative expiry — that
+// drove armRefresh's 1s floor and a 1 Hz re-exchange loop for process
+// life. The lifetime is clamped, the token is served, and the endpoint is
+// hit exactly once.
+func TestExchangeHostileExpiresInDoesNotHammer(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"clamped-token","token_type":"access_token","expires_in":9223372036854775807}`))
+		_ = n
+	}))
+	defer srv.Close()
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	reg.mu.Lock()
+	reg.configuredKeys["sts"] = true
+	reg.mu.Unlock()
+	ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, PreRotationSeconds: 1}, subjectStatic: []byte("subject-cred")}
+	if err := reg.register("sts", ec); err != nil {
+		t.Fatalf("initial exchange with a hostile expires_in must succeed: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	mu.Lock()
+	h := hits
+	mu.Unlock()
+	if h != 1 {
+		t.Fatalf("a clamped lifetime must not fire refreshes, got %d endpoint hits", h)
+	}
+	reg.mu.Lock()
+	until := time.Until(ec.expiresAt)
+	reg.mu.Unlock()
+	if until <= 24*time.Hour {
+		t.Fatalf("the clamped expiry must stay far in the future, got %v", until)
+	}
+}
+
+// TestRefreshDelayCapsPreRotation (m3): the pre-rotation window is capped
+// at half the observed lifetime — a token whose lifetime is shorter than
+// the configured window cannot drive a 1 Hz re-exchange loop.
+func TestRefreshDelayCapsPreRotation(t *testing.T) {
+	cases := []struct {
+		name     string
+		lifetime time.Duration
+		pre      time.Duration
+		want     time.Duration
+	}{
+		{"lifetime equal to the window is capped at half", 3600 * time.Second, 3600 * time.Second, 1800 * time.Second},
+		{"tiny lifetime caps the window", 2 * time.Second, 3600 * time.Second, time.Second},
+		{"normal window untouched", 3600 * time.Second, 60 * time.Second, 3540 * time.Second},
+		{"lifetime below the window refreshes at half-life", time.Second, 60 * time.Second, 500 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := refreshDelay(tc.lifetime, tc.pre); got != tc.want {
+				t.Fatalf("refreshDelay(%v, %v) = %v, want %v", tc.lifetime, tc.pre, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStopAllAndDropWipeCredentialBuffers (m2): destroying an entry — via
+// stopAll or the request-scoped dropEntry — must wipe the short-lived
+// token AND the explicit subject bytes, consistent with the wipe-on-swap
+// discipline (live short-lived credentials must not survive teardown in
+// heap memory).
+func TestStopAllAndDropWipeCredentialBuffers(t *testing.T) {
+	allZero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	newSeededEntry := func() (*exchangeRegistry, *exchangedCredential) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"wiped-token","token_type":"access_token","expires_in":3600}`))
+		}))
+		reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+		reg.mu.Lock()
+		reg.configuredKeys["sts"] = true
+		reg.mu.Unlock()
+		ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("subject-cred")}
+		if err := reg.register("sts", ec); err != nil {
+			t.Fatalf("seed exchange: %v", err)
+		}
+		return reg, ec
+	}
+	reg1, ec1 := newSeededEntry()
+	reg1.stopAll()
+	if !allZero(ec1.current) || !allZero(ec1.subjectStatic) {
+		t.Fatalf("stopAll must wipe the token and subject buffers (current zero=%v, subject zero=%v)", allZero(ec1.current), allZero(ec1.subjectStatic))
+	}
+	reg2, ec2 := newSeededEntry()
+	reg2.dropEntry("sts", ec2)
+	if !allZero(ec2.current) || !allZero(ec2.subjectStatic) {
+		t.Fatalf("dropEntry must wipe the token and subject buffers (current zero=%v, subject zero=%v)", allZero(ec2.current), allZero(ec2.subjectStatic))
+	}
+}
+
+// TestExchangeSendsConfiguredSubjectTokenType (n3): the exchange form
+// carries the CONFIGURED subject_token_type (enabling JWT-subject STS
+// exchanges); unset keeps the RFC-8693 access_token default.
+func TestExchangeSendsConfiguredSubjectTokenType(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		sent = append(sent, r.Form.Get("subject_token_type"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"access_token","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	// Configured: the JWT-subject URN must ride the form.
+	reg := newExchangeRegistry(context.Background(), srv.Client(), exchangeTestLogger())
+	defer reg.stopAll()
+	ec := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL, SubjectTokenType: "urn:ietf:params:oauth:token-type:jwt"}, subjectStatic: []byte("s")}
+	if err := reg.register("sts", ec); err != nil {
+		t.Fatalf("configured-subject_token_type exchange: %v", err)
+	}
+	// Default: unset keeps the access_token URN.
+	ec2 := &exchangedCredential{cfg: config.ProviderKeyExchangeConfig{TokenEndpoint: srv.URL}, subjectStatic: []byte("s")}
+	if err := reg.register("sts2", ec2); err != nil {
+		t.Fatalf("default exchange: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 2 {
+		t.Fatalf("expected two exchanges, got %d", len(sent))
+	}
+	if sent[0] != "urn:ietf:params:oauth:token-type:jwt" {
+		t.Fatalf("the configured subject_token_type must ride the form, got %q", sent[0])
+	}
+	if sent[1] != "urn:ietf:params:oauth:token-type:access_token" {
+		t.Fatalf("an unset subject_token_type must default to the access_token URN, got %q", sent[1])
+	}
+}

@@ -721,6 +721,9 @@ func LoadSecretsBounded(configRoot string, timeout time.Duration) (*SecretsConfi
 	if err := ResolveSecretValueReferences(res.Secrets, configRoot, timeout); err != nil {
 		return nil, err
 	}
+	if err := ResolveExchangeSubjectReferences(res.Secrets, configRoot, timeout); err != nil {
+		return nil, err
+	}
 	// The resolution pass ran validator first on the RAW document; the
 	// resolved values are what actually serve, so they get the same
 	// treatment (a reference to a weak/empty credential refuses here).
@@ -984,6 +987,8 @@ func ResolveProviders(cfg *Config, secrets *SecretsConfig) map[string]*Provider 
 			ApiFormat:                    pc.ApiFormat,
 			TimeoutSeconds:               pc.TimeoutSeconds,
 			IdleConnTimeoutSeconds:       pc.IdleConnTimeoutSeconds,
+			H2PingTimeoutSeconds:         pc.H2PingTimeoutSeconds,
+			MaxIdleConnsPerHost:          pc.MaxIdleConnsPerHost,
 			ResponseHeaderTimeoutSeconds: pc.ResponseHeaderTimeoutSeconds,
 			StreamIdleTimeoutSeconds:     pc.StreamIdleTimeoutSeconds,
 			RetryableStatusCodes:         pc.RetryableStatusCodes,

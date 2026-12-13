@@ -52,7 +52,7 @@ func newEscalationStub(t *testing.T, responseBody string, status int) (*Injectio
 		Escalation: esc,
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor: func(string) *http.Client { return server.Client() },
+		ClientFor: func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error {
 			return nil
 		},
@@ -144,7 +144,7 @@ func TestInjectionEscalationEngineTimeoutFallsBack(t *testing.T) {
 		},
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -186,7 +186,7 @@ func TestInjectionEscalationHighBandActsImmediately(t *testing.T) {
 		},
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -210,7 +210,7 @@ func TestInjectionEscalationStrictBenignPasses(t *testing.T) {
 	cfg := interceptor.global
 	cfg.Strict = config.PtrTo(true)
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -230,7 +230,7 @@ func TestInjectionEscalationStrictConfirmedRejects(t *testing.T) {
 	cfg := interceptor.global
 	cfg.Strict = config.PtrTo(true)
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -256,7 +256,7 @@ func TestInjectionEscalationBudgetExhaustionFallsBack(t *testing.T) {
 	cfg := interceptor.global
 	cfg.Escalation.PerRequestLimit = 1
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -299,7 +299,7 @@ func TestInjectionEscalationSkippedForSummarizedTraffic(t *testing.T) {
 		},
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -432,7 +432,7 @@ func newCountingStub(t *testing.T, minScore, maxScore int) (*InjectionIntercepto
 		},
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -495,7 +495,7 @@ func TestInjectionEscalationDuplicateSurfacesDeduped(t *testing.T) {
 	cfg := interceptor.global
 	cfg.Escalation.PerRequestLimit = 1
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -548,7 +548,7 @@ func TestInjectionEscalationMixedVerdictsSanitizeConfirmedOnly(t *testing.T) {
 		},
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -587,7 +587,7 @@ func TestInjectionEscalationTruncatedBenignFallsBack(t *testing.T) {
 	cfg := interceptor.global
 	cfg.Escalation.MaxBytes = 64
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 	}
@@ -649,7 +649,7 @@ func TestInjectionEscalationStubAssertsRequestShape(t *testing.T) {
 		},
 	}
 	deps := &InjectionEscalationDeps{
-		ClientFor: func(string) *http.Client { return server.Client() },
+		ClientFor: func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(provider string, headers http.Header) error {
 			headers.Set("Authorization", "Bearer test")
 			return nil
@@ -712,7 +712,7 @@ func TestInjectionEscalationDualMetricsRecorded(t *testing.T) {
 	t.Cleanup(server.Close)
 	metrics := infra.NewMetrics()
 	deps := &InjectionEscalationDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.DiscardHandler),
 		Metrics:      metrics,
@@ -769,7 +769,7 @@ func TestInjectionEscalationDualMetricsRecorded(t *testing.T) {
 	t.Cleanup(failStub.Close)
 	metrics = infra.NewMetrics()
 	deps.Metrics = metrics
-	deps.ClientFor = func(string) *http.Client { return failStub.Client() }
+	deps.ClientFor = func(string, string) *http.Client { return failStub.Client() }
 	failCfg := &config.InjectionConfig{Enabled: config.PtrTo(true)}
 	failEngine := &config.EngineRef{Provider: "stub", Model: "classifier"}
 	failEngine.ResolvedTargets = []config.EngineTarget{{

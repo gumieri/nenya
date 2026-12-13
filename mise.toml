@@ -87,4 +87,4 @@ run = "go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./..."
 [tasks.quality]
 description = "Agent quality gate: lint + vet + race tests + deadcode report"
 depends = ["lint", "vet"]
-run = "go test ./... -race -timeout 10m && go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./..."
+run = "go test -count=1 ./... -race -timeout 10m && go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./..."

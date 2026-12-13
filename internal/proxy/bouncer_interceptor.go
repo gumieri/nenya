@@ -364,7 +364,7 @@ func (b *BouncerInterceptor) summarize(ctx context.Context, heavyText string, is
 		agentName = "inline"
 	}
 
-	return pipeline.CallEngineChain(ctx, b.gw.ClientFor,
+	return pipeline.CallEngineChain(ctx, b.gw.ClientForModel,
 		ref.ResolvedTargets, b.logger,
 		func(providerName string, headers http.Header) error {
 			return routing.InjectAPIKeyWithGateway(providerName, b.gw, headers)

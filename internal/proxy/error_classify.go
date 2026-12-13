@@ -96,6 +96,12 @@ func handleRetryableError429(logger *slog.Logger, errorBody []byte, action upstr
 		// down. Called without gateway locks held.
 		gw.EvictIdleConnections(target.Provider)
 		gw.AgentState.ActivateCooldown(target, effectiveCooldown)
+		// NENYA-398: fold the upstream-declared window (already merged
+		// into effectiveCooldown by derive429Cooldown) into the model
+		// lock — monotonic extend; the classifier's backoff ladder stays
+		// the floor — so bench-driven rejections surface the upstream
+		// budget instead of a sub-second ladder step.
+		gw.AgentState.ExtendModelLock(target, time.Now().Add(effectiveCooldown))
 		gw.Metrics.RecordCooldown(agentName, target.Provider, target.Model)
 		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, string(errorBody))
 		return parseRetryDelay(action.Resp.Header, errorBody), isQuota

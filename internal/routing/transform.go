@@ -1029,7 +1029,12 @@ func applyMidConversationVerdict(deps TransformDeps, modelName string, opts *ada
 // set at the ServeHTTP entry.
 var reservedTransformHeaders = map[string]struct{}{
 	strings.ToLower(adapter.HeaderDroppedContent): {},
-	"x-content-type-options":                      {},
+	// 88839603: the failover attribution channel is first-party — an
+	// upstream must not inject same-name values alongside the gateway's
+	// ledger annotations (CopyHeaders merges with Add).
+	"x-nenya-attempted-failovers": {},
+	"x-nenya-failover-reason":     {},
+	"x-content-type-options":      {},
 }
 
 // CopyHeaders copies upstream response headers onto the client response,

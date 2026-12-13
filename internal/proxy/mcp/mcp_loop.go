@@ -160,7 +160,7 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
 		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
-	granted = selectConversationTools(gw, req, granted)
+	granted = selectConversationTools(gw, req, serverName, granted)
 	// Build from the registry so the advertised function name and the
 	// dispatch key are the same string (NENYA-172).
 	openaiTools := gw.MCPToolIndex.OpenAITools(serverName, granted)
@@ -1401,6 +1401,11 @@ func HandleBufferedAction(h Host, ctx context.Context, gw *gateway.NenyaGateway,
 			}
 			return nil, bufferedOutcome{Step: BufferedStepStop}
 		}
+		if buf.MalformedAssembly {
+			// 1864b13b: glued tool identities are a failed attempt — the
+			// sweep advances (the failure charged in HandleBufferedStream).
+			return nil, bufferedOutcome{Step: BufferedStepNext}
+		}
 		if buf.EmptyResponse {
 			// The void is a failed attempt: continue the sweep instead of
 			// replaying it (AUD-16 / NENYA-258). When no target remains the
@@ -1438,6 +1443,18 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
 		return buf, nil
 	}
+	if buf.MalformedAssembly {
+		// 1864b13b (operator decision: fail-closed): a protocol-violating
+		// multi-tool stream glued distinct tool identities under one index —
+		// a failed upstream attempt like any other: charge it, count it, and
+		// let the sweep fail over (the exhaustion path handles it when no
+		// target remains). The glued call list must not execute.
+		gw.Metrics.RecordToolAssemblyConflict("buffered")
+		gw.AgentState.RecordFailure(target, cooldownDuration)
+		gw.Logger.Warn("malformed tool-call assembly from upstream, trying next target",
+			"model", target.Model, "provider", target.Provider, "detail", buf.AssemblyConflictDetail)
+		return buf, nil
+	}
 	if buf.StreamError {
 		// An in-stream error frame is a failed upstream attempt even though the
 		// HTTP status was 200: charge the failure rather than a success
@@ -1466,8 +1483,25 @@ func HandleBufferedStream(h Host, ctx context.Context, action UpstreamAction, ta
 	// NENYA-153: a served slow call counts as a breaker failure instead of a
 	// success, so a provider that answers-but-takes-minutes stops pooling
 	// traffic. Only a response the gateway actually serves records an outcome.
-	h.RecordBufferedOutcome(gw, target, agentName, action.DispatchAt, bodyReadAt, cooldownDuration)
+	recordServedBufferedOutcome(h, gw, buf, target, agentName, action.DispatchAt, bodyReadAt, cooldownDuration)
 	return buf, nil
+}
+
+// recordServedBufferedOutcome resolves the breaker outcome of a served
+// buffered round (HandleBufferedStream's tail). A content-then-cut
+// response — data frames in hand, no recognized terminal (74407b84) —
+// counts nenya_stream_interrupts_total{reason="buffered_truncation"}
+// and charges NOTHING (the operator's NENYA-419 decision: truncated =
+// no charge): the half-open probe slot the dispatch consumed is
+// released instead, so a truncated exchange can no longer close a
+// half-open circuit as a success.
+func recordServedBufferedOutcome(h Host, gw *gateway.NenyaGateway, buf *BufferedSSE, target routing.UpstreamTarget, agentName string, dispatchAt, bodyReadAt time.Time, cooldown time.Duration) {
+	if buf.Interrupted() {
+		gw.Metrics.RecordStreamInterrupt(target.Model, target.Provider, "buffered_truncation")
+		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+		return
+	}
+	h.RecordBufferedOutcome(gw, target, agentName, dispatchAt, bodyReadAt, cooldown)
 }
 
 // applyExfilToBufferedSSE runs the egress guard over each model-text

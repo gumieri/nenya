@@ -229,8 +229,10 @@ func (t *StreamableTransport) post(ctx context.Context, reqBytes []byte) (*http.
 			// mark permanent so the retry helper surfaces it immediately.
 			return nil, &util.PermanentError{Err: fmt.Errorf("creating POST request: %w", reqErr)}
 		}
-		for k, v := range t.cfg.Headers {
-			httpReq.Header.Set(k, v)
+		if herr := applyTransportHeaders(httpReq, t.cfg); herr != nil {
+			// Armed-but-unarmed cannot heal inside this retry loop —
+			// only re-authorization can (review round 1, finding 2).
+			return nil, &util.PermanentError{Err: fmt.Errorf("stamping POST headers: %w", herr)}
 		}
 		if sid := t.sessionID(); sid != "" {
 			httpReq.Header.Set("Mcp-Session-Id", sid)
@@ -468,8 +470,12 @@ func (t *StreamableTransport) Close() error {
 		t.cfg.Logger.Debug("MCP streamable session delete skipped", "err", err)
 		return nil //nolint:nilerr // best-effort teardown
 	}
-	for k, v := range t.cfg.Headers {
-		req.Header.Set(k, v)
+	if herr := applyTransportHeaders(req, t.cfg); herr != nil {
+		// Armed-but-unarmed refuses the teardown request too (review
+		// round 1, finding 2) — the session delete is best-effort, so
+		// the refusal logs and stands down rather than half-sending.
+		t.cfg.Logger.Debug("MCP streamable session delete refused", "err", herr)
+		return nil
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
 	resp, err := t.httpClient.Do(req)

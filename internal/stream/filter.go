@@ -322,10 +322,22 @@ func geminiParts(chunk map[string]interface{}) []interface{} {
 // (rewritten, action); iteration stops on ActionBlock. Returns whether any
 // surface was blocked and whether any value was rewritten.
 func forEachFilterableTextPart(parsed map[string]interface{}, fn func(content string) (string, FilterAction)) (blocked, rewrote bool) {
+	return forEachFilterableTextPartKey(parsed, func(_ string, content string) (string, FilterAction) {
+		return fn(content)
+	})
+}
+
+// forEachFilterableTextPartKey is forEachFilterableTextPart with the
+// visited field's surface key passed through (NENYA-427): the exfil
+// guard holds per surface key, so a rewrite must be scoped to the
+// bucket that armed it. Keys: the delta's model-text field
+// ("content", "reasoning_content", "thinking", "text"), "delta" for
+// Responses-format top-level string deltas, "text" for Gemini parts.
+func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if parsed == nil {
 		return false, false
 	}
-	blocked, rewrote = forEachDeltaTextPart(parsed, fn)
+	blocked, rewrote = forEachDeltaTextPartKey(parsed, fn)
 	if blocked {
 		return true, rewrote
 	}
@@ -333,15 +345,16 @@ func forEachFilterableTextPart(parsed map[string]interface{}, fn func(content st
 	// text surface was rewritten before the (absent) Gemini parts must
 	// still report the rewrite — the return contract covers EVERY
 	// surface visited.
-	geminiBlocked, geminiRewrote := forEachGeminiTextPart(parsed, fn)
+	geminiBlocked, geminiRewrote := forEachGeminiTextPartKey(parsed, fn)
 	return geminiBlocked, rewrote || geminiRewrote
 }
 
-// forEachDeltaTextPart visits the OpenAI/Anthropic delta fields of a chunk
-// (see forEachFilterableTextPart for the contract). Responses-format
-// deltas (NENYA-346) carry the text as a TOP-LEVEL STRING delta
+// forEachDeltaTextPartKey visits the OpenAI/Anthropic delta fields of a
+// chunk with the visited field's key (see
+// forEachFilterableTextPartKey). Responses-format deltas (NENYA-346)
+// carry the text as a TOP-LEVEL STRING delta
 // (response.output_text.delta and friends) and are visited too.
-func forEachDeltaTextPart(parsed map[string]interface{}, fn func(content string) (string, FilterAction)) (blocked, rewrote bool) {
+func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if delta := sseDelta(parsed); delta != nil {
 		blocked, rewrote = forEachDeltaKey(delta, exfilContentKeys, fn)
 		if blocked {
@@ -351,7 +364,7 @@ func forEachDeltaTextPart(parsed map[string]interface{}, fn func(content string)
 	// Responses-format top-level string delta (function-call argument
 	// deltas are excluded — the assembler + tool-args guards own those).
 	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
-		out, action := fn(text)
+		out, action := fn("delta", text)
 		if action == ActionBlock {
 			return true, rewrote
 		}
@@ -363,13 +376,13 @@ func forEachDeltaTextPart(parsed map[string]interface{}, fn func(content string)
 	return false, rewrote
 }
 
-// forEachDeltaKey applies fn to every named string field of one delta
-// object, writing rewrites back in place (see forEachDeltaTextPart for the
-// contract).
-func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(content string) (string, FilterAction)) (blocked, rewrote bool) {
+// forEachDeltaKey applies fn (with the field's key) to every named
+// string field of one delta object, writing rewrites back in place (see
+// forEachDeltaTextPartKey for the contract).
+func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	for _, key := range keys {
 		if text, ok := delta[key].(string); ok && text != "" {
-			out, action := fn(text)
+			out, action := fn(key, text)
 			if action == ActionBlock {
 				return true, rewrote
 			}
@@ -382,9 +395,10 @@ func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(conten
 	return false, rewrote
 }
 
-// forEachGeminiTextPart visits every Gemini-native text part of a chunk
-// (see forEachFilterableTextPart for the contract).
-func forEachGeminiTextPart(parsed map[string]interface{}, fn func(content string) (string, FilterAction)) (blocked, rewrote bool) {
+// forEachGeminiTextPartKey visits every Gemini-native text part of a
+// chunk with the visited field's key (see
+// forEachFilterableTextPartKey).
+func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	for _, rawPart := range geminiParts(parsed) {
 		part, ok := rawPart.(map[string]interface{})
 		if !ok {
@@ -394,7 +408,7 @@ func forEachGeminiTextPart(parsed map[string]interface{}, fn func(content string
 		if !ok || text == "" {
 			continue
 		}
-		out, action := fn(text)
+		out, action := fn("text", text)
 		if action == ActionBlock {
 			return true, rewrote
 		}

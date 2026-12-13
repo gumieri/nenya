@@ -84,19 +84,37 @@ func foldExpiresIn(raw json.RawMessage, t *StoredTokens) error {
 
 // tokenErrorOf extracts an RFC 6749 §5.2 error object (ok=true) with a
 // rune-safe truncated message.
-func tokenErrorOf(body []byte) (string, bool) {
+// TokenRejectedError is the RFC 6749 §5.2 error object the token
+// endpoint returned — a DEFINITIVE rejection (tokenPOST stops retrying
+// on it). Code is the OAuth error code (e.g. invalid_grant); the
+// refresh lifecycle fences on invalid_grant specifically.
+type TokenRejectedError struct {
+	Code        string
+	Description string
+}
+
+func (e *TokenRejectedError) Error() string {
+	if e.Description == "" {
+		return "token endpoint rejected: " + e.Code
+	}
+	return "token endpoint rejected: " + e.Code + ": " + e.Description
+}
+
+// tokenErrorOf extracts the RFC 6749 §5.2 error object's code and
+// description from a token-endpoint body. ok=false means the body is
+// not a definitive rejection (the caller retries transient shapes).
+func tokenErrorOf(body []byte) (code, desc string, ok bool) {
 	var probe struct {
 		Error            string `json:"error"`
 		ErrorDescription string `json:"error_description"`
 	}
 	if err := json.Unmarshal(body, &probe); err != nil || probe.Error == "" {
-		return "", false
+		return "", "", false
 	}
-	msg := probe.Error
 	if probe.ErrorDescription != "" {
-		msg = probe.Error + ": " + probe.ErrorDescription
+		return probe.Error, truncateRuneSafe(probe.ErrorDescription, maxErrorBytes), true
 	}
-	return truncateRuneSafe(msg, maxErrorBytes), true
+	return probe.Error, "", true
 }
 
 // validateAuthorizeInputs checks the flow's mandatory inputs and the
@@ -177,8 +195,8 @@ func AuthorizeURL(m *ServerMetadata, clientID, redirectURI, verifier, state stri
 // JSON error object (RFC 6749 §5.2) fails with the rune-safe truncated
 // description.
 func ParseTokenResponse(body []byte) (*StoredTokens, error) {
-	if msg, ok := tokenErrorOf(body); ok {
-		return nil, fmt.Errorf("token endpoint rejected: %s", msg)
+	if code, desc, ok := tokenErrorOf(body); ok {
+		return nil, &TokenRejectedError{Code: code, Description: desc}
 	}
 	var raw struct {
 		AccessToken  string          `json:"access_token"`
@@ -206,7 +224,8 @@ func ParseTokenResponse(body []byte) (*StoredTokens, error) {
 // redirect echoed, and — for a confidential client — the secret via
 // BASIC auth (the id also stays in the body; RFC 6749 §2.3.1).
 // Transient transport failures and 5xx retry (§8 mandate); a
-// token-endpoint ERROR OBJECT is definitive and never retries.
+// token-endpoint ERROR OBJECT is definitive and never retries, and a
+// 4xx WITHOUT one is definitive too (60f362af — never retried).
 func ExchangeCode(ctx context.Context, client *http.Client, m *ServerMetadata, clientID, clientSecret, redirectURI, verifier, code string) (*StoredTokens, error) {
 	if m == nil || m.TokenEndpoint == "" {
 		return nil, fmt.Errorf("token endpoint missing from server metadata")
@@ -239,7 +258,12 @@ func RefreshTokens(ctx context.Context, client *http.Client, m *ServerMetadata, 
 // tokenPOST performs one retrying token-endpoint exchange. A nil
 // client is rejected — the caller owns its timeouts (a hung token
 // exchange would wedge the whole flow); the wiring slice gates the
-// client's construction.
+// client's construction. Retry classes: transport errors and 5xx retry
+// to the budget; a response with an RFC 6749 §5.2 error object is
+// definitive (parsed, never retried); a 4xx WITHOUT an error object is
+// definitive too (60f362af — PermanentError stops the budget at the
+// first answer, since retrying a client-class response cannot change
+// it).
 func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, clientSecret string, form url.Values) (*StoredTokens, error) {
 	if client == nil {
 		return nil, fmt.Errorf("token exchange requires an HTTP client with explicit timeouts")
@@ -265,13 +289,22 @@ func tokenPOST(ctx context.Context, client *http.Client, endpoint, clientID, cli
 			return rerr
 		}
 		if resp.StatusCode != http.StatusOK {
-			if _, isErrObj := tokenErrorOf(b); isErrObj {
+			if _, _, isErrObj := tokenErrorOf(b); isErrObj {
 				// Definitive rejection (bad verifier/code/credentials):
 				// hand the body to the parser and stop retrying.
 				body = b
 				return nil
 			}
-			return fmt.Errorf("token endpoint %d: %s", resp.StatusCode, truncateRuneSafe(strings.TrimSpace(string(b)), 120))
+			err := fmt.Errorf("token endpoint %d: %s", resp.StatusCode, truncateRuneSafe(strings.TrimSpace(string(b)), 120))
+			if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < 500 {
+				// 60f362af: a 4xx WITHOUT an OAuth error object is still a
+				// definitive client-class answer (a proxy's 404 HTML page,
+				// a malformed 400 body) — retrying cannot change it.
+				// PermanentError stops DoWithRetry immediately; 5xx and
+				// other classes keep the §8 transient-retry mandate.
+				return &util.PermanentError{Err: err}
+			}
+			return err
 		}
 		body = b
 		return nil

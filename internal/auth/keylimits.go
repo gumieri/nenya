@@ -30,6 +30,7 @@ type keyUsage struct {
 	rpmCount       int
 	dayStamp       string
 	dayTokens      int
+	dayOutput      int // separate per-identity output ceiling (72939dae)
 }
 
 type providerUsage struct {
@@ -106,6 +107,35 @@ func (t *KeyUsageTracker) ChargeKeyTokens(keyName string, dailyBudget, tokens in
 	return true
 }
 
+// ChargeKeyOutputTokens reserves tokens against a key's per-identity OUTPUT
+// daily ceiling (issue 72939dae): the same non-refundable pre-dispatch
+// reservation doctrine as ChargeKeyTokens, but against a separate counter so
+// an identity total-token budget and an output ceiling cannot consume each
+// other. dailyBudget <= 0 (unlimited) or tokens <= 0 (nothing to reserve)
+// always allows.
+func (t *KeyUsageTracker) ChargeKeyOutputTokens(keyName string, dailyBudget, tokens int) bool {
+	if dailyBudget <= 0 || tokens <= 0 {
+		return true
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := t.now()
+	u := t.keys[keyName]
+	if u == nil {
+		u = &keyUsage{}
+		t.keys[keyName] = u
+	}
+	u.rollDay(now)
+
+	if u.dayOutput+tokens > dailyBudget {
+		return false
+	}
+	u.dayOutput += tokens
+	return true
+}
+
 // AllowProviderTokens enforces a provider's daily token budget for a
 // request of the given priority tier. tier "fill" is rejected when the
 // charge would exceed the remaining budget; tier "always" (the zero value)
@@ -151,9 +181,14 @@ func (t *KeyUsageTracker) Snapshot() map[string]interface{} {
 		if u.dayStamp != stamp {
 			dayTokens = 0
 		}
+		dayOutput := u.dayOutput
+		if u.dayStamp != stamp {
+			dayOutput = 0
+		}
 		keys[name] = map[string]int{
 			"rpm_count":  u.rpmCount,
 			"day_tokens": dayTokens,
+			"day_output": dayOutput,
 		}
 	}
 	providers := make(map[string]interface{}, len(t.prov))
@@ -174,5 +209,6 @@ func (u *keyUsage) rollDay(now time.Time) {
 	if u.dayStamp != stamp {
 		u.dayStamp = stamp
 		u.dayTokens = 0
+		u.dayOutput = 0
 	}
 }

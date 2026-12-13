@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1317,5 +1318,308 @@ func TestValidateParamCompatConfigTargetAxis(t *testing.T) {
 				t.Fatalf("unexpected errors: %v", errs)
 			}
 		})
+	}
+}
+
+// TestValidateMCPToolStabilityTTL pins the NENYA-396 config surface: the
+// stability TTL requires selection (tool_search > 0) and rejects negatives,
+// mirroring the tool_search_floor rules.
+func TestValidateMCPToolStabilityTTL(t *testing.T) {
+	valid := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{ToolSearch: 5, ToolStabilityTTLSeconds: 600}},
+	}}
+	if errs := validateMCPToolSurfaces(valid); len(errs) != 0 {
+		t.Errorf("valid stability config got errors: %v", errs)
+	}
+	bothOff := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{}},
+	}}
+	if errs := validateMCPToolSurfaces(bothOff); len(errs) != 0 {
+		t.Errorf("selection and stability both off got errors: %v", errs)
+	}
+	negative := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{ToolSearch: 5, ToolStabilityTTLSeconds: -1}},
+	}}
+	errs := validateMCPToolSurfaces(negative)
+	if len(errs) != 1 || !strings.Contains(errs[0], "tool_stability_ttl_seconds") {
+		t.Errorf("negative stability TTL should be invalid, got: %v", errs)
+	}
+	requiresSelection := &Config{Agents: map[string]AgentConfig{
+		"a": {Strategy: "fallback", MCP: &AgentMCPConfig{ToolStabilityTTLSeconds: 600}},
+	}}
+	errs = validateMCPToolSurfaces(requiresSelection)
+	if len(errs) != 1 || !strings.Contains(errs[0], "tool_search is off") {
+		t.Errorf("stability TTL with selection off should be invalid, got: %v", errs)
+	}
+}
+
+// TestValidateStreamKeepaliveIntervalSeconds pins the client-facing SSE
+// keepalive knob: nil/0 = off, negative rejected, above-cap rejected
+// (issue 9ded4c57).
+func TestValidateStreamKeepaliveIntervalSeconds(t *testing.T) {
+	if errs := validateStreamKeepaliveIntervalSeconds(nil); len(errs) != 0 {
+		t.Errorf("nil (off) got errors: %v", errs)
+	}
+	zero := 0
+	if errs := validateStreamKeepaliveIntervalSeconds(&zero); len(errs) != 0 {
+		t.Errorf("explicit 0 got errors: %v", errs)
+	}
+	neg := -1
+	errs := validateStreamKeepaliveIntervalSeconds(&neg)
+	if len(errs) != 1 || !strings.Contains(errs[0], "stream_keepalive_interval_seconds") {
+		t.Errorf("negative keepalive interval should be invalid, got: %v", errs)
+	}
+	max := 86400
+	if errs = validateStreamKeepaliveIntervalSeconds(&max); len(errs) != 0 {
+		t.Errorf("keepalive interval at the 24h cap should be valid, got: %v", errs)
+	}
+	over := 86401
+	errs = validateStreamKeepaliveIntervalSeconds(&over)
+	if len(errs) != 1 || !strings.Contains(errs[0], "86400") {
+		t.Errorf("keepalive interval above the 24h cap should be invalid, got: %v", errs)
+	}
+	huge := math.MaxInt // above the cap on every platform; on 64-bit this is the time.Duration overflow scale
+	errs = validateStreamKeepaliveIntervalSeconds(&huge)
+	if len(errs) != 1 {
+		t.Errorf("overflow-scale keepalive interval should be invalid, got: %v", errs)
+	}
+}
+
+// TestValidateProviderKeyExchange pins the exchanged-credential config
+// validation (issue d2e00e40): an exchange entry must reference an existing
+// provider key or carry an explicit env:/file: subject, the token endpoint
+// must be https, and the pre-rotation window must be sane.
+func TestValidateProviderKeyExchange(t *testing.T) {
+	valid := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "file:/tmp/subject"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token"},
+		},
+	}
+	if errs := validateProviderKeyExchange(valid); len(errs) != 0 {
+		t.Errorf("valid exchange config rejected: %v", errs)
+	}
+	explicitSubject := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "env:STS_SUBJECT"},
+		},
+	}
+	if errs := validateProviderKeyExchange(explicitSubject); len(errs) != 0 {
+		t.Errorf("exchange with explicit env subject rejected: %v", errs)
+	}
+	httpInsecure := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "k"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "http://sts.example.com/token"},
+		},
+	}
+	errs := validateProviderKeyExchange(httpInsecure)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "https") {
+		t.Errorf("http token endpoint must be rejected with an https message, got: %v", errs)
+	}
+	noKey := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"orphan": {TokenEndpoint: "https://sts.example.com/token"},
+		},
+	}
+	errs = validateProviderKeyExchange(noKey)
+	if len(errs) == 0 {
+		t.Errorf("exchange entry without a provider_keys entry or explicit subject must be rejected, got: %v", errs)
+	}
+	inlineSubject := &SecretsConfig{
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", Subject: "inline-literal-not-a-ref"},
+		},
+	}
+	errs = validateProviderKeyExchange(inlineSubject)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "env:") {
+		t.Errorf("an inline (non-ref) subject must be rejected with an env:/file: message, got: %v", errs)
+	}
+	badRotation := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "k"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", PreRotationSeconds: -5},
+		},
+	}
+	errs = validateProviderKeyExchange(badRotation)
+	if len(errs) == 0 {
+		t.Errorf("negative pre-rotation must be rejected, got: %v", errs)
+	}
+	hugeRotation := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "k"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", PreRotationSeconds: 3601},
+		},
+	}
+	errs = validateProviderKeyExchange(hugeRotation)
+	if len(errs) == 0 {
+		t.Errorf("pre-rotation above the 3600 cap must be rejected, got: %v", errs)
+	}
+}
+
+// TestValidateProviderKeyExchangeSubjectTokenType pins the n3 knob:
+// subject_token_type accepts the five RFC-8693 token-type URNs (enabling
+// JWT-subject STS exchanges) and rejects anything else.
+func TestValidateProviderKeyExchangeSubjectTokenType(t *testing.T) {
+	validURNs := []string{
+		"urn:ietf:params:oauth:token-type:access_token",
+		"urn:ietf:params:oauth:token-type:jwt",
+		"urn:ietf:params:oauth:token-type:id_token",
+		"urn:ietf:params:oauth:token-type:saml1",
+		"urn:ietf:params:oauth:token-type:saml2",
+	}
+	for _, urn := range validURNs {
+		doc := &SecretsConfig{
+			ProviderKeys: map[string]string{"sts": "file:/tmp/subject"},
+			ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+				"sts": {TokenEndpoint: "https://sts.example.com/token", SubjectTokenType: urn},
+			},
+		}
+		if errs := validateProviderKeyExchange(doc); len(errs) != 0 {
+			t.Errorf("valid subject_token_type %q rejected: %v", urn, errs)
+		}
+	}
+	junk := &SecretsConfig{
+		ProviderKeys: map[string]string{"sts": "file:/tmp/subject"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{
+			"sts": {TokenEndpoint: "https://sts.example.com/token", SubjectTokenType: "Bearer"},
+		},
+	}
+	errs := validateProviderKeyExchange(junk)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "subject_token_type") {
+		t.Errorf("a non-URN subject_token_type must be rejected with a subject_token_type message, got: %v", errs)
+	}
+}
+
+// TestValidateExchangeAccountsOverlap (review round 1, m6): an exchanged
+// provider key that ALSO configures provider accounts is rejected — the
+// exchange branch shadows account routing entirely (accounts hold only
+// the subject credential, which is never injected), so the overlap
+// silently strands the accounts. Both halves are pinned: exchange without
+// accounts and accounts without exchange are both fine.
+func TestValidateExchangeAccountsOverlap(t *testing.T) {
+	accounts := func() map[string]ProviderConfig {
+		return map[string]ProviderConfig{
+			"sts": {Accounts: []AccountConfig{{ID: "acc-1", Type: "api_key", Credential: "acc-cred"}}},
+		}
+	}
+	overlapSecrets := &SecretsConfig{
+		ProviderKeys:        map[string]string{"sts": "file:/tmp/subject"},
+		ProviderKeyExchange: map[string]ProviderKeyExchangeConfig{"sts": {TokenEndpoint: "https://sts.example.com/token"}},
+	}
+	errs := validateExchangeAccountsOverlap(&Config{Providers: accounts()}, overlapSecrets)
+	if len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "accounts") {
+		t.Errorf("an exchanged key with provider accounts must be rejected with an accounts message, got: %v", errs)
+	}
+	if errs := validateExchangeAccountsOverlap(&Config{Providers: map[string]ProviderConfig{}}, overlapSecrets); len(errs) != 0 {
+		t.Errorf("an exchanged key without accounts is fine, got: %v", errs)
+	}
+	plainSecrets := &SecretsConfig{ProviderKeys: map[string]string{"sts": "file:/tmp/subject"}}
+	if errs := validateExchangeAccountsOverlap(&Config{Providers: accounts()}, plainSecrets); len(errs) != 0 {
+		t.Errorf("accounts without an exchange entry are fine, got: %v", errs)
+	}
+}
+
+// TestValidateKeyLimitsRejectsNegativeIdentityOutputCeilings pins the
+// per-identity output ceilings' load rejection (issue 72939dae slice 2,
+// RED-first): a negative per-request ceiling would clamp the effective
+// output to a nonsense reservation and a negative daily ceiling would
+// silently deny every request — both must refuse the load like the
+// existing token_budget_daily check.
+func TestValidateKeyLimitsRejectsNegativeIdentityOutputCeilings(t *testing.T) {
+	secrets := &SecretsConfig{
+		ApiKeys: map[string]ApiKey{
+			"neg": {Name: "neg", Token: "negative-ceiling-token-123", Roles: []string{"user"}, Enabled: true,
+				MaxOutputTokensPerRequest: -5, MaxOutputTokensPerDay: -7},
+		},
+	}
+	errs := validateKeyLimits(&Config{}, secrets)
+	for _, want := range []string{
+		`api_keys["neg"].max_output_tokens_per_request must be non-negative, got -5`,
+		`api_keys["neg"].max_output_tokens_per_day must be non-negative, got -7`,
+	} {
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("negative identity ceiling not rejected (want %q): %v", want, errs)
+		}
+	}
+
+	// Zero (unlimited) and positive values pass cleanly.
+	fine := &SecretsConfig{
+		ApiKeys: map[string]ApiKey{
+			"ok": {Name: "ok", Token: "positive-ceiling-token-12", Roles: []string{"user"}, Enabled: true,
+				MaxOutputTokensPerRequest: 100, MaxOutputTokensPerDay: 0},
+		},
+	}
+	if errs := validateKeyLimits(&Config{}, fine); len(errs) != 0 {
+		t.Fatalf("zero/positive ceilings must pass, got: %v", errs)
+	}
+}
+
+// TestValidateProvidersRejectsBadH2AndPoolFloorKnobs pins the H2 liveness +
+// pool-floor knobs' load rejection (issue 754306f6 slice 1, RED-first):
+// negative H2 windows or pool floors would poison the transport's duration
+// arithmetic, and uncapped values would defeat the bounded-estimate
+// doctrine — all three refuse the load exactly like
+// response_header_timeout_seconds does. RED behavioral: the checks do not
+// exist pre-fix.
+func TestValidateProvidersRejectsBadH2AndPoolFloorKnobs(t *testing.T) {
+	negatives := map[string]*Provider{
+		"neg": {
+			H2PingTimeoutSeconds: -5,
+			MaxIdleConnsPerHost:  -7,
+		},
+	}
+	errs := validateProviders(context.Background(), negatives, nil, testLogger())
+	for _, want := range []string{
+		`providers["neg"].h2_ping_timeout_seconds must be non-negative`,
+		`providers["neg"].max_idle_conns_per_host must be non-negative`,
+	} {
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("negative knob not rejected (want %q): %v", want, errs)
+		}
+	}
+
+	overflow := map[string]*Provider{
+		"big": {
+			H2PingTimeoutSeconds: 3601,
+			MaxIdleConnsPerHost:  1001,
+		},
+	}
+	errs = validateProviders(context.Background(), overflow, nil, testLogger())
+	for _, want := range []string{
+		`h2_ping_timeout_seconds exceeds maximum`,
+		`max_idle_conns_per_host exceeds maximum`,
+	} {
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("overflowing knob not rejected (want %q): %v", want, errs)
+		}
+	}
+
+	fine := map[string]*Provider{
+		"ok": {
+			H2PingTimeoutSeconds: 30,
+			MaxIdleConnsPerHost:  64,
+		},
+	}
+	if errs := validateProviders(context.Background(), fine, nil, testLogger()); len(errs) != 0 {
+		t.Fatalf("zero/positive knobs must pass, got: %v", errs)
 	}
 }

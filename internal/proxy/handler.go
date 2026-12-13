@@ -180,6 +180,8 @@ func (p *Proxy) resolveRoute(path string) routeHandler {
 		{false, "/v1/models", p.chainModels},
 		{false, "/v1/chat/completions", p.chainChat},
 		{false, "/v1/messages", p.chainChat},
+		{false, "/v1/messages/count_tokens", p.chainCountTokens},
+		{false, "/v1/chat/completions/count_tokens", p.chainChatCountTokens},
 		{false, "/v1/systemone", p.chainSystemOne},
 		{false, "/v1/embeddings", p.chainEmbeddings},
 		{true, "/v1/responses", p.chainResponses},
@@ -298,6 +300,58 @@ func (p *Proxy) chainChat(gw *gateway.NenyaGateway, w http.ResponseWriter, r *ht
 	p.chainEndpoint(http.MethodPost, "/v1/chat/completions", true, func(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) {
 		p.handleChatCompletions(gw, w, r, apiKey)
 	})(gw, w, r)
+}
+
+func (p *Proxy) chainCountTokens(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) {
+	p.chainEndpoint(http.MethodPost, "/v1/messages/count_tokens", true, func(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) {
+		infra.ObserveHTTPFunc(gw.Metrics, p.handleCountTokens(gw))(w, r)
+	})(gw, w, r)
+}
+
+func (p *Proxy) chainChatCountTokens(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) {
+	p.chainEndpoint(http.MethodPost, "/v1/chat/completions/count_tokens", true, func(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, apiKey *config.ApiKey) {
+		infra.ObserveHTTPFunc(gw.Metrics, p.handleCountTokens(gw))(w, r)
+	})(gw, w, r)
+}
+
+// handleCountTokens serves POST /v1/messages/count_tokens and POST
+// /v1/chat/completions/count_tokens (6e4343be): the gateway-consistent
+// NENYA-157 composition — message text, tool/response_format declarations,
+// image pixel-area tokens, 4-token framing — with the model's learned
+// cl100k drift ratio applied (CalibratedRequestTokens, NENYA-135: the
+// calibration loop records exactly this composed measure, so the ratio
+// corrects it directly; unobserved models calibrate to raw) — instead of a
+// provider round-trip. The body is counted as-received (shape-agnostic: the
+// composition reads messages/tools/images from either wire shape).
+func (p *Proxy) handleCountTokens(gw *gateway.NenyaGateway) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := readRequestBodyCapped(w, r, gw.Config.Server.MaxBodyBytes)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeStructuredError(w, http.StatusRequestEntityTooLarge, infra.ErrorKindPayloadTooLarge, "count_tokens body too large")
+			} else {
+				// A non-size read error (client abort mid-body) is not an
+				// oversize body — round-1 NIT-1.
+				writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body could not be read")
+			}
+			return
+		}
+		var payload map[string]interface{}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			gw.Logger.Warn("count_tokens: failed to parse JSON body", "err", err)
+			writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body must be a JSON object")
+			return
+		}
+		if payload == nil {
+			// A JSON null decodes to a nil map without error — reject it
+			// like any other non-object body (round-1 NIT-3).
+			writeStructuredError(w, http.StatusBadRequest, infra.ErrorKindInvalidRequest, "count_tokens body must be a JSON object")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int{"input_tokens": gw.CalibratedRequestTokens(payload)})
+	}
 }
 
 func (p *Proxy) chainEmbeddings(gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request) {
@@ -538,13 +592,17 @@ func (p *Proxy) decodeInboundBody(gw *gateway.NenyaGateway, w http.ResponseWrite
 }
 
 // decodeDenialReason maps a decode rejection onto the closed auth-denial
-// reason vocabulary (round 2).
+// reason vocabulary (round 2). The decode-budget backpressure 503 is a
+// decompression-budget refusal, not a rate limit — it records
+// "decode_failed" (operator decision 2026-12-13, issue 1105c62b; renamed
+// from the previously odd "rate_limited" mapping; the shipped Grafana
+// panel groups denials by reason and picks the value up automatically).
 func decodeDenialReason(code int) string {
 	switch code {
 	case http.StatusRequestEntityTooLarge:
 		return "payload_too_large"
 	case http.StatusServiceUnavailable:
-		return "rate_limited"
+		return "decode_failed"
 	default:
 		return "invalid_body"
 	}
@@ -638,6 +696,30 @@ func isChatRoute(path string) bool {
 // the body exceeds the limit, and a generic error for missing/unparseable
 // bodies: callers must treat every error as a scoping failure and deny the
 // request (fail closed) rather than skip agent scoping.
+// readRequestBodyCapped reads the request body under the MaxBytesReader
+// budget, preallocating from Content-Length (clamped to the cap, overflow-
+// guarded) so a large declared body does not grow through io.ReadAll's
+// 512-byte doubling (8c5722d1 item 2 — one allocation for the common
+// declared-size case). Error semantics are identical to
+// io.ReadAll(http.MaxBytesReader(...)): an oversize body surfaces
+// *http.MaxBytesError, a client abort its read error.
+func readRequestBodyCapped(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	capacity := int64(512)
+	if cl := r.ContentLength; cl > 0 {
+		capacity = cl
+		if capacity > maxBytes {
+			capacity = maxBytes
+		}
+	}
+	// Overflow guard (§7): capacity+1 must never wrap.
+	if capacity >= int64(1)<<62 {
+		capacity = int64(1)<<62 - 1
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, capacity+1))
+	_, err := io.Copy(buf, http.MaxBytesReader(w, r.Body, maxBytes))
+	return buf.Bytes(), err
+}
+
 func extractAgentName(r *http.Request, w http.ResponseWriter, maxBodyBytes int64) (string, error) {
 	if r.Body == nil {
 		return "", errors.New("request has no body")
@@ -645,7 +727,7 @@ func extractAgentName(r *http.Request, w http.ResponseWriter, maxBodyBytes int64
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = fallbackAuthBodyLimit
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	body, err := readRequestBodyCapped(w, r, maxBodyBytes)
 	// Close the prior body first: a decompressed stream carries the budget
 	// reservation in its Close (f52630ed), and replacing it with a
 	// NopCloser would leak the reservation for the request's lifetime.

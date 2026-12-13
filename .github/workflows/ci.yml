@@ -39,7 +39,12 @@ jobs:
         # THROUGH other packages' tests is attributed (without it, only each
         # package-under-test is instrumented — the phase-040 proxy/mcp
         # subpackage has no test files of its own and would profile at 0%).
-        run: go test ./... -race -coverpkg=./... -coverprofile=coverage.out -timeout 5m
+        # -count=1 bypasses the test-result cache: setup-go's GOCACHE
+        # restore can otherwise re-serve a stale PASS for code whose
+        # inputs changed outside the cache key (1fb208f4 — the CI twin
+        # of the mise quality-gate fix, upstream commit 76e955d, re-applied
+        # on this vehicle).
+        run: go test ./... -count=1 -race -coverpkg=./... -coverprofile=coverage.out -timeout 5m
 
       - name: Dead-code ratchet (NENYA-334)
         run: |
@@ -48,19 +53,22 @@ jobs:
           # (issue #150; floor ratchets down to 0 — raise, never lower).
           # Allowlisted: internal/testutil + internal/ssefixtures
           # (intentional test-only helpers/fixtures; deadcode analyzes
-          # main-reachability and cannot see test callers) and
-          # internal/mcp/oauth (b5288a01 PART 1 of 2: the OAuth
-          # primitives land before part 2 wires the flow onto the
-          # transports — RE-TIGHTEN this allowlist when part 2 merges).
+          # main-reachability and cannot see test callers) and the
+          # single tracked scaffolding file internal/mcp/oauth/rfc9728.go
+          # (RFC 9728 protected-resource discovery awaiting the 401+
+          # WWW-Authenticate upgrade tracked in discovery.go's doc —
+          # 409 RE-TIGHTENED the allowlist from the whole mcp/oauth
+          # package to this one file: any NEW dead symbol elsewhere in
+          # the package now fails CI).
           report=$(go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./...)
           echo "$report"
           findings=$(echo "$report" | grep -c 'unreachable func' || true)
-          allowlisted=$(echo "$report" | grep -c -E 'internal/(testutil|ssefixtures|mcp/oauth)/' || true)
+          allowlisted=$(echo "$report" | grep -c -E 'internal/(testutil|ssefixtures|mcp/oauth/rfc9728\.go)' || true)
           over=$((findings - allowlisted))
-          echo "unreachable: $findings total, $allowlisted allowlisted (internal/testutil + internal/ssefixtures + internal/mcp/oauth)"
+          echo "unreachable: $findings total, $allowlisted allowlisted (internal/testutil + internal/ssefixtures + internal/mcp/oauth/rfc9728.go)"
           if [ "$over" -gt 0 ]; then
             echo "::error::dead-code ratchet exceeded: $over non-allowlisted unreachable symbols (floor 0)"
-            echo "$report" | grep -v -E 'internal/(testutil|ssefixtures|mcp/oauth)/'
+            echo "$report" | grep -v -E 'internal/(testutil|ssefixtures|mcp/oauth/rfc9728\.go)'
             exit 1
           fi
           echo "within floor: all $findings symbols are allowlisted test-only helpers"

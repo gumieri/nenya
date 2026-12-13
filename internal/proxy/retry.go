@@ -193,9 +193,27 @@ type retryLoop struct {
 	// lastFailReason classifies the most recent target failure for the
 	// sticky_provider failover gate (NENYA-18); reset before each dispatch.
 	lastFailReason failReason
+	// chargedThisSweep records that at least one CHARGED-class failure
+	// (5xx / dispatch round-trip / stream-head transport / charged empty
+	// body — real provider faults) happened during this sweep
+	// (d130a9c1 / NENYA-433): stickyAllowsFailover's lenient case
+	// consults it so a mid-sweep charge passes the gate on real health
+	// state instead of the build-time Cooling snapshot. Guard skips and
+	// build errors never reach the provider and must NOT set it (the
+	// dispatch path discriminates via the action's UpstreamAttempted).
+	// Every charged Dispatch/Stream site co-sets it today, so at
+	// reachable points the gate currently simplifies to allowed — the
+	// flag's contract value is the charged-only invariant plus any
+	// FUTURE uncharged Dispatch/Stream site, which must keep the gate
+	// closed. Set beside each charged reason assignment; never reset —
+	// one retryLoop per request is one sweep.
+	chargedThisSweep bool
 	// keyBudgetCharged ensures the per-key daily token budget is charged
 	// once per request, not per failover attempt (NENYA-20).
 	keyBudgetCharged bool
+	// keyOutputCharged latches the per-identity OUTPUT daily charge the
+	// same way (issue 72939dae): one reservation per logical request.
+	keyOutputCharged bool
 	// providerBudgetSkipped records that at least one target was skipped
 	// because its provider's daily budget was exhausted, and upstreamReached
 	// records that at least one target actually attempted an upstream call
@@ -204,6 +222,12 @@ type retryLoop struct {
 	providerBudgetSkipped bool
 	upstreamReached       bool
 	rateLimitedPairs      map[string]bool
+	// failoverLedger records per-target sweep outcomes for the response
+	// attribution headers and the structured exhaustion error (88839603):
+	// X-Nenya-Attempted-Failovers / X-Nenya-Failover-Reason carry the
+	// dispatched-and-failed chain on every response, and the exhaustion
+	// error names targets_failed distinctly from targets_skipped.
+	failoverLedger []failoverEvent
 	// paramRejectRetried ensures the strip-and-retry safety net (NENYA-32)
 	// fires at most once per request.
 	paramRejectRetried bool
@@ -278,6 +302,101 @@ type actionOutcome struct {
 	status int
 }
 
+// failoverEvent is one sweep-outcome entry in the request's failover
+// attribution ledger (88839603): a target either FAILED (dispatched and
+// errored — Reason names the failure class) or was SKIPPED before any
+// dispatch (a guard denial — Reason is the guard's own skip spelling).
+type failoverEvent struct {
+	Target  string `json:"target"`
+	Reason  string `json:"reason"`
+	Skipped bool   `json:"-"`
+}
+
+// recordFailover appends one sweep-outcome entry (deduplicated per target —
+// a same-target retry must not multiply the attribution) and, for FAILED
+// entries, refreshes the response attribution headers: sweep order is the
+// header order and the latest failure is the failover reason. Skipped
+// targets never touched the wire, so they stay off the headers and surface
+// only in the structured exhaustion error.
+func (rl *retryLoop) recordFailover(target routing.UpstreamTarget, reason string, skipped bool) {
+	entry := failoverEvent{Target: target.Provider + "/" + target.Model, Reason: reason, Skipped: skipped}
+	for _, prev := range rl.failoverLedger {
+		if prev == entry {
+			return
+		}
+	}
+	rl.failoverLedger = append(rl.failoverLedger, entry)
+	if skipped {
+		return
+	}
+	attempted := make([]string, 0, len(rl.failoverLedger))
+	// 88839603 round-1 MINOR-2: the header dedupes per TARGET — a
+	// same-target retry that failed under a different class must not read
+	// "p1/test-model,p1/test-model". The ledger keeps both events (honest
+	// event semantics); the attribution channel lists each target once.
+	seenTargets := make(map[string]bool, len(rl.failoverLedger))
+	for _, e := range rl.failoverLedger {
+		if e.Skipped || seenTargets[e.Target] {
+			continue
+		}
+		seenTargets[e.Target] = true
+		attempted = append(attempted, e.Target)
+	}
+	rl.w.Header().Set("X-Nenya-Attempted-Failovers", strings.Join(attempted, ","))
+	rl.w.Header().Set("X-Nenya-Failover-Reason", reason)
+}
+
+// continueFailedReasons names actionContinue outcomes where the target WAS
+// dispatched and the exchange failed without a classifiable status — the
+// HTML-rejection shape: a real response arrived but is unusable output.
+// They file as FAILED entries under their own spelling rather than skipped
+// (the target touched the wire), without flipping UpstreamAttempted so the
+// sweep's charge semantics stay untouched — attribution only
+// (88839603 round-1 MAJOR-1; the spelling is deliberate per round-1 NIT-2:
+// "dispatch" would under-state an exchange that produced output).
+var continueFailedReasons = map[string]bool{"html_response": true}
+
+// recordContinueOutcome records the ledger entry for an outcome that
+// continues the sweep: a guard skip (never dispatched — its SkipReason is
+// the guard's own spelling), a dispatched-and-failed continue
+// (continueFailedReasons), or a transport-level dispatch failure (the
+// round-trip happened and died before any response). The two terminal
+// refusal renderings (dispatch_blocked/frame_blocked) surface their own
+// structured errors and never reach exhaustion, so they carry no entry.
+func (rl *retryLoop) recordContinueOutcome(target routing.UpstreamTarget, action upstreamAction) {
+	if action.UpstreamAttempted {
+		reason := "dispatch"
+		if action.SkipReason != "" {
+			reason = action.SkipReason
+		}
+		rl.recordFailover(target, reason, false)
+		return
+	}
+	if continueFailedReasons[action.SkipReason] {
+		rl.recordFailover(target, action.SkipReason, false)
+		return
+	}
+	switch action.SkipReason {
+	case "", "dispatch_blocked", "frame_blocked":
+		return
+	}
+	rl.recordFailover(target, action.SkipReason, true)
+}
+
+// failoverArrays splits the ledger for the structured exhaustion error:
+// FAILED entries (dispatched, errored) and SKIPPED entries (guard denials
+// that never touched the wire) name targets distinctly (88839603).
+func (rl *retryLoop) failoverArrays() (failed, skipped []failoverEvent) {
+	for _, e := range rl.failoverLedger {
+		if e.Skipped {
+			skipped = append(skipped, e)
+		} else {
+			failed = append(failed, e)
+		}
+	}
+	return failed, skipped
+}
+
 // handleActionResult dispatches on action.Kind and reports whether the
 // request is handled and, when not, whether the failure is retryable.
 func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
@@ -298,11 +417,16 @@ func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, ac
 	}
 	switch action.Kind {
 	case actionContinue:
+		rl.recordContinueOutcome(target, action)
 		return rl.handleResumeAction(action)
 	case actionError:
 		return rl.handleErrorActionOutcome(i, target, action)
 	case actionStream:
-		return rl.handleStreamAction(i, target, action)
+		out := rl.handleStreamAction(i, target, action)
+		if !out.handled && out.retryable {
+			rl.recordFailover(target, "stream", false)
+		}
+		return out
 	default:
 		return rl.handleNonStreamingActionOutcome(i, target, action)
 	}
@@ -314,8 +438,11 @@ func (rl *retryLoop) handleActionResult(i int, target routing.UpstreamTarget, ac
 func (rl *retryLoop) handleErrorActionOutcome(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
 	if action.Resp.StatusCode >= http.StatusInternalServerError {
 		rl.lastFailReason = failReason5xx
+		rl.chargedThisSweep = true // a provider-fault 5xx charges the breaker
+		rl.recordFailover(target, "5xx", false)
 	} else {
 		rl.lastFailReason = failReason4xx
+		rl.recordFailover(target, "4xx", false)
 	}
 	status := action.Resp.StatusCode
 	switch rl.handleActionError(i, target, action) {
@@ -345,6 +472,14 @@ func (rl *retryLoop) handleResumeAction(action upstreamAction) actionOutcome {
 		return actionOutcome{handled: true}
 	}
 	rl.lastFailReason = failReasonDispatch
+	if action.UpstreamAttempted {
+		// A real dispatch round-trip failed at the network layer and
+		// charged via recordNetworkError. Guard skips (rate_limit,
+		// budgets, max_cost, breaker-open) and build errors never reach
+		// the provider and record NO charge — they must not widen the
+		// charged-sweep gate (review round 1, finding 1).
+		rl.chargedThisSweep = true
+	}
 	if action.SkipReason == "provider_budget" {
 		rl.providerBudgetSkipped = true
 	}
@@ -392,13 +527,17 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 				"model", target.Model, "provider", target.Provider)
 			return actionOutcome{retryable: true}
 		}
-		// d266cf78 (follow-up issue): a charged empty stream keeps
-		// failReasonStream, whose lenient case gates on build-time
-		// target.Cooling — false for a target charged during THIS sweep — so
-		// lenient sticky blocks an empty-stream sweep despite a healthy
-		// sibling (the non-stream branch below was fixed to failReason5xx in
-		// b0e0151; this site is the remaining latent shape).
-		rl.lastFailReason = failReasonStream
+		// NENYA-411 (d266cf78): a CHARGED empty stream is the same
+		// provider-fault outcome as the non-streaming empty body
+		// (b0e0151) — map to failReason5xx, whose lenient case allows
+		// the failover unconditionally. failReasonStream's lenient case
+		// gates on build-time target.Cooling — false for a target
+		// charged during THIS sweep — so lenient sticky blocked an
+		// empty-stream sweep despite a healthy sibling (the pin's
+		// pre-fix wire: the exhausted 503, provider_error "All upstream
+		// targets exhausted").
+		rl.lastFailReason = failReason5xx
+		rl.chargedThisSweep = true // the charged empty stream is a provider fault (NENYA-411)
 		rl.ctxLogger.Warn("empty stream from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
 		return actionOutcome{retryable: true}
@@ -407,6 +546,7 @@ func (rl *retryLoop) handleStreamAction(i int, target routing.UpstreamTarget, ac
 		// Transport-level failure before any stream bytes: fail over; on the
 		// last target Exhausted() surfaces the error.
 		rl.lastFailReason = failReasonStream
+		rl.chargedThisSweep = true // the head site charges the breaker for a transport error
 		rl.lastStreamErr = result.Err
 		rl.ctxLogger.Warn("stream read error from upstream, trying next target",
 			"err", result.Err, "model", target.Model, "provider", target.Provider)
@@ -432,6 +572,11 @@ func observeCloakTokenInflation(gw *gateway.NenyaGateway, dp dispatchParams, age
 func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.UpstreamTarget, action upstreamAction) actionOutcome {
 	if action.Kind != actionResponse {
 		return actionOutcome{}
+	}
+	if action.Resp.StatusCode >= http.StatusInternalServerError {
+		rl.recordFailover(target, "5xx", false)
+	} else if action.Resp.StatusCode >= http.StatusBadRequest {
+		rl.recordFailover(target, "4xx", false)
 	}
 	egress := bufferedEgressOpts{
 		Canary:          rl.opts.Canary,
@@ -461,6 +606,7 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 		// sweep leaves it false) and the sweep stays blocked (observed:
 		// reason=6, sticky blocks, exhausted 503).
 		rl.lastFailReason = failReason5xx
+		rl.chargedThisSweep = true // a charged non-streaming empty body is a provider fault
 		rl.ctxLogger.Warn("empty non-streaming response from upstream, trying next target",
 			"model", target.Model, "provider", target.Provider)
 		return actionOutcome{retryable: true}
@@ -471,6 +617,11 @@ func (rl *retryLoop) handleNonStreamingActionOutcome(i int, target routing.Upstr
 // newRetryLoop creates a retryLoop with the given parameters.
 func newRetryLoop(p *Proxy, gw *gateway.NenyaGateway, w http.ResponseWriter, r *http.Request, opts forwardOptions) (*retryLoop, error) {
 	ctxLogger := gw.Logger.With("operation", "forward", "agent", opts.AgentName, "api_key", opts.KeyRef)
+
+	// Identity output ceiling (72939dae): clamp the dispatched output cap
+	// before the payload bytes are captured, so every attempt and
+	// continuation carries the clamped cap.
+	clampIdentityOutputCeiling(gw, opts.Payload, opts.APIKey)
 
 	originalPayload, err := json.Marshal(opts.Payload)
 	if err != nil {
@@ -938,6 +1089,129 @@ func reserveKeyBudget(gw *gateway.NenyaGateway, key *config.ApiKey, tokenCount i
 	return "", false
 }
 
+// reserveKeyOutputBudget charges the request's effective output against the
+// key's per-identity daily OUTPUT ceiling (issue 72939dae) beside
+// reserveKeyBudget's total-token charge. The reservation reflects the
+// ACTUAL output bound (round-1 MINOR-2): the ceiling when the clamp binds
+// (a usable client cap above it), the client cap when within it, and the
+// target's declared max when no cap is sent — the ceiling cannot bind what
+// it does not clamp, so an uncapped request reserves its declared bound
+// rather than silently shrinking to the ceiling. Non-refundable, charged
+// once per logical request (the caller latches). Denial reuses the closed
+// key_budget vocabulary; the Warn log distinguishes the output ceiling for
+// operators.
+func reserveKeyOutputBudget(gw *gateway.NenyaGateway, key *config.ApiKey, payload map[string]any, targets []routing.UpstreamTarget) (string, bool) {
+	if key == nil || key.MaxOutputTokensPerDay <= 0 {
+		return "", false
+	}
+	declared := 0
+	if len(targets) > 0 {
+		declared = targets[0].MaxOutput
+	}
+	reservation := util.EffectiveOutputTokens(payload, declared)
+	if ceiling := key.MaxOutputTokensPerRequest; ceiling > 0 && util.EffectiveOutputTokens(payload, 0) > ceiling {
+		// The clamp binds the wire (a usable client cap above the ceiling):
+		// the output bound becomes the ceiling itself. Without a usable
+		// client cap the bound stays the target's declared max — the
+		// ceiling cannot bind what it does not clamp (round-1 MINOR-2), so
+		// the reservation keeps the declared figure instead of silently
+		// shrinking to the ceiling.
+		reservation = ceiling
+	}
+	if reservation <= 0 {
+		return "", false
+	}
+	if !gw.KeyUsage.ChargeKeyOutputTokens(key.Name, key.MaxOutputTokensPerDay, reservation) {
+		if gw.Logger != nil {
+			gw.Logger.Warn("identity output budget exhausted",
+				"api_key", key.Name,
+				"daily_output_budget", key.MaxOutputTokensPerDay,
+				"reservation", reservation)
+		}
+		return "key_budget", true
+	}
+	return "", false
+}
+
+// clampIdentityOutputCeiling applies the key's per-identity per-request
+// output ceiling to the dispatched payload (issue 72939dae): a client cap
+// above the ceiling is clamped to it (smaller-cap-wins, NENYA-179) across
+// both cap spellings. A payload without a usable cap is left untouched —
+// the gateway never invents a cap the client did not send; the ceiling
+// still binds through the reservation and the daily output charge. Called
+// before the retry loop captures its payload bytes, so every attempt and
+// continuation dispatches the clamped cap.
+func clampIdentityOutputCeiling(gw *gateway.NenyaGateway, payload map[string]any, key *config.ApiKey) {
+	if key == nil || key.MaxOutputTokensPerRequest <= 0 || len(payload) == 0 {
+		return
+	}
+	// EffectiveOutputTokens resolves the usable cap across both spellings
+	// (NENYA-179) and returns the declared fallback (0 here) when the
+	// payload carries no usable cap.
+	clientCap := util.EffectiveOutputTokens(payload, 0)
+	if clientCap <= 0 || clientCap <= key.MaxOutputTokensPerRequest {
+		return
+	}
+	for _, param := range []string{"max_tokens", "max_completion_tokens"} {
+		if clampCapParam(gw, payload, param, clientCap, key) {
+			return
+		}
+	}
+}
+
+// clampCapParam clamps the one payload param that holds the usable client
+// cap — the ceiling only applies to the spelling that carried it — and logs
+// the clamp for operators. Returns whether it clamped. Duplicate spellings
+// need no second clamp here: the harness payload normalization (NENYA-186)
+// dedups them to the canonical max_tokens before dispatch (round-1 MINOR-3,
+// closed structurally — pinned by the both-spellings subtest observing no
+// newer spelling in the dispatched body).
+func clampCapParam(gw *gateway.NenyaGateway, payload map[string]any, param string, clientCap int, key *config.ApiKey) bool {
+	raw, ok := payload[param]
+	if !ok {
+		return false
+	}
+	if util.EffectiveOutputTokens(map[string]any{param: raw}, 0) != clientCap {
+		return false // not the spelling that held the usable cap
+	}
+	payload[param] = key.MaxOutputTokensPerRequest
+	if gw.Logger != nil {
+		gw.Logger.Info("identity output ceiling applied",
+			"api_key", key.Name,
+			"param", param,
+			"client_cap", clientCap,
+			"identity_ceiling", key.MaxOutputTokensPerRequest)
+	}
+	return true
+}
+
+// admitMCPIdentityCeilings applies the per-identity output ceilings on the
+// MCP dispatch branch (issue 72939dae, round-1 MAJOR-1): the MCP branch
+// returns before newRetryLoop, so the clamp runs here on the SHARED payload
+// map (the MCP loop re-marshals it per iteration, so the clamp propagates
+// to every turn) and the daily output reservation is charged here with the
+// same NENYA-188 denial shape the loop itself uses (always SSE, typed 429,
+// closed key_budget vocabulary). The clamp precedes the charge so the
+// reservation reads the clamped payload. Returns false when denied (the
+// response is already written).
+func admitMCPIdentityCeilings(gw *gateway.NenyaGateway, w http.ResponseWriter, req *chatRequest, key *config.ApiKey) bool {
+	clampIdentityOutputCeiling(gw, req.Payload, key)
+	if reason, denied := reserveKeyOutputBudget(gw, key, req.Payload, req.Targets); denied {
+		if gw.Metrics != nil {
+			gw.Metrics.IncAuthDenials(apiKeyName(key), reason)
+		}
+		if gw.Logger != nil {
+			gw.Logger.Warn("MCP request rejected: identity output budget exhausted",
+				"agent", req.AgentName,
+				"reason", reason,
+				"api_key", apiKeyName(key))
+		}
+		writeGatewayStreamError(w, http.StatusTooManyRequests, infra.ErrorTypeRateLimit, "Token budget exhausted ("+reason+")")
+		return false
+	}
+	return true
+}
+
 // enforceBudgets charges the per-key daily token budget once per logical
 // request, latching the charge so a failover sweep cannot reserve twice. It
 // returns denied=true with the reason ("key_budget"); the caller writes the
@@ -952,6 +1226,12 @@ func (rl *retryLoop) enforceBudgets() (bool, string) {
 	if !rl.keyBudgetCharged {
 		rl.keyBudgetCharged = true
 		if reason, denied := reserveKeyBudget(rl.gw, rl.opts.APIKey, rl.opts.TokenCount); denied {
+			return true, reason
+		}
+	}
+	if !rl.keyOutputCharged {
+		rl.keyOutputCharged = true
+		if reason, denied := reserveKeyOutputBudget(rl.gw, rl.opts.APIKey, rl.opts.Payload, rl.opts.Targets); denied {
 			return true, reason
 		}
 	}
@@ -989,7 +1269,11 @@ func (rl *retryLoop) stickyAllowsFailover(reason failReason, target routing.Upst
 			// may serve the same request, so the sticky gate allows it.
 			return true
 		case failReasonDispatch, failReasonStream:
-			return target.Cooling
+			// d130a9c1 (NENYA-433): a charge DURING this sweep is real
+			// provider-fault evidence — the build-time Cooling snapshot
+			// is stale for a mid-sweep charge, so the charged sweep
+			// passes the gate on real health state.
+			return target.Cooling || rl.chargedThisSweep
 		default:
 			return false
 		}
@@ -1256,9 +1540,11 @@ func (rl *retryLoop) Exhausted() {
 			"err", rl.lastStreamErr)
 	}
 	if rl.stream {
-		writeGatewayStreamError(rl.w, http.StatusServiceUnavailable, errType, message)
+		failed, skipped := rl.failoverArrays()
+		writeGatewayStreamErrorLedger(rl.w, http.StatusServiceUnavailable, errType, message, failed, skipped)
 	} else {
-		writeGatewayError(rl.w, http.StatusServiceUnavailable, errType, message)
+		failed, skipped := rl.failoverArrays()
+		writeGatewayErrorLedger(rl.w, http.StatusServiceUnavailable, errType, message, failed, skipped)
 	}
 }
 
@@ -1309,7 +1595,12 @@ func handleUpstreamResponse(ctxLogger *slog.Logger, resp *http.Response, cancel 
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		cancel()
-		return upstreamAction{Kind: actionContinue, Release: release}
+		// 88839603 round-1 MAJOR-1: the target WAS dispatched and the
+		// exchange failed (the output is unusable) — the ledger must not
+		// lose it. The reason files as a FAILED entry via
+		// continueFailedReasons; UpstreamAttempted stays false so the
+		// sweep's charge semantics are unchanged (attribution only).
+		return upstreamAction{Kind: actionContinue, SkipReason: "html_response", Release: release}
 	}
 	isSSE := strings.Contains(strings.ToLower(ct), "text/event-stream")
 	if isSSE {
@@ -1489,7 +1780,9 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 		// No dispatch happened: release the probe slot consumed by the guard
 		// so an abandoned half-open probe cannot wedge the circuit.
 		gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-		return upstreamAction{Kind: actionContinue, Release: release}
+		// 88839603 round-1 MAJOR-1: the build failure is a guard-class skip —
+		// the target never touched the wire, and the ledger must say so.
+		return upstreamAction{Kind: actionContinue, SkipReason: "build_error", Release: release}
 	}
 
 	logRequestIfDebug(r.Context(), ctxLogger, req, target.URL, verifiedBody)
@@ -1577,7 +1870,7 @@ func breakerGate(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, target routin
 		return nil
 	}
 	ctxLogger.Warn("target skipped: circuit breaker open")
-	return ptrAction(upstreamAction{Kind: actionContinue})
+	return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "breaker_open"})
 }
 
 // checkProviderBudget skips a target whose provider daily token budget is
@@ -1822,9 +2115,15 @@ func (p *Proxy) recordRetryable4xx(gw *gateway.NenyaGateway, ctxLogger *slog.Log
 	// An opaque body is a heuristic: count the request without contributing
 	// to the failure threshold, so a client provoking an ambiguous body
 	// cannot bench a healthy provider. Pattern and phrase matches are
-	// deliberate signals and record normally.
+	// deliberate signals and record normally. This is the one terminal
+	// write that bypasses the AgentState wrapper's NENYA-195 stand-down
+	// (a direct CB call), so the BYOK gate is applied here explicitly
+	// (5db600d1 / AUD-14): a caller-funded opaque 4xx writes no shared
+	// bookkeeping.
 	if reason == retryable4xxOpaque {
-		gw.AgentState.CB.RecordOpaqueFailure(target.CoolKey)
+		if !target.BYOK {
+			gw.AgentState.CB.RecordOpaqueFailure(target.CoolKey)
+		}
 	} else {
 		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, string(errorBody))
 	}

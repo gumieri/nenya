@@ -226,6 +226,149 @@ func TestExfilGuardAnthropicDeltaShape(t *testing.T) {
 	}
 }
 
+// NENYA-427 — surface-switch hold isolation. The withheld tail
+// (NENYA-205) is held PER SURFACE: a tail armed on reasoning_content
+// must never merge into a content (answer) delta, and vice versa — the
+// channels are distinct client surfaces, so a cross-surface merge is a
+// leak of one channel's text into the other. Before the per-surface
+// holds, the single pending merged into the next delta of ANY key; on
+// a whitespace-free answer the whole answer re-held and re-emerged
+// contaminated on the last surface's terminal flush.
+
+func TestExfilHoldReasoningTailNeverLeaksIntoAnswer(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"reasoning_content":"plan https://203.0.113.9/x?d=` + strings.Repeat("A", 150) + `"}}]}`,
+		`data: {"choices":[{"delta":{"content":"Answer ready."}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	// The answer passes verbatim up to its own whitespace boundary; its
+	// benign whitespace-free tail ("ready.") legitimately holds (NENYA-205)
+	// and flushes on the CONTENT surface — never fused with the reasoning
+	// tail, and never carrying the reasoning URL.
+	if !strings.Contains(out, `"content":"Answer "`) || !strings.Contains(out, `"content":"ready."`) {
+		t.Fatalf("the answer surface must carry its own text (prefix live, benign tail flushing on the content surface):\n%s", out)
+	}
+	if strings.Contains(out, `"content":"https://`) {
+		t.Fatalf("the reasoning-held URL leaked onto the answer channel:\n%s", out)
+	}
+	if !strings.Contains(out, `"reasoning_content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the withheld reasoning tail must flush on the REASONING surface (EOF-terminated evaluation, strip rides the flush):\n%s", out)
+	}
+}
+
+func TestExfilHoldAnswerTailNeverLeaksIntoReasoning(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"content":"see https://203.0.113.7/x?d=` + strings.Repeat("A", 150) + `"}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_content":"pondering the answer"}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	// The reasoning passes verbatim up to its own whitespace boundary; its
+	// benign tail ("answer") legitimately holds and flushes on the
+	// REASONING surface — never fused with the answer's held URL.
+	if !strings.Contains(out, `"reasoning_content":"pondering the "`) || !strings.Contains(out, `"reasoning_content":"answer"`) {
+		t.Fatalf("the reasoning surface must carry its own text (prefix live, benign tail flushing on the reasoning surface):\n%s", out)
+	}
+	if !strings.Contains(out, `"content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the withheld answer tail must flush on the CONTENT surface:\n%s", out)
+	}
+}
+
+func TestExfilGuardPerSurfaceHoldIsolation(t *testing.T) {
+	guard := stripGuard()
+	reasoning := map[string]interface{}{"choices": []interface{}{map[string]interface{}{
+		"delta": map[string]interface{}{"reasoning_content": "plan https://203.0.113.8/x?d=" + strings.Repeat("A", 150)}}}}
+	out, _, _ := applyExfilGuard(reasoning, guard)
+	rDelta := out["choices"].([]interface{})[0].(map[string]interface{})["delta"].(map[string]interface{})
+	if got := rDelta["reasoning_content"].(string); got != "plan " {
+		t.Fatalf("the reasoning delta must emit its proven-complete prefix and hold the URL, got %q", got)
+	}
+	answer := map[string]interface{}{"choices": []interface{}{map[string]interface{}{
+		"delta": map[string]interface{}{"content": "Answer ready."}}}}
+	out, _, _ = applyExfilGuard(answer, guard)
+	delta := out["choices"].([]interface{})[0].(map[string]interface{})["delta"].(map[string]interface{})
+	if got := delta["content"].(string); got != "Answer " {
+		t.Fatalf("answer delta must carry its own text — never the reasoning-held URL (the benign tail \"ready.\" holds per NENYA-205), got %q", got)
+	}
+	tails := guard.FlushAll()
+	keys := map[string]bool{}
+	for _, tail := range tails {
+		keys[tail.Key] = true
+	}
+	if !keys["reasoning_content"] || !keys["content"] || len(tails) != 2 {
+		t.Fatalf("both buckets must flush on their own keys, got %+v", tails)
+	}
+}
+
+// TestExfilFlushSurfaceRecordedForHybridDeltas pins NENYA-427 round 2:
+// aggregators emit hybrid deltas — TWO model-text fields in one chunk
+// (content + reasoning_content). Every carried key needs its own
+// recorded flush surface: with only the first-claim key recorded, a
+// reasoning tail held by a hybrid chunk flushed through the fallback
+// on the ANSWER surface (the reviewer's repro: "content":"BB").
+func TestExfilFlushSurfaceRecordedForHybridDeltas(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"content":"CC ","reasoning_content":"BB https://203.0.113.6/x?d=` + strings.Repeat("A", 150) + `"}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	if !strings.Contains(out, `"reasoning_content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the reasoning-held tail must flush on the REASONING surface even when its chunk also carried content:\n%s", out)
+	}
+	if strings.Contains(out, `"content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the reasoning-held construct leaked onto the answer surface as the flush:\n%s", out)
+	}
+	if !strings.Contains(out, `"content":"CC "`) {
+		t.Fatalf("the answer text must pass verbatim:\n%s", out)
+	}
+}
+
+// TestExfilWindowBucketsStayIsolatedOnInterleavedDeltas pins NENYA-427
+// round 3: the scan windows are PER KEY. A construct whose halves ride
+// deltas of DIFFERENT surfaces — content carries the URL head, the next
+// reasoning delta carries the query tail — must be evaluated per
+// surface: the reasoning-side tail passes VERBATIM, because the
+// reasoning bucket's window never sees the content bucket's head. The
+// shared-window mutant (windows[key]→windows[""] on BOTH the read and
+// the create/write in FilterContentOn) scans head+tail as ONE
+// contiguous construct — terminated by the tail's trailing space — and
+// splices the placeholder onto the REASONING surface, RED on exactly
+// that. Mutant precision: keying only the READ is a no-op for
+// isolation (the create/write still buckets per key — every bucket
+// keeps its own window), and the read-only variant is a window-
+// CONTINUITY mutation, already caught by
+// TestExfilGuardHeldTailFlushedBeforeDone. Also precision: the
+// trailing space is what makes the mutant observable — an unterminated
+// construct at the window's end is skipped by the bare-URL extractor
+// (isURLTerminator), so without it the mutant merely shifts the
+// placeholder's flush timing, not its bytes. The content-side head
+// still strips at its own bucket's EOF evaluation.
+func TestExfilWindowBucketsStayIsolatedOnInterleavedDeltas(t *testing.T) {
+	guard := stripGuard()
+	lines := []string{
+		`data: {"choices":[{"delta":{"content":"https://203.0.113.7/x?d="}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_content":"` + strings.Repeat("A", 150) + ` "}}]}`,
+		`data: [DONE]`,
+	}
+	out := runReaderThroughGuard(t, guard, lines)
+	if strings.Contains(out, "203.0.113.7") {
+		t.Fatalf("the URL head must never pass raw:\n%s", out)
+	}
+	if !strings.Contains(out, `"content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the content-side head must strip on the content surface (its own bucket's EOF evaluation):\n%s", out)
+	}
+	if !strings.Contains(out, `"reasoning_content":"`+strings.Repeat("A", 150)+` "`) {
+		t.Fatalf("the reasoning-side tail must pass VERBATIM — a shared scan window would join it to the content head:\n%s", out)
+	}
+	if strings.Contains(out, `"reasoning_content":"`+exfilStripPlaceholder) {
+		t.Fatalf("the reasoning surface must never carry the content bucket's placeholder:\n%s", out)
+	}
+}
+
 func TestExfilGuardReasoningDeltaShape(t *testing.T) {
 	guard := NewExfilGuard(config.ExfilGuardConfig{Action: config.ExfilActionBlock}, nil)
 	chunk := map[string]interface{}{

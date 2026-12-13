@@ -30,7 +30,10 @@ type Metrics struct {
 	// (nenya_model_label_violations_total).
 	labelViolations sync.Map
 
-	tokens    sync.Map
+	tokens sync.Map
+	// exchange counts exchanged-credential operations by operation and
+	// outcome (issue d2e00e40, review round 1 m5).
+	exchange  sync.Map
 	reqTotal  sync.Map
 	errTotal  sync.Map
 	httpTotal sync.Map
@@ -224,6 +227,10 @@ type Metrics struct {
 	// by reason (nenya_reload_rejected_total, NENYA-166).
 	reloadRejected sync.Map
 
+	// reloadSkipped counts configuration reloads skipped because the freshly
+	// loaded policy hashed identical to the serving one (8c5722d1 item 5).
+	reloadSkipped sync.Map
+
 	// byokRequests counts NARROWED BYOK requests by provider: recorded when
 	// the caller's credential is applied to a target list (pre-dispatch, once
 	// per distinct provider), so a later-skipped target still counts
@@ -249,7 +256,8 @@ type Metrics struct {
 	inflightReqs   sync.Map
 
 	// Stream interruption metrics
-	streamInterrupts sync.Map
+	streamInterrupts      sync.Map
+	toolAssemblyConflicts sync.Map
 
 	// MCP metrics
 	mcpToolCallsTotal       sync.Map
@@ -490,6 +498,22 @@ func (m *Metrics) RecordTokens(direction, model, agent, provider string, count i
 		"direction": direction, "model": m.ModelLabel(model), "agent": agent, "provider": provider,
 	})
 	e.value.Add(uint64(count))
+}
+
+// RecordExchange counts exchanged-credential operations (issue d2e00e40,
+// review round 1 m5): operation is closed {initial_exchange, refresh};
+// outcome is closed {success, refused_source, exchange_failed,
+// retryable_failure, request_scoped_drop}. Exchange faults are
+// identity-level and never touch provider health/cooldown/breaker state.
+// Metrics count ATTEMPTS, not effects (review round 2, MINOR-4): a
+// detached dropEntry/retryRefresh no-op still records the attempt's
+// outcome. Nil-safe.
+func (m *Metrics) RecordExchange(operation, outcome string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.exchange, map[string]string{"operation": operation, "outcome": outcome})
+	e.value.Add(1)
 }
 
 // ModelLabel maps a caller-controlled model string to a bounded label value
@@ -1094,7 +1118,7 @@ func (m *Metrics) RecordMCPServerStatus(server, status string) {
 		return
 	}
 	switch status {
-	case "ok", "discovering", "failed", "stale":
+	case "ok", "discovering", "failed", "stale", "needs_auth":
 	default:
 		status = "other"
 	}
@@ -1104,14 +1128,16 @@ func (m *Metrics) RecordMCPServerStatus(server, status string) {
 
 // RecordMCPToolSearch records one MCP relevance-based tool-selection outcome
 // (NENYA-162): "selected", "selected_full_catalog", or a refused
-// hallucinated call ("noninjected_call_refused"). Closed label set; anything else collapses to
+// hallucinated call ("noninjected_call_refused"), plus "selected_stable"
+// when the NENYA-396 TTL-preservation layer retained tools the fresh
+// selection alone would not have injected. Closed label set; anything else collapses to
 // "other". Nil-safe.
 func (m *Metrics) RecordMCPToolSearch(outcome string) {
 	if m == nil || outcome == "" {
 		return
 	}
 	switch outcome {
-	case "selected", "selected_full_catalog", "noninjected_call_refused":
+	case "selected", "selected_full_catalog", "noninjected_call_refused", "selected_stable":
 	default:
 		outcome = "other"
 	}
@@ -1132,6 +1158,20 @@ func (m *Metrics) RecordReloadRejected(reason string) {
 		reason = "other"
 	}
 	e := getOrCreateEntry(&m.reloadRejected, map[string]string{"reason": reason})
+	e.value.Add(1)
+}
+
+// RecordReloadSkipped records a configuration reload skipped because the
+// freshly loaded policy hashed identical to the serving gateway's (8c5722d1
+// item 5) — no rebuild, no swap. Nil-safe.
+func (m *Metrics) RecordReloadSkipped(reason string) {
+	if m == nil || reason == "" {
+		return
+	}
+	if reason != "unchanged" {
+		reason = "other"
+	}
+	e := getOrCreateEntry(&m.reloadSkipped, map[string]string{"reason": reason})
 	e.value.Add(1)
 }
 
@@ -1476,6 +1516,17 @@ func (m *Metrics) RecordStreamInterrupt(model, provider, reason string) {
 	e := getOrCreateEntry(&m.streamInterrupts, map[string]string{
 		"model": model, "provider": provider, "reason": reason,
 	})
+	e.value.Add(1)
+}
+
+// RecordToolAssemblyConflict counts detected tool-call gluing conflicts
+// (1864b13b, operator decision: fail-closed): a protocol-violating upstream
+// streamed distinct tool identities under one index.
+func (m *Metrics) RecordToolAssemblyConflict(site string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.toolAssemblyConflicts, map[string]string{"site": site})
 	e.value.Add(1)
 }
 
@@ -2416,6 +2467,8 @@ func (m *Metrics) writePipelineMetrics(w io.Writer) {
 		"MCP relevance-based tool-selection outcomes (NENYA-162).", &m.mcpToolSearch)
 	m.writeCounterMap(w, "nenya_reload_rejected_total",
 		"Configuration reloads refused before the swap, by reason (NENYA-166).", &m.reloadRejected)
+	m.writeCounterMap(w, "nenya_reload_skipped_total",
+		"Configuration reloads skipped as policy-identical to the serving gateway (8c5722d1).", &m.reloadSkipped)
 	m.writeCounterMap(w, "nenya_byok_requests_total",
 		"Narrowed BYOK requests by provider: counted when the caller's credential is applied to a target list (pre-dispatch, once per distinct provider), so a later-skipped target still counts (NENYA-195/208).", &m.byokRequests)
 	m.writeCounterMap(w, "nenya_auto_cache_breakpoints_total",
@@ -2452,6 +2505,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	m.writeBuildMetrics(w)
 	m.writeCounterMap(w, "nenya_tokens_estimated_total",
 		"Estimated token usage by direction, model, agent, and provider.", &m.tokens)
+	m.writeCounterMap(w, "nenya_exchange_total",
+		"Exchanged-credential operations by operation and outcome (issue d2e00e40).", &m.exchange)
 	m.writeCounterMap(w, "nenya_upstream_requests_total",
 		"Total upstream provider requests.", &m.reqTotal)
 	m.writeCounterMap(w, "nenya_upstream_errors_total",
@@ -2489,6 +2544,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Total upstream streams killed by idle timeout.", &m.streamStalled)
 	m.writeCounterMap(w, "nenya_stream_interrupts_total",
 		"Total upstream streams interrupted by timeout or network error.", &m.streamInterrupts)
+	m.writeCounterMap(w, "nenya_tool_assembly_conflicts_total",
+		"Total upstream tool-call gluing conflicts detected (distinct identities under one index).", &m.toolAssemblyConflicts)
 	m.writeCounterMap(w, "nenya_empty_stream_total",
 		"Total upstream streams that returned empty body.", &m.emptyStreams)
 	m.writeCounterMap(w, "nenya_stream_continuations_total",

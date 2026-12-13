@@ -93,6 +93,22 @@ func rolesRecognized(apiKey *config.ApiKey) bool {
 	return true
 }
 
+// HasAdminRole reports whether the key carries the admin role in any of
+// its role entries. The Authorize* entry points delegate their admin
+// bypass here so the bypass semantics stay defined in exactly one place
+// (74b28dbf residual cosmetics). Nil-safe: a nil key carries no roles.
+func HasAdminRole(apiKey *config.ApiKey) bool {
+	if apiKey == nil {
+		return false
+	}
+	for _, roleStr := range apiKey.Roles {
+		if Role(roleStr) == RoleAdmin {
+			return true
+		}
+	}
+	return false
+}
+
 // AuthorizeAgent checks if the key is allowed to access the given agent.
 // Admin keys have unrestricted access to all agents.
 // An empty AllowedAgents list grants access to all agents.
@@ -102,10 +118,8 @@ func AuthorizeAgent(apiKey *config.ApiKey, agentName string) bool {
 	if apiKey == nil || !rolesRecognized(apiKey) {
 		return false
 	}
-	for _, roleStr := range apiKey.Roles {
-		if Role(roleStr) == RoleAdmin {
-			return true
-		}
+	if HasAdminRole(apiKey) {
+		return true
 	}
 
 	if len(apiKey.AllowedAgents) == 0 {
@@ -167,10 +181,8 @@ func AuthorizeMCPTool(apiKey *config.ApiKey, serverName, toolName string) bool {
 	if apiKey == nil || !rolesRecognized(apiKey) {
 		return false
 	}
-	for _, roleStr := range apiKey.Roles {
-		if Role(roleStr) == RoleAdmin {
-			return true
-		}
+	if HasAdminRole(apiKey) {
+		return true
 	}
 	if len(apiKey.AllowedTools) == 0 {
 		return true
@@ -202,10 +214,8 @@ func MCPGrantTouchesServer(apiKey *config.ApiKey, serverName string) bool {
 	if apiKey == nil || !rolesRecognized(apiKey) {
 		return false
 	}
-	for _, roleStr := range apiKey.Roles {
-		if Role(roleStr) == RoleAdmin {
-			return true
-		}
+	if HasAdminRole(apiKey) {
+		return true
 	}
 	if len(apiKey.AllowedTools) == 0 {
 		return true
@@ -236,10 +246,8 @@ func AuthorizeEndpoint(apiKey *config.ApiKey, method, path string) bool {
 	if apiKey == nil || !rolesRecognized(apiKey) {
 		return false
 	}
-	for _, roleStr := range apiKey.Roles {
-		if Role(roleStr) == RoleAdmin {
-			return true
-		}
+	if HasAdminRole(apiKey) {
+		return true
 	}
 
 	if len(apiKey.AllowedEndpoints) > 0 {

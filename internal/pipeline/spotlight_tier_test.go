@@ -35,7 +35,7 @@ func newTierJudgeStub(t *testing.T, verdict string, status int) (*Judge, *atomic
 		Engine:   config.EngineConfig{Provider: "stub", Model: "judge", TimeoutSeconds: 2},
 	}}
 	judge, err := NewJudge(SpotlightTierContract(), engine, JudgeDeps{
-		ClientFor:    func(string) *http.Client { return server.Client() },
+		ClientFor:    func(string, string) *http.Client { return server.Client() },
 		InjectAPIKey: func(string, http.Header) error { return nil },
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:      infra.NewMetrics(),
