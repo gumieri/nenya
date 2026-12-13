@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/discovery"
+	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
 )
 
@@ -151,5 +153,99 @@ func TestHandleSystemOne_EnforcesTPMAtAdmission(t *testing.T) {
 	}
 	if upstreamHits.Load() != 1 {
 		t.Errorf("the TPM-rejected request must not reach upstream; got %d upstream hits, want 1", upstreamHits.Load())
+	}
+}
+
+// clientSpyTransport records which gateway client served a dispatch and
+// answers with a canned body — the fleet-vs-reasoning discriminator for
+// the passthrough client-resolution pins (b37877e5): client IDENTITY,
+// not timing.
+type clientSpyTransport struct {
+	hits *atomic.Int32
+	body string
+}
+
+func (s *clientSpyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.hits.Add(1)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(s.body)),
+		Request:    req,
+	}, nil
+}
+
+// installClientSpies replaces the gateway's fleet and reasoning clients
+// with recording spies (both fields are exported test seams) and asserts
+// the reasoning client exists by default.
+func installClientSpies(t *testing.T, gw *gateway.NenyaGateway, fleetBody, reasoningBody string) (*atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	if gw.ReasoningClient == nil {
+		t.Fatal("the reasoning client must be built by default (reasoning_header_wait_seconds defaults to 600s)")
+	}
+	fleetHits, reasoningHits := &atomic.Int32{}, &atomic.Int32{}
+	gw.Client = &http.Client{Transport: &clientSpyTransport{hits: fleetHits, body: fleetBody}}
+	gw.ReasoningClient = &http.Client{Transport: &clientSpyTransport{hits: reasoningHits, body: reasoningBody}}
+	return fleetHits, reasoningHits
+}
+
+// seedReasoningCatalog seeds the dynamic catalog with a model on the given
+// provider — driving BOTH provider resolution (routing.ResolveProviders is
+// catalog-first) and the reasoning cascade's first leg deterministically,
+// with no registry or model-ID dependence.
+func seedReasoningCatalog(gw *gateway.NenyaGateway, id, provider string, reasoning bool) {
+	meta := &discovery.ModelMetadata{}
+	if reasoning {
+		meta.SupportsReasoning = true
+	}
+	catalog := discovery.NewModelCatalog()
+	catalog.Add(discovery.DiscoveredModel{ID: id, Provider: provider, Metadata: meta})
+	gw.ModelCatalog = catalog
+}
+
+const embeddingsCannedBody = `{"object":"list","data":[{"embedding":[0.1,0.2,0.3]}],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}`
+
+// TestEmbeddingsReasoningModelRidesReasoningClient pins b37877e5's
+// embeddings site: a reasoning-class model dispatched through the
+// embeddings passthrough must ride the reasoning client's header-wait
+// headroom, not the fleet's 30s. Pre-fix the site resolved the client by
+// provider only and the fleet spy served (behavioral RED).
+func TestEmbeddingsReasoningModelRidesReasoningClient(t *testing.T) {
+	p := newChatProxy(t, "http://127.0.0.1:1")
+	gw := p.Gateway()
+	seedReasoningCatalog(gw, "test-reasoning-model", "test-provider", true)
+	fleetHits, reasoningHits := installClientSpies(t, gw, embeddingsCannedBody, embeddingsCannedBody)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"test-reasoning-model","input":"hello"}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	p.handleEmbeddings(gw, rec, req, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the reasoning client to serve the dispatch, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if reasoningHits.Load() != 1 || fleetHits.Load() != 0 {
+		t.Fatalf("a reasoning-class embeddings dispatch must ride the reasoning client (reasoning=%d fleet=%d)", reasoningHits.Load(), fleetHits.Load())
+	}
+}
+
+// TestEmbeddingsNonReasoningModelStaysOnFleetClient is the control: a
+// catalog-seeded model without the reasoning signal stays on the fleet
+// client. Passes pre-fix (coverage — disclosed).
+func TestEmbeddingsNonReasoningModelStaysOnFleetClient(t *testing.T) {
+	p := newChatProxy(t, "http://127.0.0.1:1")
+	gw := p.Gateway()
+	seedReasoningCatalog(gw, "test-plain-model", "test-provider", false)
+	fleetHits, reasoningHits := installClientSpies(t, gw, embeddingsCannedBody, embeddingsCannedBody)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"test-plain-model","input":"hello"}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	p.handleEmbeddings(gw, rec, req, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if fleetHits.Load() != 1 || reasoningHits.Load() != 0 {
+		t.Fatalf("a non-reasoning model must stay on the fleet client (fleet=%d reasoning=%d)", fleetHits.Load(), reasoningHits.Load())
 	}
 }

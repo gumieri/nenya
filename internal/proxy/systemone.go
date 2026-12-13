@@ -205,7 +205,10 @@ func (p *Proxy) forwardSystemOneRequest(o forwardOpts) {
 			return nil, buildErr
 		}
 		req.Header.Set("Content-Type", "application/json")
-		r, fetchErr := o.gw.ClientFor(o.providerName).Do(req)
+		// b37877e5: reasoning-class judgment models ride ClientForModel's
+		// header-wait headroom (Gateway Hardening II) — same cascade the
+		// chat dispatch and responses pipeline already serve.
+		r, fetchErr := o.gw.ClientForModel(o.providerName, o.modelName).Do(req)
 		if fetchErr != nil {
 			if r != nil {
 				_ = r.Body.Close()
