@@ -672,6 +672,19 @@ func TestRefusedThenSynthesizedCutChargesTheCut(t *testing.T) {
 	}
 	compoundInterruptCounted(t, gw, "truncated")
 
+	// The "empty" reason branch (2f1c80a3 round-1 NIT-1): a refused stream
+	// cut before any content (sawContent=false) counts under reason="empty"
+	// — charge unchanged, label follows the 352a3a99 narrow-content split.
+	gwE, targetE := newCompoundOutcomeGateway(t, 1)
+	emptyCut := terminalSignals{injectedErr: true, sawContent: false, upstreamErr: &upstreamErrorState{refused: true}}
+	if !p.sanitizedStreamFailure(gwE, targetE, time.Minute, emptyCut, nil) {
+		t.Fatal("a content-free refused cut still routes to the NENYA-27 contract")
+	}
+	compoundInterruptCounted(t, gwE, "empty")
+	if gwE.AgentState.CB.Allow(targetE.CoolKey) {
+		t.Fatal("a content-free refused cut charges (FailureThreshold=1)")
+	}
+
 	// Sparing boundary unchanged (NENYA-191): a COMPLETE refused exchange —
 	// the refusal frame, no synthesized terminal — still takes the served
 	// path and may record the success. The streak shows it: failure →
