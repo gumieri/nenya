@@ -170,3 +170,96 @@ jobs:
       - uses: zizmorcore/zizmor-action@v0.9.2
         with:
           version: 1.32.0
+
+  # Packaging gates for PRs touching the AUR packaging surface: shellcheck,
+  # namcap and the packaging check harness (snapshot mode) in the same
+  # digest-pinned Arch container the release publisher uses. GitHub paths
+  # filters are workflow-wide, so the change detection is done at the job
+  # level with plain git (no extra actions) to leave the other CI jobs
+  # unaffected; on push-to-main the job skips (the test job covers the Go
+  # gates).
+  aur-packaging:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install packaging tooling
+        run: |
+          pacman -Syu --noconfirm --needed git go shellcheck namcap curl tar zstd
+
+      - name: Create the non-root builder user
+        # makepkg refuses root; the checkout lands as the runner's UID, so
+        # the workspace must be handed to the builder before the gated
+        # steps run.
+        run: |
+          useradd -m -s /bin/bash builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Detect packaging changes
+        id: changes
+        env:
+          # Env indirection instead of template expansion (zizmor
+          # template-injection audit): branch names are attacker-influenced
+          # text on PRs from forks.
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if git diff --name-only "origin/$BASE_REF"...HEAD -- \
+              packaging/aur .goreleaser.yml \
+              .github/workflows/ci.yml .github/workflows/release.yml | grep -q .; then
+            echo "aur=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "aur=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Shellcheck the packaging scripts
+        if: steps.changes.outputs.aur == 'true'
+        run: |
+          runuser -u builder -- bash -s <<'LINT'
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          shellcheck packaging/aur/*.sh
+          LINT
+
+      - name: namcap the PKGBUILDs
+        # namcap exits 0 even on findings, so the error class is gated here
+        # (warnings are surfaced but do not fail the job).
+        if: steps.changes.outputs.aur == 'true'
+        run: |
+          runuser -u builder -- bash -s <<'NAMCAP'
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          log="$(mktemp)"
+          namcap packaging/aur/nenya/PKGBUILD packaging/aur/nenya-git/PKGBUILD | tee "$log"
+          if grep -qE " E: " "$log"; then
+            echo "::error::namcap reported errors"
+            exit 1
+          fi
+          NAMCAP
+
+      - name: Snapshot release + packaging check
+        # goreleaser version + tarball sha256 pinned; bump deliberately
+        # (tracks the v2 major goreleaser-action uses in release.yml).
+        if: steps.changes.outputs.aur == 'true'
+        env:
+          GORELEASER_VERSION: v2.20.6
+          GORELEASER_SHA256: 73322553fcadde34cb79b8f889d97f08065d9eb33d54aa99a14500fd3c3def02
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/goreleaser.tar.gz \
+            "https://github.com/goreleaser/goreleaser/releases/download/${GORELEASER_VERSION}/goreleaser_Linux_x86_64.tar.gz"
+          echo "${GORELEASER_SHA256}  /tmp/goreleaser.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/goreleaser.tar.gz -C /usr/local/bin goreleaser
+          runuser -u builder -- bash -s <<'SNAPSHOT'
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          goreleaser release --snapshot --clean --skip=publish,before,sign
+          packaging/aur/check.sh nenya
+          SNAPSHOT

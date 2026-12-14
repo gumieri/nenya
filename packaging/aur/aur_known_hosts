@@ -1,0 +1,16 @@
+# Pinned SSH host keys for aur.archlinux.org (ed25519 is the one used).
+#
+# Provenance: the ed25519 key below was verified three ways:
+#   1. its SHA256 fingerprint matches the official fingerprint published by
+#      Arch Linux (archlinux.org news "AUR Migration: New SSH HostKeys",
+#      2020-07-28, and the aur.archlinux.org footer, checked 2026-12-14):
+#      SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4
+#   2. the live server presented exactly this key (ssh-keyscan 2026-12-14)
+#   3. the base64 blob matches the key pinned by several independent
+#      third-party known_hosts files
+# If Arch Linux rotates the key (archlinux.org/news will announce it),
+# re-verify and update this file. Only port 22 is pinned: the documented
+# ssh-over-443 workaround ([aur.archlinux.org]:443) is not covered and
+# fails closed by design.
+
+aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN

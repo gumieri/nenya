@@ -1,7 +1,6 @@
 # Binaries
-nenya
-!cmd/nenya/
-nenya-*
+/nenya
+/nenya-*
 *.exe
 
 # Secrets and credentials

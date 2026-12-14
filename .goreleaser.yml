@@ -35,6 +35,7 @@ archives:
     files:
       - src: deploy/nenya.service
       - src: deploy/nenya.socket
+      - src: examples/example.config.json
 
   - id: darwin
     ids: [nenya-darwin]
@@ -42,6 +43,12 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ if .Arm }}v{{ .Arm }}{{ end }}"
     files:
       - src: deploy/nenya.plist
+
+source:
+  enabled: true
+  name_template: "{{ .ProjectName }}-{{ .Version }}"
+  format: tar.gz
+  prefix_template: "{{ .ProjectName }}-{{ .Version }}/"
 
 nfpms:
   - id: nenya
@@ -61,6 +68,12 @@ nfpms:
         type: config|noreplace
     dependencies:
       - systemd
+    # nfpm conflicts are format-generic: these names only exist on the AUR
+    # today, so the deb/rpm records are inert unless a deb/rpm package with
+    # one of these names ever ships (accepted knowingly, per review).
+    conflicts:
+      - nenya-bin
+      - nenya-git
     maintainer: Rafael Gumieri <rgumieri@gmail.com>
     description: |
       Nenya is a lightweight, highly secure AI API Gateway/Proxy written in Go.
@@ -79,20 +92,21 @@ aurs:
   - name: nenya-bin
     description: Nenya is a lightweight, highly secure AI API Gateway/Proxy written in Go. Transparent middleware between AI coding clients and upstream LLM providers.
     homepage: https://github.com/gumieri/nenya
-    license: Apache
+    license: Apache-2.0
     depends:
       - systemd
     provides:
       - nenya
     conflicts:
       - nenya
+      - nenya-git
     git_url: ssh://aur@aur.archlinux.org/nenya-bin.git
     private_key: "{{ .Env.AUR_KEY }}"
     package: |
       install -Dm755 "./nenya" "${pkgdir}/usr/bin/nenya"
-      install -Dm644 "./nenya.service" "${pkgdir}/usr/lib/systemd/system/nenya.service"
-      install -Dm644 "./nenya.socket" "${pkgdir}/usr/lib/systemd/system/nenya.socket"
-      install -Dm644 "./example.config.json" "${pkgdir}/etc/nenya/config.json.example"
+      install -Dm644 "./deploy/nenya.service" "${pkgdir}/usr/lib/systemd/system/nenya.service"
+      install -Dm644 "./deploy/nenya.socket" "${pkgdir}/usr/lib/systemd/system/nenya.socket"
+      install -Dm644 "./examples/example.config.json" "${pkgdir}/etc/nenya/config.json.example"
 
 changelog:
   sort: asc

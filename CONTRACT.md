@@ -21,11 +21,11 @@ weaken Nenya's zero-dependency guarantee.
 
 Every surface is tagged:
 
-| Tag | Meaning |
-|-----|---------|
-| **stable** | Implemented and guaranteed today. |
-| **target** | Normative in contract v1, to be implemented. Consumers may code against it; until it ships, feature-detect. |
-| **internal** | Explicitly **not** contract. May change at any time. |
+| Tag          | Meaning                                                                                                     |
+| ------------ | ----------------------------------------------------------------------------------------------------------- |
+| **stable**   | Implemented and guaranteed today.                                                                           |
+| **target**   | Normative in contract v1, to be implemented. Consumers may code against it; until it ships, feature-detect. |
+| **internal** | Explicitly **not** contract. May change at any time.                                                        |
 
 ---
 
@@ -99,13 +99,13 @@ the target surface in §4 adds inspection commands that exit immediately.
 
 ### 3.2 Flags
 
-| Flag | Type | Default | Contract meaning |
-|------|------|---------|------------------|
-| `-config <path>` | string | — | Single-file config mode. `<path>` MUST be a file, not a directory. |
-| `-config-dir <path>` | string | `/etc/nenya/` (effective) | Directory config mode (see §5). |
-| `-verbose` | bool | `false` | Debug-level logging. |
-| `-validate` | bool | `false` | Validate config + secrets, then exit. |
-| `-print-config-schema` | bool | `false` | Print the config JSON Schema to stdout, then exit. |
+| Flag                   | Type   | Default                   | Contract meaning                                                   |
+| ---------------------- | ------ | ------------------------- | ------------------------------------------------------------------ |
+| `-config <path>`       | string | —                         | Single-file config mode. `<path>` MUST be a file, not a directory. |
+| `-config-dir <path>`   | string | `/etc/nenya/` (effective) | Directory config mode (see §5).                                    |
+| `-verbose`             | bool   | `false`                   | Debug-level logging.                                               |
+| `-validate`            | bool   | `false`                   | Validate config + secrets, then exit.                              |
+| `-print-config-schema` | bool   | `false`                   | Print the config JSON Schema to stdout, then exit.                 |
 
 The literal flag default for `-config-dir` is empty; `/etc/nenya/` is the
 effective fallback when neither a directory nor a file is selected.
@@ -120,25 +120,25 @@ config.
 
 ### 3.3 Environment variables
 
-| Variable | Effect | Precedence |
-|----------|--------|------------|
-| `NENYA_CONFIG_FILE` | Single config file path | Overrides `-config`; forces file mode |
-| `NENYA_CONFIG_DIR` | Config root directory | Overrides `-config-dir` |
-| `NENYA_SECRETS_DIR` | Secrets directory | Overrides the default `/run/secrets/nenya`, but **not** `CREDENTIALS_DIRECTORY` |
-| `CREDENTIALS_DIRECTORY` | systemd credential dir | Highest-priority secrets source |
-| `CONFIG_DIR` | Config root used for prompt-file path validation | — |
-| `PORT` | Listening port | Replaces `server.listen_addr` with `:<PORT>`; a host in `server.listen_addr` is discarded unless `HOST` is also set |
-| `HOST` | Bind address | Only applied together with `PORT` |
+| Variable                | Effect                                           | Precedence                                                                                                          |
+| ----------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `NENYA_CONFIG_FILE`     | Single config file path                          | Overrides `-config`; forces file mode                                                                               |
+| `NENYA_CONFIG_DIR`      | Config root directory                            | Overrides `-config-dir`                                                                                             |
+| `NENYA_SECRETS_DIR`     | Secrets directory                                | Overrides the default `/run/secrets/nenya`, but **not** `CREDENTIALS_DIRECTORY`                                     |
+| `CREDENTIALS_DIRECTORY` | systemd credential dir                           | Highest-priority secrets source                                                                                     |
+| `CONFIG_DIR`            | Config root used for prompt-file path validation | —                                                                                                                   |
+| `PORT`                  | Listening port                                   | Replaces `server.listen_addr` with `:<PORT>`; a host in `server.listen_addr` is discarded unless `HOST` is also set |
+| `HOST`                  | Bind address                                     | Only applied together with `PORT`                                                                                   |
 
 `NENYA_CONFIG_FILE` wins over `NENYA_CONFIG_DIR` when both are set.
 
 ### 3.4 Exit codes
 
-| Code | Meaning |
-|------|---------|
-| `0` | Clean exit: validation passed, or the server shut down gracefully. |
-| `1` | Any failure: config/secrets load error, validation failure, listener error, server error, or a timed-out drain/shutdown. |
-| `2` | Command-line usage error: unknown flag or malformed value. `-h`/`-help` prints usage and exits `0`. |
+| Code | Meaning                                                                                                                  |
+| ---- | ------------------------------------------------------------------------------------------------------------------------ |
+| `0`  | Clean exit: validation passed, or the server shut down gracefully.                                                       |
+| `1`  | Any failure: config/secrets load error, validation failure, listener error, server error, or a timed-out drain/shutdown. |
+| `2`  | Command-line usage error: unknown flag or malformed value. `-h`/`-help` prints usage and exits `0`.                      |
 
 Machine-readable output (JSON from `-print-config-schema`, and all §4 commands)
 is written to **stdout**. Diagnostics and errors are written to **stderr**.
@@ -205,12 +205,12 @@ enforces that it parses (no unknown fields) and loads.
 Prints a service unit to stdout so consumers never parse unit files out of a
 release archive.
 
-| Flag | Default | Meaning |
-|------|---------|---------|
-| `--init` | `systemd` | `systemd` or `launchd` |
-| `--exec-path` | `/usr/bin/nenya` | Absolute path to the installed binary |
-| `--config-dir` | `/etc/nenya` | Config root the unit should pass to the binary |
-| `--secrets-file` | `/etc/nenya/secrets.json` | Credential source wired into the unit |
+| Flag             | Default                   | Meaning                                        |
+| ---------------- | ------------------------- | ---------------------------------------------- |
+| `--init`         | `systemd`                 | `systemd` or `launchd`                         |
+| `--exec-path`    | `/usr/bin/nenya`          | Absolute path to the installed binary          |
+| `--config-dir`   | `/etc/nenya`              | Config root the unit should pass to the binary |
+| `--secrets-file` | `/etc/nenya/secrets.json` | Credential source wired into the unit          |
 
 The emitted unit MUST be valid for the requested init system and MUST reference
 the supplied paths. With the default flags the output is byte-identical to the
@@ -260,6 +260,7 @@ keys are preserved on disk and ignored at load, because lenient decoding
 always wins.
 
 Examples:
+
 ```
 nenya config set server.listen_addr '":9090"'
 nenya config set discovery.auto_agents true
@@ -269,10 +270,10 @@ nenya config set discovery.auto_agents true
 
 The secrets single writer.
 
-| Form | Effect |
-|------|--------|
-| `nenya secret set --provider <name> <api-key>` | Sets `provider_keys[name]` |
-| `nenya secret set --client-token [<token>]` | Sets (or generates) `client_token` |
+| Form                                           | Effect                             |
+| ---------------------------------------------- | ---------------------------------- |
+| `nenya secret set --provider <name> <api-key>` | Sets `provider_keys[name]`         |
+| `nenya secret set --client-token [<token>]`    | Sets (or generates) `client_token` |
 
 Files are created with mode `0600` (the parent directory is created `0755`);
 existing unrelated keys are preserved. As with `config set`, the atomic rename
@@ -314,10 +315,10 @@ generates one, so the result is always a valid secrets document (§6.2).
 The secrets single reader, so consumers resolve the effective secrets through
 Nenya instead of reimplementing the §6.1 search order or the §6.2 merge.
 
-| Form | Effect |
-|------|--------|
-| `nenya secret get --client-token` | Prints the effective `client_token` |
-| `nenya secret get --provider <name>` | Prints `provider_keys[name]` |
+| Form                                 | Effect                              |
+| ------------------------------------ | ----------------------------------- |
+| `nenya secret get --client-token`    | Prints the effective `client_token` |
+| `nenya secret get --provider <name>` | Prints `provider_keys[name]`        |
 
 Exactly one selector is required. The command resolves the same sources and
 precedence the server uses; `--config-dir`/`--config` select the config root
@@ -334,11 +335,11 @@ The redaction-audit chain verifier (NENYA-362). Walks a
 `governance.redaction_audit` JSONL file and reports whether its hash
 chain is intact.
 
-| Exit | Meaning |
-|------|---------|
-| `0` | Chain intact (a torn crash tail is reported, not fatal) |
-| `1` | Chain broken — the first bad line and reason are printed |
-| `2` | Usage error |
+| Exit | Meaning                                                  |
+| ---- | -------------------------------------------------------- |
+| `0`  | Chain intact (a torn crash tail is reported, not fatal)  |
+| `1`  | Chain broken — the first bad line and reason are printed |
+| `2`  | Usage error                                              |
 
 `--json` emits `{"ok":bool,"entries":n,"first_bad":n,"reason":"…","torn_tail":bool,"file_error":bool}`
 with the failure fields omitted when zero/empty. Verification detects
@@ -406,11 +407,11 @@ consulted.
 
 ### 5.4 File modes (conventional)
 
-| Path | Mode |
-|------|------|
+| Path             | Mode   |
+| ---------------- | ------ |
 | config directory | `0755` |
-| config files | `0644` |
-| secrets files | `0600` |
+| config files     | `0644` |
+| secrets files    | `0600` |
 
 These are install-time conventions; **the loader does not set or enforce them**.
 `nenya config set` (§4.6) preserves the mode of the file it rewrites. The secrets
@@ -425,13 +426,13 @@ the installing tool (and `nenya secret set`, §4.7).
 
 ### 6.1 Sources (first match wins)
 
-| Priority | Source |
-|----------|--------|
-| 1 | `$CREDENTIALS_DIRECTORY/secrets` (single file) |
-| 2 | `$CREDENTIALS_DIRECTORY/secrets.d/*.json` (merged by name) |
-| 3 | `$NENYA_SECRETS_DIR/*.json` or, when that is unset, `/run/secrets/nenya/*.json` (merged by name) |
-| 4 | `/run/secrets/nenya/*.json` (source 3's default; not searched again when `NENYA_SECRETS_DIR` is set) |
-| 5 | `<config-root>/secrets.json` (single file, directory mode only) |
+| Priority | Source                                                                                               |
+| -------- | ---------------------------------------------------------------------------------------------------- |
+| 1        | `$CREDENTIALS_DIRECTORY/secrets` (single file)                                                       |
+| 2        | `$CREDENTIALS_DIRECTORY/secrets.d/*.json` (merged by name)                                           |
+| 3        | `$NENYA_SECRETS_DIR/*.json` or, when that is unset, `/run/secrets/nenya/*.json` (merged by name)     |
+| 4        | `/run/secrets/nenya/*.json` (source 3's default; not searched again when `NENYA_SECRETS_DIR` is set) |
+| 5        | `<config-root>/secrets.json` (single file, directory mode only)                                      |
 
 Sources 3 and 4 are the same probe: `NENYA_SECRETS_DIR` replaces the
 `/run/secrets/nenya` default rather than adding a second directory.
@@ -448,7 +449,7 @@ A missing candidate falls through to the next source. A read error on the
 single `$CREDENTIALS_DIRECTORY/secrets` file is also treated as absent; a
 stat/read failure on a directory source (including a permission error) is
 **fatal**. A stat/read failure on the source-5 single file (other than
-not-exist) is likewise **fatal**; a *directory* at the source-5 path is skipped
+not-exist) is likewise **fatal**; a _directory_ at the source-5 path is skipped
 as not-a-file (source 5 is a single file). Once a source is selected, a parse or
 validation failure is fatal — Nenya does not fall through to the next source.
 
@@ -456,9 +457,9 @@ validation failure is fatal — Nenya does not fall through to the next source.
 
 ```jsonc
 {
-  "client_token": "nk-…",              // required, used for /v1/* bearer auth
+  "client_token": "nk-…", // required, used for /v1/* bearer auth
   "provider_keys": { "gemini": "AIza…" },
-  "api_keys": { /* per-key RBAC, see docs/SECRETS_FORMAT.md */ }
+  "api_keys": {/* per-key RBAC, see docs/SECRETS_FORMAT.md */},
 }
 ```
 
@@ -494,34 +495,38 @@ contract.
 
 ### 7.1 Archives
 
-| Artifact | Platform |
-|----------|----------|
-| `nenya_<version>_linux_{amd64,arm64}.tar.gz` | Linux |
-| `nenya_<version>_darwin_{amd64,arm64}.tar.gz` | macOS |
+| Artifact                                      | Platform |
+| --------------------------------------------- | -------- |
+| `nenya_<version>_linux_{amd64,arm64}.tar.gz`  | Linux    |
+| `nenya_<version>_darwin_{amd64,arm64}.tar.gz` | macOS    |
 
 Archive members, as stored in the tarball:
 
-| Member | Present on |
-|--------|-----------|
-| `nenya` | all |
-| `deploy/nenya.service`, `deploy/nenya.socket` | linux |
-| `deploy/nenya.plist` | darwin |
+| Member                                        | Present on |
+| --------------------------------------------- | ---------- |
+| `nenya`                                       | all        |
+| `deploy/nenya.service`, `deploy/nenya.socket` | linux      |
+| `deploy/nenya.plist`                          | darwin     |
+| `examples/example.config.json`                | linux      |
 
 Consumers **MUST** extract the `nenya` member by exact name. Unit files are
 present under `deploy/`, but consumers **MUST NOT** depend on parsing them out
 of the archive (their location may change); use `nenya service-unit` (§4.5).
-No config example is shipped in the archives — use `nenya example-config`
-(§4.4).
+The linux archive additionally ships `examples/example.config.json`, which the
+`nenya-bin` AUR package installs to `/etc/nenya/config.json.example`; it is a
+packaging input, not a consumer surface — interactive consumers use
+`nenya example-config` (§4.4).
 
 ### 7.2 Integrity
 
-| Artifact | Meaning |
-|----------|---------|
-| `checksums.txt` | SHA-256 of every release artifact |
+| Artifact                      | Meaning                                       |
+| ----------------------------- | --------------------------------------------- |
+| `checksums.txt`               | SHA-256 of every release artifact             |
 | `checksums.txt.sigstore.json` | cosign `sign-blob` bundle for `checksums.txt` |
-| `*.spdx.json` | SPDX SBOMs (release + per-container-arch) |
+| `*.spdx.json`                 | SPDX SBOMs (release + per-container-arch)     |
 
 A consumer that downloads and installs a Nenya binary **MUST**:
+
 1. download `checksums.txt` and its sigstore bundle,
 2. verify the bundle against the expected release identity, and
 3. verify the archive's SHA-256 against `checksums.txt`
@@ -537,13 +542,13 @@ fail closed instead.
 
 ### 7.3 Packages and images
 
-| Channel | Identifier |
-|---------|------------|
-| Debian/Ubuntu | `nenya_<version>_linux_{amd64,arm64}.deb` |
-| Fedora/RHEL | `nenya_<version>_linux_{amd64,arm64}.rpm` |
-| Arch | `nenya_<version>_linux_{amd64,arm64}.pkg.tar.zst`, AUR `nenya-bin` |
-| Nix | `gumieri/nur-packages` → `nenya` |
-| Container | `ghcr.io/gumieri/nenya:<version>` and `:latest` |
+| Channel       | Identifier                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------- |
+| Debian/Ubuntu | `nenya_<version>_linux_{amd64,arm64}.deb`                                                |
+| Fedora/RHEL   | `nenya_<version>_linux_{amd64,arm64}.rpm`                                                |
+| Arch          | `nenya_<version>_linux_{amd64,arm64}.pkg.tar.zst`, AUR `nenya`, `nenya-git`, `nenya-bin` |
+| Nix           | `gumieri/nur-packages` → `nenya`                                                         |
+| Container     | `ghcr.io/gumieri/nenya:<version>` and `:latest`                                          |
 
 Package install paths (`/usr/bin/nenya`, unit drop-in locations) are documented
 by each packaging script and are **not** part of this filesystem contract.
@@ -554,27 +559,29 @@ by each packaging script and are **not** part of this filesystem contract.
 
 ### 8.1 Unit names
 
-| Init system | Unit |
-|-------------|------|
-| systemd | `nenya.service` (socket unit: `nenya.socket`) |
-| launchd | file `nenya.plist`, `Label` `com.gumieri.nenya` |
+| Init system | Unit                                            |
+| ----------- | ----------------------------------------------- |
+| systemd     | `nenya.service` (socket unit: `nenya.socket`)   |
+| launchd     | file `nenya.plist`, `Label` `com.gumieri.nenya` |
 
 ### 8.2 Credential wiring
 
 The shipped systemd unit loads secrets via:
+
 ```ini
 LoadCredential=secrets:/etc/nenya/secrets.json
 ```
+
 Consumers using a different config root **MUST** regenerate the unit with
 `nenya service-unit --secrets-file …` rather than editing the shipped file
 blindly.
 
 ### 8.3 Signals
 
-| Signal | Behavior |
-|--------|----------|
-| `SIGHUP` | Reload config + secrets, re-discover models. On validation failure: log and **keep serving the old config**. If the interceptor chain cannot be rebuilt, the process exits `1` (fail-closed). |
-| `SIGTERM`, `SIGINT` | Graceful shutdown: HTTP drain (up to 30s, new requests get `503`), then bounded teardown. Exit `0` on clean drain, `1` on timeout. |
+| Signal              | Behavior                                                                                                                                                                                      |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SIGHUP`            | Reload config + secrets, re-discover models. On validation failure: log and **keep serving the old config**. If the interceptor chain cannot be rebuilt, the process exits `1` (fail-closed). |
+| `SIGTERM`, `SIGINT` | Graceful shutdown: HTTP drain (up to 30s, new requests get `503`), then bounded teardown. Exit `0` on clean drain, `1` on timeout.                                                            |
 
 Drain semantics (NENYA-181, audited against upstream immediate-close
 variants): the drain window rejects NEW work promptly (`503` + `Retry-After`
@@ -598,8 +605,8 @@ Default listen address `127.0.0.1:8080` (override via `server.listen_addr`,
 
 ### 9.1 Unauthenticated
 
-| Path | Purpose |
-|------|---------|
+| Path           | Purpose                                                                    |
+| -------------- | -------------------------------------------------------------------------- |
 | `GET /healthz` | Health probe. **Consumers MUST poll `/healthz`** (not `/health`), no auth. |
 
 ### 9.2 Authenticated
@@ -728,7 +735,7 @@ rather than a path.
 {
   "contract_version": 1,
   "version": { "version": "…", "commit": "…", "build_time": "…" },
-  "paths": { /* same as A.2 */ },
+  "paths": {/* same as A.2 */},
   "secrets": {
     "active_source": "/run/secrets/nenya",
     "searched": [
@@ -738,13 +745,18 @@ rather than a path.
       "<config-root>/secrets.json"
     ]
   },
-  "config": { /* effective merged config, per -print-config-schema */ },
+  "config": {/* effective merged config, per -print-config-schema */},
   "providers": {
     "configured": ["gemini", "deepseek"],
-    "catalog": [ /* {provider, model, context_window, max_output} */ ]
+    "catalog": [/* {provider, model, context_window, max_output} */]
   },
   "diagnostics": [
-    { "level": "warn", "code": "unknown_field", "message": "…", "source": "config.d/20-agents.json" }
+    {
+      "level": "warn",
+      "code": "unknown_field",
+      "message": "…",
+      "source": "config.d/20-agents.json"
+    }
   ]
 }
 ```
@@ -766,22 +778,22 @@ so the document is safe to share (NENYA-183).
 
 ## Appendix B — status matrix
 
-| Surface | Status |
-|---------|--------|
-| `-config`, `-config-dir`, `-verbose`, `-validate`, `-print-config-schema` | stable |
-| Environment variables (§3.3) | stable |
-| Directory/file mode precedence (§5.1) | stable (base + drop-in layering) |
-| Secrets source order (§6.1) | stable |
-| Release archive members (§7.1) | stable |
-| Checksums + cosign bundle (§7.2) | stable |
-| Signals + reload semantics (§8.3) | stable |
-| `/healthz`, auth rules (§9) | stable |
-| `version --json` / `--version` (§4.1) | stable |
-| `paths --json` (§4.2) | stable |
-| `describe --json` (§4.3) | stable |
-| `example-config` (§4.4) | stable |
-| `service-unit` (§4.5) | stable |
-| `config set` (§4.6) | stable |
-| `secret set` (§4.7) | stable |
-| `secret get` (§4.8) | stable |
-| `--contract-version` (§2) | **target** |
+| Surface                                                                   | Status                           |
+| ------------------------------------------------------------------------- | -------------------------------- |
+| `-config`, `-config-dir`, `-verbose`, `-validate`, `-print-config-schema` | stable                           |
+| Environment variables (§3.3)                                              | stable                           |
+| Directory/file mode precedence (§5.1)                                     | stable (base + drop-in layering) |
+| Secrets source order (§6.1)                                               | stable                           |
+| Release archive members (§7.1)                                            | stable                           |
+| Checksums + cosign bundle (§7.2)                                          | stable                           |
+| Signals + reload semantics (§8.3)                                         | stable                           |
+| `/healthz`, auth rules (§9)                                               | stable                           |
+| `version --json` / `--version` (§4.1)                                     | stable                           |
+| `paths --json` (§4.2)                                                     | stable                           |
+| `describe --json` (§4.3)                                                  | stable                           |
+| `example-config` (§4.4)                                                   | stable                           |
+| `service-unit` (§4.5)                                                     | stable                           |
+| `config set` (§4.6)                                                       | stable                           |
+| `secret set` (§4.7)                                                       | stable                           |
+| `secret get` (§4.8)                                                       | stable                           |
+| `--contract-version` (§2)                                                 | **target**                       |
