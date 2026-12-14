@@ -66,10 +66,36 @@ podman run --rm -v "$PWD":/pkg:ro docker.io/library/archlinux:latest \
 
 The committed `sha256sums=('SKIP')` placeholder in `nenya/` is intentional:
 no valid checksum exists before the first release that ships a source
-archive. The publisher (added with the release-workflow wiring) rewrites the
-`nenya/` package's `pkgver`, `sha256sums`, `_commit` and `_buildtime`,
-regenerates `.SRCINFO`, verifies with this harness, refuses to publish while
-any checksum is still `SKIP`, and pushes to the AUR over SSH. `nenya-git/`
+archive. The publisher (`packaging/aur/publish.sh`, exposed as
+`mise run aur:publish`) verifies the release archive against `checksums.txt`
+(fail closed on a mismatch), rewrites the `nenya/` package's `pkgver`,
+`sha256sums`, `_commit` and `_buildtime` on a temp copy, regenerates
+`.SRCINFO` there, refuses to publish while any checksum is still `SKIP`, and
+— on a real run — installs the validated rewrite into the packaging tree
+(the operator commits it; `git checkout packaging/aur/<pkg>` reverts) and
+pushes to the AUR over SSH. `--dry-run` stops before the install: nothing is
+pushed and the packaging tree is untouched. `nenya-git/`
 is not covered by that flow: as a VCS package it carries permanent `SKIP`
 checksums (standard convention) and has no publisher step — its committed
 PKGBUILD is the published artifact.
+
+## Operator flow
+
+1. Tag the release; CI publishes it (goreleaser). `nenya/` can only be
+   published once the release carries `nenya-<version>.tar.gz` and
+   `checksums.txt`.
+2. Verify the packages build: `mise run aur:check`.
+3. **Always dry-run first**:
+   `mise run aur:publish -- --dry-run` reports the exact bump
+   (pkgver/pkgrel/checksums) and the prepared commits with no side effects.
+4. Publish: `mise run aur:publish` — needs `AUR_KEY` in the environment or a
+   loaded ssh agent; the aur.archlinux.org host key is pinned in
+   `packaging/aur/aur_known_hosts`.
+
+The publisher verifies the release archive against `checksums.txt` (fail
+closed on a mismatch) and applies the pkgrel rule: same version and same
+checksums on the AUR → skip (idempotent); same version with different
+checksums (re-tag) → `pkgrel+1`; new version → `pkgrel=1`.
+
+`packaging/aur/test-publish.sh` runs the publisher against an offline
+fixture (bare repos + a fake release) and pins all of these behaviors.

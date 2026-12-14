@@ -2,10 +2,9 @@
 #
 # AUR source package. Builds from the goreleaser-published source archive
 # (a checksummed release asset covered by checksums.txt). The publisher
-# (packaging/aur/publish.sh, added in a later phase, wired into the release
-# workflow) owns pkgver, sha256sums, _commit and _buildtime; the committed
-# values are placeholders until the first publish. Verification harness:
-# packaging/aur/check.sh.
+# (packaging/aur/publish.sh, exposed as `mise run aur:publish`) owns pkgver,
+# sha256sums, _commit and _buildtime; the committed values are placeholders
+# until the first publish. Verification harness: packaging/aur/check.sh.
 
 pkgname=nenya
 pkgver=0.22.0
