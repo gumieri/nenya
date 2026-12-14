@@ -152,11 +152,15 @@ type Metrics struct {
 	// ecosystem — NENYA-366.
 	packageAdvisoryEvents sync.Map
 	// exfilEvents counts canary tripwire detections by egress channel.
-	exfilEvents   sync.Map
-	panics        atomic.Uint64
-	windowApplied sync.Map
-	interceptions sync.Map
-	tokensSaved   sync.Map
+	exfilEvents sync.Map
+	// canaryAcknowledgments counts model-output acknowledgment cues
+	// (vocabulary mention without the full token) by egress channel —
+	// the heuristic noise signal for marker-wording tuning (NENYA-453).
+	canaryAcknowledgments sync.Map
+	panics                atomic.Uint64
+	windowApplied         sync.Map
+	interceptions         sync.Map
+	tokensSaved           sync.Map
 	// decisions counts System One decision requests by model and provider.
 	decisions sync.Map
 
@@ -791,6 +795,19 @@ func (m *Metrics) writeExfilEvents(w io.Writer) {
 		"Canary tripwire detections by egress channel.", &m.exfilEvents)
 }
 
+// writeCanaryAcknowledgments emits the acknowledgment noise counter.
+func (m *Metrics) writeCanaryAcknowledgments(w io.Writer) {
+	m.writeCounterMap(w, "nenya_canary_acknowledgments_total",
+		"Model-output acknowledgment cues (canary-vocabulary mention without the full token) while the canary is armed, by egress channel. Heuristic noise signal for marker-wording tuning - informational only, never an action (NENYA-453).", &m.canaryAcknowledgments)
+}
+
+// writeCanaryCounters emits the canary tripwire counter pair: detections
+// (the sensitivity signal) and acknowledgments (the noise signal).
+func (m *Metrics) writeCanaryCounters(w io.Writer) {
+	m.writeExfilEvents(w)
+	m.writeCanaryAcknowledgments(w)
+}
+
 // RecordExfilEvent records a canary tripwire detection on the given
 // egress channel (stream, tool_args, buffered). Nil-safe.
 func (m *Metrics) RecordExfilEvent(channel string) {
@@ -798,6 +815,19 @@ func (m *Metrics) RecordExfilEvent(channel string) {
 		return
 	}
 	e := getOrCreateEntry(&m.exfilEvents, map[string]string{"channel": channel})
+	e.value.Add(1)
+}
+
+// RecordCanaryAcknowledgment records one model-output acknowledgment
+// cue (canary-vocabulary mention without the full token) on the given
+// egress channel. Callers latch per request; the counter is a heuristic
+// noise signal for marker-wording tuning — informational only, never an
+// action (NENYA-453). Nil-safe.
+func (m *Metrics) RecordCanaryAcknowledgment(channel string) {
+	if m == nil || channel == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.canaryAcknowledgments, map[string]string{"channel": channel})
 	e.value.Add(1)
 }
 
@@ -2524,7 +2554,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	m.writeToolEgress(w)
 	m.writeInvisibleText(w)
 	m.writePrivacyWaveCounters(w)
-	m.writeExfilEvents(w)
+	m.writeCanaryCounters(w)
 	m.writePipelineMetrics(w)
 	m.writeCounterMap(w, "nenya_ratelimit_rejected_total",
 		"Total requests rejected by rate limiter.", &m.rlRejected)

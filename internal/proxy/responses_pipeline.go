@@ -443,10 +443,17 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 		return false, false, body
 	}
 	hit := false
+	ack := false
 	if isJSON {
-		hit = inspectCanaryTexts(parsed, canary).hit
+		hits := inspectCanaryTexts(parsed, canary)
+		hit, ack = hits.hit, hits.ack
 	} else {
-		hit = pipeline.CanaryTripped(canary.Token, string(body))
+		bodyStr := string(body)
+		hit = pipeline.CanaryTripped(canary.Token, bodyStr)
+		ack = pipeline.CanaryAcknowledgmentCue(bodyStr, canary.Token)
+	}
+	if ack {
+		gw.Metrics.RecordCanaryAcknowledgment("buffered")
 	}
 	if !hit {
 		return false, false, body

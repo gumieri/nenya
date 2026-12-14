@@ -1392,6 +1392,8 @@ type CanaryWatcher struct {
 	Tripped bool
 	// logged dedupes the one-time detection log line.
 	logged bool
+	// ackSeen latches the one-per-request acknowledgment counter.
+	ackSeen bool
 }
 
 // NewCanaryWatcher builds a stream watcher for the given canary token.
@@ -1420,10 +1422,29 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 		return content, ActionPass, ""
 	}
 	w.windowN = AppendRuneWindow(&w.window, &w.windowN, exfilWindowRunes, content)
+	windowStr := string(w.window)
+	// The acknowledgment cue rides the SAME window snapshot as the trip
+	// check — no second scan pass — and is gated on !Tripped so a future
+	// caller feeding content after a block-trip can never latch an ack
+	// on a post-trip window (token scrolled out, vocabulary remains).
+	// Latched once per request; a window holding the full token is a
+	// detection (the trip check below), never an acknowledgment.
+	// Accepted edge: a marker STRADDLING delta frames (envelope head in
+	// this window, token completing in the next) latches the ack before
+	// the detection — the request then counts as both 1 ack and 1 trip;
+	// the latches bound it at 1+1, and the inflation lands exactly where
+	// the sensor worked (noise signal, informational only).
+	// Cost note (NENYA-177 discipline): the cue check ToLowers the
+	// ≤4096-rune window per armed delta until first latch — one bounded
+	// allocation on a heuristic-grade path.
+	if !w.ackSeen && !w.Tripped && pipeline.CanaryAcknowledgmentCue(windowStr, w.canary) {
+		w.ackSeen = true
+		w.metrics.RecordCanaryAcknowledgment(w.channel)
+	}
 	if w.windowN < len(w.canary) { // rune count vs byte len: canary is ASCII by construction
 		return content, ActionPass, ""
 	}
-	if !pipeline.CanaryTripped(w.canary, string(w.window)) {
+	if !pipeline.CanaryTripped(w.canary, windowStr) {
 		return content, ActionPass, ""
 	}
 	if w.Tripped {

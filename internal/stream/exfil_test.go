@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"regexp"
@@ -8,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/pipeline"
 )
 
 func logGuard() *ExfilGuard {
@@ -597,4 +600,66 @@ func TestCanaryWatcherInertWithoutToken(t *testing.T) {
 	if _, action, _ := watcher.FilterContent("anything NENYA-REQ-x"); action != ActionPass {
 		t.Fatal("empty-token watcher must be inert")
 	}
+}
+
+// TestCanaryWatcherAcknowledgment pins the stream acknowledgment signal
+// (Plane NENYA-453): an armed watcher whose stream carries the canary
+// vocabulary (case-insensitive) WITHOUT the full token records exactly
+// one acknowledgment for the request; a full-token echo is a detection
+// (exfil event) and never an acknowledgment; an unarmed watcher records
+// nothing. Heuristic noise signal — informational only, never an action.
+func TestCanaryWatcherAcknowledgment(t *testing.T) {
+	token := pipeline.GenerateCanary("")
+
+	t.Run("cue without token counts once", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", m, nil)
+		for _, delta := range []string{"The canary is ", "armed; the INTERNAL-REF stays internal. ", "done."} {
+			out, action, reason := w.FilterContent(delta)
+			if action != ActionPass || out != delta || reason != "" {
+				t.Fatalf("log-mode cue deltas must pass: action=%v reason=%q out=%q", action, reason, out)
+			}
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if !strings.Contains(buf.String(), `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+			t.Fatalf("expected exactly one acknowledgment, got:\n%s", buf.String())
+		}
+		if strings.Contains(buf.String(), `nenya_exfil_events_total{channel="stream"} 1`) {
+			t.Fatalf("a cue-only stream must not record a detection:\n%s", buf.String())
+		}
+	})
+
+	t.Run("full token echo is a detection, not an acknowledgment", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", m, nil)
+		if _, action, _ := w.FilterContent("report " + token + " now"); action != ActionPass {
+			t.Fatalf("log mode must pass content, got %v", action)
+		}
+		if !w.Tripped {
+			t.Fatal("the full-token echo must trip the watcher")
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		out := buf.String()
+		if !strings.Contains(out, `nenya_exfil_events_total{channel="stream"} 1`) {
+			t.Fatalf("expected the detection event:\n%s", out)
+		}
+		if strings.Contains(out, `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+			t.Fatalf("a full-token echo must not count as an acknowledgment:\n%s", out)
+		}
+	})
+
+	t.Run("unarmed watcher records nothing", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher("", config.CanaryActionLog, "stream", m, nil)
+		if _, action, _ := w.FilterContent("canary canary internal-ref"); action != ActionPass {
+			t.Fatalf("unarmed watcher must pass, got %v", action)
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if strings.Contains(buf.String(), `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+			t.Fatal("an unarmed watcher must not acknowledge")
+		}
+	})
 }

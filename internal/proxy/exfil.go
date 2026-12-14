@@ -44,6 +44,10 @@ func exfilGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuar
 // canaryScanHits aggregates a buffered canary scan.
 type canaryScanHits struct {
 	hit bool
+	// ack reports that a surface carried an acknowledgment cue (the
+	// canary vocabulary without the full token) — the heuristic noise
+	// signal (NENYA-453); the caller records it once per request.
+	ack bool
 }
 
 // pseudonymRestoreGuardFor builds the TEXT-path egress guard for a request
@@ -82,6 +86,11 @@ func inspectCanaryTexts(responseMap map[string]interface{}, canary pipeline.Cana
 	hits := canaryScanHits{}
 	rewrite := func(surface string) string {
 		if !pipeline.CanaryTripped(canary.Token, surface) {
+			// The acknowledgment cue rides the SAME surface pass as the
+			// trip check — no second scan.
+			if pipeline.CanaryAcknowledgmentCue(surface, canary.Token) {
+				hits.ack = true
+			}
 			return surface
 		}
 		hits.hit = true

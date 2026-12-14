@@ -200,29 +200,37 @@ func InjectCanary(cfg *config.CanaryConfig, logger *slog.Logger, payload map[str
 
 // ScanArgs scans marshaled tool-call arguments for the canary. It
 // returns whether the canary was seen, whether the arguments were
-// unscannable (marshal failure), and whether the call must be refused
-// (block action only; unscannable arguments fail closed in block mode).
+// unscannable (marshal failure), whether the arguments carry an
+// acknowledgment cue (the heuristic noise signal — vocabulary mention
+// without the full token; classified from the SAME serialized snapshot),
+// and whether the call must be refused (block action only; unscannable
+// arguments fail closed in block mode).
 //
 // Read-only invariant (NENYA-164): the scan marshals the arguments to a
 // private buffer and never mutates them — a canary hit refuses the CALL,
 // it never rewrites the argument stream. There is no partial-JSON
 // re-emission path to get wrong because no rewrite exists.
-func (r CanarResult) ScanArgs(args interface{}) (tripped, unscannable, refuse bool) {
+func (r CanarResult) ScanArgs(args interface{}) (tripped, unscannable, acknowledged, refuse bool) {
 	if r.Token == "" {
-		return false, false, false
+		return false, false, false, false
 	}
 	encoded, err := json.Marshal(args)
 	if err != nil {
 		if r.Action == config.CanaryActionBlock {
 			// Unscannable arguments fail closed in block mode.
-			return false, true, true
+			return false, true, false, true
 		}
-		return false, false, false
+		return false, false, false, false
 	}
 	if CanaryTripped(r.Token, string(encoded)) {
-		return true, false, r.Action == config.CanaryActionBlock
+		return true, false, false, r.Action == config.CanaryActionBlock
 	}
-	return false, false, false
+	// The acknowledgment cue rides the SAME serialized snapshot as the
+	// trip check — no second scan pass over the arguments.
+	if CanaryAcknowledgmentCue(string(encoded), r.Token) {
+		return false, false, true, false
+	}
+	return false, false, false, false
 }
 
 // CanaryTripped reports whether the canary token appears in content —
@@ -230,4 +238,29 @@ func (r CanarResult) ScanArgs(args interface{}) (tripped, unscannable, refuse bo
 // concatenation of adjacent chunks (the stream watcher keeps a window).
 func CanaryTripped(canary, content string) bool {
 	return canary != "" && strings.Contains(content, canary)
+}
+
+// canaryAckCueHead derives the envelope-head cue from the SINGLE-SOURCED
+// constant (config.CanaryEnvelopePrefix — the same spelling the renderer,
+// validator, census matcher and harness matcher consume): trimming the
+// envelope brackets/whitespace leaves the bare head word, so the cue can
+// never desync into a fourth literal spelling of it (NENYA-453 review).
+var canaryAckCueHead = strings.ToLower(strings.Trim(config.CanaryEnvelopePrefix, "[] "))
+
+// CanaryAcknowledgmentCue reports whether content carries an
+// acknowledgment cue — a case-insensitive mention of the canary
+// vocabulary ("canary" or the envelope head word) — WITHOUT the exact
+// token. A surface holding the token (or the rendered marker) is a
+// detection, not an acknowledgment, and an unarmed canary (empty token)
+// never acknowledges. Heuristic noise signal for marker-wording tuning:
+// informational only, never an action (Plane NENYA-453).
+func CanaryAcknowledgmentCue(content, canary string) bool {
+	if canary == "" || content == "" {
+		return false
+	}
+	if CanaryTripped(canary, content) {
+		return false
+	}
+	lower := strings.ToLower(content)
+	return strings.Contains(lower, "canary") || strings.Contains(lower, canaryAckCueHead)
 }

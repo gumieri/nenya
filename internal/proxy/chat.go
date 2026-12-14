@@ -1697,6 +1697,9 @@ func (p *Proxy) bufferedCanaryScan(gw *gateway.NenyaGateway, w http.ResponseWrit
 		return false, false
 	}
 	hits := inspectCanaryTexts(responseMap, canary)
+	if hits.ack {
+		gw.Metrics.RecordCanaryAcknowledgment("buffered")
+	}
 	if !hits.hit {
 		return false, false
 	}

@@ -511,3 +511,34 @@ func TestRecordMCPServerStatusNeedsAuth(t *testing.T) {
 		t.Fatalf("needs_auth must not collapse to other, got %d", other)
 	}
 }
+
+// TestRecordCanaryAcknowledgment pins the acknowledgment noise counter
+// (Plane NENYA-453): nil-safe receiver, per-channel counters over the
+// closed channel set (stream|buffered|tool_args), an empty channel
+// ignored, and the Prometheus line rendered with the counter value. The
+// counter is a heuristic noise signal for marker-wording tuning —
+// informational only, never an action.
+func TestRecordCanaryAcknowledgment(t *testing.T) {
+	var nilMetrics *Metrics
+	nilMetrics.RecordCanaryAcknowledgment("stream") // must not panic
+
+	m := NewMetrics()
+	m.RecordCanaryAcknowledgment("stream")
+	m.RecordCanaryAcknowledgment("stream")
+	m.RecordCanaryAcknowledgment("tool_args")
+	m.RecordCanaryAcknowledgment("buffered")
+	m.RecordCanaryAcknowledgment("") // ignored
+
+	var buf bytes.Buffer
+	m.WritePrometheus(&buf)
+	out := buf.String()
+	for _, want := range []string{
+		`nenya_canary_acknowledgments_total{channel="stream"} 2`,
+		`nenya_canary_acknowledgments_total{channel="tool_args"} 1`,
+		`nenya_canary_acknowledgments_total{channel="buffered"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("prometheus output missing %q", want)
+		}
+	}
+}
