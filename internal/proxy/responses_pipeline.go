@@ -75,8 +75,15 @@ func injectResponsesCanary(gw *gateway.NenyaGateway, body []byte) (pipeline.Cana
 		gw.Logger.Warn("canary enabled but the responses body is not a JSON object; tripwire disarmed for this request")
 		return pipeline.CanarResult{}, body, false
 	}
-	canary := pipeline.GenerateCanary()
-	marker := pipeline.CanaryMarker(canary)
+	canary := pipeline.GenerateCanary(cfg.EffectivePrefix())
+	marker, markerErr := pipeline.RenderCanaryMarker(cfg, canary)
+	if markerErr != nil {
+		// Unreachable for validated configs (load/reload rejects a
+		// malformed template): disarm honestly rather than inject a
+		// marker the derived matchers would not recognize.
+		gw.Logger.Warn("canary enabled but the configured marker template is invalid; tripwire disarmed for this request", "err", markerErr)
+		return pipeline.CanarResult{}, body, false
+	}
 	merged, ok := mergeInstructionsMarker(fields, marker)
 	if !ok {
 		// A non-string instructions field is provider-defined structure;
@@ -94,7 +101,7 @@ func injectResponsesCanary(gw *gateway.NenyaGateway, body []byte) (pipeline.Cana
 	if action == "" {
 		action = config.CanaryActionBlock
 	}
-	return pipeline.CanarResult{Token: canary, Action: action}, encoded, true
+	return pipeline.CanarResult{Token: canary, Marker: marker, Action: action}, encoded, true
 }
 
 // mergeInstructionsMarker merges the canary marker into the instructions
@@ -108,7 +115,11 @@ func mergeInstructionsMarker(fields map[string]json.RawMessage, marker string) (
 		if err := json.Unmarshal(raw, &existing); err != nil {
 			return nil, false
 		}
-		merged, err := json.Marshal(existing + "\n" + marker)
+		// The rendered marker carries its own leading newline, so the
+		// merge must not add a second separator: trailing newlines in
+		// the instructions are trimmed (a blank line between the
+		// instructions and the envelope would ship to the provider).
+		merged, err := json.Marshal(strings.TrimRight(existing, "\n") + marker)
 		if err != nil {
 			return nil, false
 		}
@@ -432,17 +443,26 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 		return false, false, body
 	}
 	hit := false
+	ack := false
+	matchKind := ""
 	if isJSON {
-		hit = inspectCanaryTexts(parsed, canary.Token).hit
+		hits := inspectCanaryTexts(parsed, canary)
+		hit, ack, matchKind = hits.hit, hits.ack, hits.matchKind
 	} else {
-		hit = pipeline.CanaryTripped(canary.Token, string(body))
+		// ONE classification pass over the body (NENYA-177): the cue
+		// leg is computed only on a miss inside CanaryClassify, so a
+		// tripped body never pays the vocabulary scan.
+		hit, matchKind, ack = pipeline.CanaryClassify(canary.Token, string(body))
+	}
+	if ack {
+		gw.Metrics.RecordCanaryAcknowledgment("buffered")
 	}
 	if !hit {
 		return false, false, body
 	}
 	gw.Metrics.RecordExfilEvent("buffered")
 	logger.Warn("canary detected in buffered responses output",
-		"channel", "buffered", "action", canary.Action)
+		"channel", "buffered", "action", canary.Action, "match", matchKind)
 	if canary.Action == config.CanaryActionBlock {
 		writeStructuredError(w, http.StatusForbidden, infra.ErrorKindExfilDetected,
 			"response blocked: canary token detected in output")
@@ -452,5 +472,11 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 		// inspectCanaryTexts already stripped the occurrences in place.
 		return false, true, body
 	}
-	return false, true, []byte(strings.ReplaceAll(string(body), canary.Token, ""))
+	// Exact-only scrub in log mode (block mode above discards the
+	// response): a normalized (laced) echo cannot be scrubbed and
+	// survives in log-mode output — documented limitation. Report
+	// rewrote only when the replacement actually changed the body, so
+	// a normalized-only hit is not served under a false rewrite flag.
+	scrubbed := strings.ReplaceAll(string(body), canary.Token, "")
+	return false, scrubbed != string(body), []byte(scrubbed)
 }

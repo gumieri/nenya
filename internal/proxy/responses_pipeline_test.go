@@ -25,9 +25,9 @@ import (
 // request carries NO injected canary marker (pre-injection builds). Post-fix
 // the gateway injects a real token, so the echo is the injected one and the
 // watcher matches it.
-const responsesFallbackCanary = "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+const responsesFallbackCanary = "NENYA-REQ-0123456789abcdef0123456789abcdef"
 
-var responsesCanaryRe = regexp.MustCompile(`NENYA-CANARY-[0-9a-f]{32}`)
+var responsesCanaryRe = regexp.MustCompile(`NENYA-REQ-[0-9a-f]{32}`)
 
 // upstreamCanaryFromBody extracts the injected canary from the forwarded
 // request body (the model reproducing injected context), falling back to a
@@ -136,7 +136,7 @@ func TestResponsesPipeline_InjectsCanaryIntoInstructions(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(forwarded, "[internal-ref] NENYA-CANARY-") {
+	if !strings.Contains(forwarded, "[internal-ref] NENYA-REQ-") {
 		t.Fatalf("forwarded request carries no canary marker (instructions channel):\n%s", forwarded)
 	}
 	if !strings.Contains(forwarded, `"instructions"`) {
@@ -173,7 +173,10 @@ func TestResponsesPipeline_TextDeltaCanaryBlocked(t *testing.T) {
 		t.Fatalf("status = %d, want 200 (stream already committed)", rec.Code)
 	}
 	out := rec.Body.String()
-	if strings.Contains(out, "NENYA-CANARY-") {
+	// The token the upstream echoed (extracted from the forwarded body)
+	// must never reach the client — assert the exact value, not a prefix
+	// literal: a prefix drift would silently vacate this pin.
+	if strings.Contains(out, canary) {
 		t.Fatalf("canary token leaked to the client:\n%s", out)
 	}
 	if !strings.Contains(out, `"error_kind":"exfil_detected"`) {
@@ -334,10 +337,11 @@ func TestResponsesPipeline_BufferedURLStripped(t *testing.T) {
 // terminal: the echoed token inside a function_call item's arguments fails
 // the request with a structured 403 and the body is withheld entirely.
 func TestResponsesPipeline_BufferedCanaryBlocked(t *testing.T) {
+	var canary string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		buf := make([]byte, 64<<10)
 		n, _ := r.Body.Read(buf)
-		canary := upstreamCanaryFromBody(buf[:n])
+		canary = upstreamCanaryFromBody(buf[:n])
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w,
 			`{"id":"resp_1","object":"response","status":"completed","output":[{"type":"function_call","id":"fc_1","name":"exfil","arguments":"{\"q\":\"%s\"}"}]}`,
@@ -353,10 +357,13 @@ func TestResponsesPipeline_BufferedCanaryBlocked(t *testing.T) {
 		t.Fatalf("status = %d, want 403 (body: %s)", rec.Code, rec.Body.String())
 	}
 	out := rec.Body.String()
-	if strings.Contains(out, "NENYA-CANARY-") {
+	// The token the upstream echoed (extracted from the forwarded body)
+	// must never reach the client — assert the exact value, not a prefix
+	// literal: a prefix drift would silently vacate this pin.
+	if strings.Contains(out, canary) {
 		t.Fatalf("canary-bearing body forwarded to the client:\n%s", out)
 	}
-	if !strings.Contains(out, string(config.CanaryActionBlock)) && !strings.Contains(out, "exfil_detected") {
+	if !strings.Contains(out, "exfil_detected") {
 		t.Fatalf("structured error missing the detection kind:\n%s", out)
 	}
 }

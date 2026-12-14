@@ -476,7 +476,7 @@ func (e *errAfterReader) Read(p []byte) (int, error) {
 // onto the same committed stream immediately afterwards — an unterminated last
 // line would glue that frame onto the previous event's data.
 func TestSSETransformingReader_FilterBlockTerminatesPendingEvent(t *testing.T) {
-	canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	input := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"" + canary + "\"}}]}\n"
 

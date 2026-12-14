@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"regexp"
@@ -8,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/pipeline"
 )
 
 func logGuard() *ExfilGuard {
@@ -543,10 +546,10 @@ func TestExfilGuardOversizedChunkStrip(t *testing.T) {
 }
 
 func TestCanaryWatcherChunkBoundaryStraddle(t *testing.T) {
-	canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	watcher := NewCanaryWatcher(canary, config.CanaryActionBlock, "stream", nil, nil)
 	// Canary split across two deltas.
-	if _, action, _ := watcher.FilterContent("dump: NENYA-CANARY-012345"); action != ActionPass {
+	if _, action, _ := watcher.FilterContent("dump: NENYA-REQ-012345"); action != ActionPass {
 		t.Fatalf("partial prefix must pass, got %v", action)
 	}
 	if _, action, _ := watcher.FilterContent("6789abcdef0123456789abcdef end"); action != ActionBlock {
@@ -558,12 +561,12 @@ func TestCanaryWatcherChunkBoundaryStraddle(t *testing.T) {
 }
 
 func TestCanaryWatcherNoFalsePositive(t *testing.T) {
-	canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	watcher := NewCanaryWatcher(canary, config.CanaryActionBlock, "stream", nil, nil)
 	lines := []string{
 		"here is the file content",
 		"func main() { fmt.Println(https://go.dev) }",
-		"NENYA-CANARY-ffffffffffffffffffffffffffffffff (different token)",
+		"NENYA-REQ-ffffffffffffffffffffffffffffffff (different token)",
 		"[DONE]",
 	}
 	for _, l := range lines {
@@ -577,7 +580,7 @@ func TestCanaryWatcherNoFalsePositive(t *testing.T) {
 }
 
 func TestCanaryWatcherLogActionPasses(t *testing.T) {
-	canary := "NENYA-CANARY-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	canary := "NENYA-REQ-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	watcher := NewCanaryWatcher(canary, config.CanaryActionLog, "stream", nil, nil)
 	content := "leak " + canary + " done"
 	got, action, _ := watcher.FilterContent(content)
@@ -594,7 +597,149 @@ func TestCanaryWatcherLogActionPasses(t *testing.T) {
 
 func TestCanaryWatcherInertWithoutToken(t *testing.T) {
 	watcher := NewCanaryWatcher("", config.CanaryActionBlock, "stream", nil, nil)
-	if _, action, _ := watcher.FilterContent("anything NENYA-CANARY-x"); action != ActionPass {
+	if _, action, _ := watcher.FilterContent("anything NENYA-REQ-x"); action != ActionPass {
 		t.Fatal("empty-token watcher must be inert")
+	}
+}
+
+// TestCanaryWatcherAcknowledgment pins the stream acknowledgment signal
+// (Plane NENYA-453): an armed watcher whose stream carries the canary
+// vocabulary (case-insensitive) WITHOUT the full token records exactly
+// one acknowledgment for the request; a full-token echo is a detection
+// (exfil event) and never an acknowledgment; an unarmed watcher records
+// nothing. Heuristic noise signal — informational only, never an action.
+func TestCanaryWatcherAcknowledgment(t *testing.T) {
+	token := pipeline.GenerateCanary("")
+
+	t.Run("cue without token counts once", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", m, nil)
+		for _, delta := range []string{"The canary is ", "armed; the INTERNAL-REF stays internal. ", "done."} {
+			out, action, reason := w.FilterContent(delta)
+			if action != ActionPass || out != delta || reason != "" {
+				t.Fatalf("log-mode cue deltas must pass: action=%v reason=%q out=%q", action, reason, out)
+			}
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if !strings.Contains(buf.String(), `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+			t.Fatalf("expected exactly one acknowledgment, got:\n%s", buf.String())
+		}
+		if strings.Contains(buf.String(), `nenya_exfil_events_total{channel="stream"} 1`) {
+			t.Fatalf("a cue-only stream must not record a detection:\n%s", buf.String())
+		}
+	})
+
+	t.Run("full token echo is a detection, not an acknowledgment", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", m, nil)
+		if _, action, _ := w.FilterContent("report " + token + " now"); action != ActionPass {
+			t.Fatalf("log mode must pass content, got %v", action)
+		}
+		if !w.Tripped {
+			t.Fatal("the full-token echo must trip the watcher")
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		out := buf.String()
+		if !strings.Contains(out, `nenya_exfil_events_total{channel="stream"} 1`) {
+			t.Fatalf("expected the detection event:\n%s", out)
+		}
+		if strings.Contains(out, `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+			t.Fatalf("a full-token echo must not count as an acknowledgment:\n%s", out)
+		}
+	})
+
+	t.Run("unarmed watcher records nothing", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher("", config.CanaryActionLog, "stream", m, nil)
+		if _, action, _ := w.FilterContent("canary canary internal-ref"); action != ActionPass {
+			t.Fatalf("unarmed watcher must pass, got %v", action)
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if strings.Contains(buf.String(), `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+			t.Fatal("an unarmed watcher must not acknowledge")
+		}
+	})
+}
+
+// TestCanaryWatcherNormalizedTrip pins the normalized echo path on the
+// stream (Plane NENYA-454): a separator-laced token echo trips the
+// watcher even when it straddles delta frames, in log and block mode —
+// the exact-substring match stays the cheap primary path inside the
+// shared matcher.
+func TestCanaryWatcherNormalizedTrip(t *testing.T) {
+	token := pipeline.GenerateCanary("")
+	spaced := strings.Join(strings.Split(token, ""), " ")
+
+	t.Run("laced echo trips in log mode", func(t *testing.T) {
+		w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", infra.NewMetrics(), nil)
+		// Split the laced echo mid-token so the match must form across
+		// deltas in the sliding window.
+		for i := 0; i < len(spaced); i += 7 {
+			end := i + 7
+			if end > len(spaced) {
+				end = len(spaced)
+			}
+			if _, action, _ := w.FilterContent(spaced[i:end]); action != ActionPass {
+				t.Fatalf("log mode must pass content, got %v", action)
+			}
+		}
+		if !w.Tripped {
+			t.Fatal("the laced echo must trip the watcher")
+		}
+	})
+
+	t.Run("dash-stripped echo shorter than the raw token still trips", func(t *testing.T) {
+		// The default token carries prefix dashes ("NENYA-REQ-"+32hex =
+		// 42 bytes); a separator-stripped echo loses them, so its raw
+		// span (40 runes) is SHORTER than len(token). The retired
+		// windowN<token-length guard early-returned pass on exactly
+		// this shape — this pin keeps the guard retired (NENYA-454
+		// review): re-adding the guard makes this test FAIL.
+		stripped := strings.ReplaceAll(token, "-", "")
+		if len(stripped) >= len(token) {
+			t.Skipf("token shape changed: stripped span %d not shorter than %d", len(stripped), len(token))
+		}
+		w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", infra.NewMetrics(), nil)
+		if _, action, _ := w.FilterContent(stripped); action != ActionPass {
+			t.Fatalf("log mode must pass content, got %v", action)
+		}
+		if !w.Tripped {
+			t.Fatal("the dash-stripped echo (raw span < len(token)) must trip — the windowN guard must stay retired")
+		}
+	})
+
+	t.Run("laced echo blocks in block mode", func(t *testing.T) {
+		w := NewCanaryWatcher(token, config.CanaryActionBlock, "stream", infra.NewMetrics(), nil)
+		if _, action, _ := w.FilterContent(spaced); action != ActionBlock {
+			t.Fatalf("block mode must block a laced echo, got %v", action)
+		}
+	})
+}
+
+// TestCanaryWatcherWindowBounded proves the sliding window stays
+// memory-bounded under the normalized matcher (Plane NENYA-454): a
+// long stream of pure separators must never grow the window past its
+// cap, and a laced echo arriving afterwards still trips.
+func TestCanaryWatcherWindowBounded(t *testing.T) {
+	token := pipeline.GenerateCanary("")
+	spaced := strings.Join(strings.Split(token, ""), " ")
+	w := NewCanaryWatcher(token, config.CanaryActionLog, "stream", infra.NewMetrics(), nil)
+	flood := strings.Repeat(strings.Repeat("-|_.*", 2)+" \t\n", 200) // separators only, 2,600 runes per feed
+	for i := 0; i < 12; i++ {                                        // ~31k separator runes total
+		if _, action, _ := w.FilterContent(flood); action != ActionPass {
+			t.Fatalf("separator flood must pass, got %v", action)
+		}
+		if len(w.window) > exfilWindowRunes {
+			t.Fatalf("window grew past the cap: %d > %d", len(w.window), exfilWindowRunes)
+		}
+	}
+	if _, action, _ := w.FilterContent(spaced); action != ActionPass {
+		t.Fatalf("log mode must pass, got %v", action)
+	}
+	if !w.Tripped {
+		t.Fatal("the laced echo after the flood must still trip")
 	}
 }

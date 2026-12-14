@@ -44,6 +44,14 @@ func exfilGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuar
 // canaryScanHits aggregates a buffered canary scan.
 type canaryScanHits struct {
 	hit bool
+	// matchKind is the matcher that hit ("exact"|"normalized" — the
+	// exact echo is scrubbed below, a normalized (laced) echo cannot be
+	// and remains in log-mode output); feeds the detection log only.
+	matchKind string
+	// ack reports that a surface carried an acknowledgment cue (the
+	// canary vocabulary without any echo of the token) — the heuristic
+	// noise signal (NENYA-453); the caller records it once per request.
+	ack bool
 }
 
 // pseudonymRestoreGuardFor builds the TEXT-path egress guard for a request
@@ -72,17 +80,38 @@ func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string, stemMa
 }
 
 // inspectCanaryTexts scans every model-produced text surface of a
-// buffered response for the canary token. Block action never needs the
+// buffered response for the canary. Block action never needs the
 // surfaces rewritten (the response is discarded); log action strips the
-// canary occurrence from each surface in place.
-func inspectCanaryTexts(responseMap map[string]interface{}, canary string) canaryScanHits {
+// canary occurrence from each surface in place — the exact wire form
+// (the marker sentence) first, then the bare token, matching the MCP
+// replay scrub: a sentence minus its token would still disclose the
+// trap mechanism to an extraction attacker.
+func inspectCanaryTexts(responseMap map[string]interface{}, canary pipeline.CanarResult) canaryScanHits {
 	hits := canaryScanHits{}
 	rewrite := func(surface string) string {
-		if pipeline.CanaryTripped(canary, surface) {
-			hits.hit = true
-			return strings.ReplaceAll(surface, canary, "")
+		// ONE classification pass per surface (NENYA-177): trip verdict
+		// first, cue vocabulary only on a miss — ordered inside
+		// pipeline.CanaryClassify, no second matcher run.
+		tripped, kind, ackCue := pipeline.CanaryClassify(canary.Token, surface)
+		if !tripped {
+			if ackCue {
+				hits.ack = true
+			}
+			return surface
 		}
-		return surface
+		hits.hit = true
+		// Prefer the exact classification for the log; a response can
+		// mix surfaces (one exact echo, one laced). Scrubbing below is
+		// exact-only, so a laced echo SURVIVES in log-mode output (block
+		// mode discards the response) — documented limitation.
+		if hits.matchKind != "exact" {
+			hits.matchKind = kind
+		}
+		scrubbed := surface
+		if canary.Marker != "" {
+			scrubbed = strings.ReplaceAll(scrubbed, canary.Marker, "")
+		}
+		return strings.ReplaceAll(scrubbed, canary.Token, "")
 	}
 	walkResponseText(responseMap, rewrite)
 	return hits

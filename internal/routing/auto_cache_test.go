@@ -221,7 +221,7 @@ func TestAutoCacheBreakpointsCanaryTrailerIsNotHistory(t *testing.T) {
 		"model": "claude-test",
 		"messages": []interface{}{
 			map[string]interface{}{"role": "user", "content": "only turn"},
-			map[string]interface{}{"role": "system", "content": "\n[internal-ref] " + pipelineCanaryMarker()},
+			map[string]interface{}{"role": "system", "content": pipelineCanaryMarker(t)},
 		},
 	}
 	opts := adapter.CacheOpts{}
@@ -283,10 +283,14 @@ func TestAutoCacheBreakpointsAlreadyAnchoredOutcome(t *testing.T) {
 	}
 }
 
-func pipelineCanaryMarker() string {
+func pipelineCanaryMarker(t *testing.T) string {
 	// Production construction: GenerateCanary already carries the prefix
 	// (the marker template must not repeat it — doubled-prefix round trip).
-	return pipeline.CanaryMarker(pipeline.CanaryPrefix + "0123456789abcdef0123456789abcdef")
+	rendered, err := pipeline.RenderCanaryMarker(nil, config.DefaultCanaryPrefix+"0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("render canary marker: %v", err)
+	}
+	return rendered
 }
 
 func systemText(body map[string]interface{}) string {

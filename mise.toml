@@ -101,3 +101,6 @@ run = "packaging/aur/publish.sh"
 description = "Agent quality gate: lint + vet + race tests + deadcode report"
 depends = ["lint", "vet"]
 run = "go test -count=1 ./... -race -timeout 10m && go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./..."
+[tasks.canary-sensitivity]
+description = "Canary sensitivity harness: extraction-prompt corpus against a LIVE gateway; reports trip rate + acknowledgment noise from /metrics (requires --yes; NENYA_URL/NENYA_TOKEN/NENYA_AGENT)"
+run = "scripts/canary-sensitivity.sh"

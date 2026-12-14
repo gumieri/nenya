@@ -119,14 +119,14 @@ func TestToolArgsAssemblerOpenAI(t *testing.T) {
 
 	feedChunk(t, a, openAILine(openAIToolCall{0, "get_ticket", ""}))
 	feedChunk(t, a, openAILine(openAIToolCall{0, "", `{"ticket_id": `}))
-	feedChunk(t, a, openAILine(openAIToolCall{0, "", `"NENYA-CANARY-abc123"}`}))
+	feedChunk(t, a, openAILine(openAIToolCall{0, "", `"NENYA-REQ-abc123"}`}))
 	key := "openai/0/0"
 
 	if got := obs.concatFor(key); got != "" {
 		t.Fatalf("hold-back must withhold the live tail until completion, got %q", got)
 	}
 	feedChunk(t, a, `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`)
-	if got := obs.concatFor(key); got != `{"ticket_id": "NENYA-CANARY-abc123"}` {
+	if got := obs.concatFor(key); got != `{"ticket_id": "NENYA-REQ-abc123"}` {
 		t.Fatalf("reassembled args = %q", got)
 	}
 	if keys := obs.completedKeys(); len(keys) != 1 || keys[0] != key {
@@ -149,16 +149,16 @@ func TestToolArgsAssemblerParallelCalls(t *testing.T) {
 	a.SetObserver(obs)
 
 	feedChunk(t, a, openAILine(
-		openAIToolCall{0, "first", `{"a":"NENYA-CANARY-first-aaaa"}`},
-		openAIToolCall{1, "second", `{"b":"NENYA-CANARY-secon`},
+		openAIToolCall{0, "first", `{"a":"NENYA-REQ-first-aaaa"}`},
+		openAIToolCall{1, "second", `{"b":"NENYA-REQ-secon`},
 	))
 	feedChunk(t, a, openAILine(openAIToolCall{1, "", `d-aaaa"}`}))
 	feedChunk(t, a, `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`)
 
-	if got := obs.concatFor("openai/0/0"); got != `{"a":"NENYA-CANARY-first-aaaa"}` {
+	if got := obs.concatFor("openai/0/0"); got != `{"a":"NENYA-REQ-first-aaaa"}` {
 		t.Fatalf("call 0 args = %q", got)
 	}
-	if got := obs.concatFor("openai/0/1"); got != `{"b":"NENYA-CANARY-second-aaaa"}` {
+	if got := obs.concatFor("openai/0/1"); got != `{"b":"NENYA-REQ-second-aaaa"}` {
 		t.Fatalf("call 1 args = %q", got)
 	}
 	if len(obs.completed) != 2 {
@@ -175,7 +175,7 @@ func TestToolArgsAssemblerChoiceIsolation(t *testing.T) {
 	a.SetObserver(obs)
 
 	feedChunk(t, a, `{"choices":[`+
-		`{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"a","arguments":"{\"x\":\"NENYA-CANARY-cho\"}"}}]}},`+
+		`{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"a","arguments":"{\"x\":\"NENYA-REQ-cho\"}"}}]}},`+
 		`{"index":1,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"b","arguments":"{\"y\":1}"}}]}}]}`)
 	feedChunk(t, a, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
 
@@ -202,7 +202,7 @@ func TestToolArgsAssemblerAnthropic(t *testing.T) {
 
 	feedChunk(t, a, `{"type":"message_start","message":{"id":"m1"}}`)
 	feedChunk(t, a, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
-	feedChunk(t, a, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"NENYA-CANARY-in-text"}}`)
+	feedChunk(t, a, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"NENYA-REQ-in-text"}}`)
 	feedChunk(t, a, `{"type":"content_block_stop","index":0}`)
 	feedChunk(t, a, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
 	feedChunk(t, a, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/etc/"}}`)
@@ -256,10 +256,10 @@ func TestToolArgsAssemblerGemini(t *testing.T) {
 
 	feedChunk(t, a, `{"candidates":[{"content":{"parts":[`+
 		`{"text":"thinking out loud"},`+
-		`{"functionCall":{"name":"search","args":{"query":"NENYA-CANARY-gem"}}}]}}]}`)
+		`{"functionCall":{"name":"search","args":{"query":"NENYA-REQ-gem"}}}]}}]}`)
 
 	key := "gemini/0/1"
-	if got := obs.concatFor(key); got != `{"query":"NENYA-CANARY-gem"}` {
+	if got := obs.concatFor(key); got != `{"query":"NENYA-REQ-gem"}` {
 		t.Fatalf("gemini args = %q", got)
 	}
 	if got := obs.concatFor("gemini/0/0"); got != "" {
@@ -290,12 +290,12 @@ func TestToolArgsAssemblerResponses(t *testing.T) {
 
 	feedChunk(t, a, `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","name":"get_ticket"}}`)
 	feedChunk(t, a, `{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"ticket\":"}`)
-	feedChunk(t, a, `{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"NENYA-CANARY-resp\"}"}`)
+	feedChunk(t, a, `{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"NENYA-REQ-resp\"}"}`)
 	if got := obs.concatFor("responses/fc_1"); got != "" {
 		t.Fatalf("hold-back delivered early: %q", got)
 	}
 	feedChunk(t, a, `{"type":"response.output_item.done","item_id":"fc_1"}`)
-	if got := obs.concatFor("responses/fc_1"); got != `{"ticket":"NENYA-CANARY-resp"}` {
+	if got := obs.concatFor("responses/fc_1"); got != `{"ticket":"NENYA-REQ-resp"}` {
 		t.Fatalf("responses args = %q", got)
 	}
 
@@ -553,7 +553,7 @@ func TestToolArgsAssemblerTerminalFlushes(t *testing.T) {
 // assembler with no observer never panics.
 func TestToolArgsAssemblerObservesWithoutMutation(t *testing.T) {
 	lines := []string{
-		openAILine(openAIToolCall{0, "n", `{"k":"NENYA-CANARY-m"}`}),
+		openAILine(openAIToolCall{0, "n", `{"k":"NENYA-REQ-m"}`}),
 		`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"g","args":{"q":1}}}]}}]}`,
 	}
 	for _, line := range lines {
@@ -585,7 +585,7 @@ func TestToolArgsAssemblerObservesWithoutMutation(t *testing.T) {
 // guard surfaces saw no tool-call argument bytes at all: the observation
 // surface did not exist.
 func TestReaderToolArgsAssemblerWire(t *testing.T) {
-	marker := "NENYA-CANARY-wire123"
+	marker := "NENYA-REQ-wire123"
 	lines := []string{
 		`data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_ticket","arguments":""}}]}}]}`,
 		`data: ` + openAILine(openAIToolCall{0, "", `{"ticket_id": `}),
@@ -721,7 +721,7 @@ func nameForPos(pos int) string {
 func FuzzToolArgsAssembly(f *testing.F) {
 	for _, seed := range []string{
 		`{"cmd":"ls -la"}`,
-		"NENYA-CANARY-0123456789abcdef",
+		"NENYA-REQ-0123456789abcdef",
 		"héllo wörld — emoji 🎉 tail",
 		"a",
 		strings.Repeat("chunky ", 40),

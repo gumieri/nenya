@@ -33,9 +33,17 @@ var ErrInjectionDetected = errors.New("injection detected")
 // across adjacent content-array parts; the sanitize marker is a
 // spoofable literal (detection counters remain the source of truth).
 type InjectionInterceptor struct {
-	name            string
-	priority        int
-	global          config.InjectionConfig
+	name     string
+	priority int
+	global   config.InjectionConfig
+	// gatewayMarker is the matcher derived from the live canary
+	// configuration (governance.canary.prefix/template). It must agree
+	// with what pipeline.InjectCanary renders for the same config, or
+	// the gateway's own trailer stops being classified as scaffolding
+	// (the NENYA-186 double-prefix incident class). Default: the
+	// code-default matcher; chain build installs the configured one via
+	// SetGatewayMarkerMatcher.
+	gatewayMarker   *regexp.Regexp
 	agentEnabled    map[string]*bool
 	agentStrict     map[string]*bool
 	patterns        []injectionPattern
@@ -116,12 +124,28 @@ func NewInjectionInterceptor(cfg *config.InjectionConfig, agents map[string]conf
 		agentStrict:     agentStrict,
 		patterns:        patterns,
 		ignoreRe:        ignoreRe,
+		gatewayMarker:   defaultGatewayMarkerRe,
 		escalator:       escalator,
 		minScore:        minScore,
 		maxScore:        maxScore,
 		perRequestLimit: perRequestLimit,
 		metrics:         metrics,
 	}, nil
+}
+
+// SetGatewayMarkerMatcher installs the gateway-marker matcher derived
+// from the LIVE canary configuration (pipeline.CanaryMarkerMatcher over
+// governance.canary.prefix/template). Callers must invoke it after
+// construction and before the interceptor is registered on a serving
+// chain (chain build derives and installs it; reload rebuilds the
+// chain, so a SIGHUP template change re-derives). nil restores the
+// code-default matcher.
+func (i *InjectionInterceptor) SetGatewayMarkerMatcher(re *regexp.Regexp) {
+	if re == nil {
+		i.gatewayMarker = defaultGatewayMarkerRe
+		return
+	}
+	i.gatewayMarker = re
 }
 
 // buildEscalator constructs the tier-2 classifier when escalation is
@@ -379,7 +403,7 @@ func (i *InjectionInterceptor) phaseOneDetection(req *InterceptRequest, exemptio
 // an envelope whose detections include a hidden-text/encoded/custom carrier is
 // NOT exempt and stays actionable.
 func (i *InjectionInterceptor) harnessExemption(msg map[string]interface{}) (string, harnessEnvelopeKind, int, bool) {
-	text, kind, ok := harnessSurface(msg)
+	text, kind, ok := harnessSurface(msg, i.gatewayMarker)
 	if !ok {
 		return "", "", 0, false
 	}

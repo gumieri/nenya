@@ -76,7 +76,7 @@ func TestSSETransformingReader_NonCanonicalDataFieldIsProcessed(t *testing.T) {
 	})
 
 	t.Run("no-space payload is scanned by the stream filters", func(t *testing.T) {
-		canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+		canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 		input := "data:{\"choices\":[{\"delta\":{\"content\":\"" + canary + "\"}}]}\n\n"
 		r := NewSSETransformingReader(strings.NewReader(input), nil, context.Background())
 		r.SetCanaryWatcher(NewCanaryWatcher(canary, "block", "stream", nil, nil))

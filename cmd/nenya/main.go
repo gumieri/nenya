@@ -504,6 +504,15 @@ func buildInterceptorChain(gw *gateway.NenyaGateway, cfg *config.Config, logger 
 	if err != nil {
 		return nil, judgmentGates{}, fmt.Errorf("injection interceptor: %w", err)
 	}
+	// The gateway-marker matcher is derived from the LIVE canary
+	// configuration so the NENYA-186 harness exemption always recognizes
+	// exactly what InjectCanary renders for the same config — a SIGHUP
+	// template change re-derives here (the chain is rebuilt on reload).
+	markerRe, markerErr := pipeline.CanaryMarkerMatcher(cfg.Governance.Canary.EffectivePrefix(), cfg.Governance.Canary.EffectiveTemplate())
+	if markerErr != nil {
+		return nil, judgmentGates{}, fmt.Errorf("canary marker matcher: %w", markerErr)
+	}
+	injection.SetGatewayMarkerMatcher(markerRe)
 	chain.Register(injection)
 
 	if spotlight := pipeline.NewSpotlightInterceptor(cfg.Governance.Spotlight, cfg.Agents, gw.Metrics, logger); spotlight.RegistrationRequired() {

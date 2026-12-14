@@ -164,7 +164,7 @@ func TestStreamingErrorFrameAfterUnterminatedReaderOutput(t *testing.T) {
 // writes next (writeExfilDetectedSSE here) is a separate event rather than being
 // appended to the previous event's data buffer.
 func TestPolicyBlockFrameAfterReaderBlockExit(t *testing.T) {
-	canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	upstream := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"" + canary + "\"}}]}\n"
 
