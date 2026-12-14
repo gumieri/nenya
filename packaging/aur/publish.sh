@@ -265,7 +265,7 @@ publish_one() {
 	# all rewrites happen on a temp copy; the packaging tree is touched only
 	# when a real run installs the validated result
 	local pkgb="$work/PKGBUILD"
-	cp -r "$pkgdir" "$work"
+	cp -R "$pkgdir" "$work"
 	sed -i "s/^pkgver=.*/pkgver=$VER/" "$pkgb"
 	sed -i "s/^pkgrel=.*/pkgrel=$rel/" "$pkgb"
 	if [ "$pkg" = "nenya" ]; then

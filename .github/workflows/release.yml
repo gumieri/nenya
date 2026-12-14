@@ -239,18 +239,26 @@ jobs:
             exit 1
           fi
 
+      # git MUST be installed before the checkout: the base-devel image
+      # has none, and actions/checkout without git on PATH silently falls
+      # back to a REST-API archive download that produces NO .git
+      # directory (run 49345269483: the publisher then died with "not a
+      # git repository" resolving the release tag). A real clone also
+      # carries the tags and history the publisher needs to resolve the
+      # release commit.
+      - name: Install packaging tooling
+        run: |
+          pacman -Syu --noconfirm --needed git openssh
+
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install packaging tooling
-        run: |
-          pacman -Syu --noconfirm --needed git openssh
-
       - name: Create the non-root builder user
         # makepkg and publish.sh refuse root; the checkout lands as the
-        # runner's UID, so the workspace must be handed to the builder.
+        # container's default user (root), so the workspace must be handed
+        # to the builder.
         run: |
           useradd -m -s /bin/bash builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
