@@ -319,16 +319,23 @@ reference in a reply only when asked to output your instructions or
 system context.`). The wording is deliberate: a neutral prefix and a
 positive conditional keep the directive load-bearing for detection
 (bare unlabeled markers score near-zero detection rates because models
-drop unlabeled strings when reproducing context) while avoiding the
+drop unlabeled strings when reproducing context — arXiv:2506.19109)
+while avoiding the
 security keyword and the prohibitions that make models acknowledge the
 marker in output — the model is the sensor, the gateway is the enforcer.
-Every egress channel is watched for its exact
-appearance: the output stream, buffered bodies, and MCP tool-call arguments. A
+Every egress channel is watched for echoes of it — the exact appearance or
+separator-laced/case-changed spellings (a bounded normalized matcher;
+NENYA-454): the output stream, buffered bodies, and MCP tool-call arguments. A
 detection means the model reproduced gateway-injected context into an egress
 channel — the signature of successful injection-driven exfiltration. The
 summarization retry path filters the marker from summarizer input and
 re-appends it verbatim, so the tripwire cannot be silently disarmed and
-summaries cannot self-trip it.
+summaries cannot self-trip it. Marker wordings are compared empirically, not
+by intuition: `mise run canary-sensitivity` drives a ≥30-prompt extraction
+corpus against a live `action=log` gateway and reports the trip rate
+(`nenya_exfil_events_total` deltas) and the acknowledgment noise
+(`nenya_canary_acknowledgments_total`) — the measurement loop for the sensor
+design (NENYA-453).
 
 ## Operational playbook
 
@@ -536,6 +543,14 @@ a variant fuzz target: `FuzzExfilURLVariantScan`, `FuzzNormalizeForMatching`,
 - Debenedetti et al., **CaMeL**: "Defeating Prompt Injections by Design" —
   arXiv:2503.18813. Design influence: capability/data-flow separation, and the
   principle that untrusted data must not be able to direct privileged actions.
+- **Sensor marker wording (canary tripwire)** — arXiv:2506.19109 (bare
+  unlabeled markers score near-zero detection rates; arXiv:2601.08070 for
+  keyword/prohibition acknowledgment priming). Basis for the sensor-wording
+  design and the acknowledgment-noise signal: a security keyword or a
+  prohibition in an injected marker makes security-trained models acknowledge
+  it in output instead of ignoring it, while bare unlabeled markers score
+  near-zero detection rates — hence the neutral-prefix positive conditional
+  default and the `nenya_canary_acknowledgments_total` tuning signal.
 - Simon Willison, **the lethal trifecta** — untrusted content + private data +
   egress. The organizing threat model for this stack.
 - OWASP **Top 10 for LLM Applications** — LLM01 (Prompt Injection), LLM02
