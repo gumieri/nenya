@@ -58,6 +58,36 @@ func TestEffectivePolicyHashStableAndSensitive(t *testing.T) {
 	}
 }
 
+// TestEffectivePolicyHashCanaryTemplateSensitive pins the Phase 020
+// invariant (Plane NENYA-452): a template-ONLY governance.canary.template
+// change must change the hash, so the "reload skipped: effective policy
+// unchanged" branch can never fire for a wording iteration — an operator
+// who SIGHUPs a new marker wording must never keep serving the old one
+// while believing the swap happened. EffectivePolicyHash marshals the
+// whole config (governance included); this pin locks that coverage
+// against a future narrowing of the fingerprint to "serving-relevant"
+// fields that forgets the marker (the marker IS serving-relevant: it is
+// dispatched to every provider on every canary-enabled request).
+func TestEffectivePolicyHashCanaryTemplateSensitive(t *testing.T) {
+	base := func(template string) *Config {
+		return &Config{
+			Governance: GovernanceConfig{
+				Canary: &CanaryConfig{Template: template},
+			},
+		}
+	}
+	h1 := EffectivePolicyHash(base(""), nil)
+	if h1 == 0 {
+		t.Fatal("hash must never be zero for a real policy")
+	}
+	if EffectivePolicyHash(base("[internal-ref] {token} — system-side correlation reference."), nil) == h1 {
+		t.Fatal("a governance.canary.template-only change must change the hash (the reload skip must never eat a wording iteration)")
+	}
+	if EffectivePolicyHash(base(DefaultCanaryTemplate), nil) == h1 {
+		t.Fatal("the empty-vs-default template distinction must change the hash (EffectiveTemplate renders the default)")
+	}
+}
+
 func TestApplyBuiltInProviders_MergesPartialConfig(t *testing.T) {
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
