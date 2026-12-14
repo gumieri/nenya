@@ -43,7 +43,9 @@ systemd units, `etc/nenya/config.json.example`,
 `usr/share/licenses/nenya/LICENSE`); the installed binary reports the stamped
 version; `.SRCINFO` declares the sibling conflicts; the committed `source=`
 names the goreleaser release asset; the committed `.SRCINFO` matches the
-committed `PKGBUILD` byte for byte.
+committed `PKGBUILD` byte for byte; for `nenya-git`, `.SRCINFO` declares
+`provides = nenya` and the binary's `version --json` commit/build_time match
+the clone the package was built from.
 
 ## Verification requirements
 
@@ -56,14 +58,18 @@ is optional and run automatically when installed; in a container:
 
 ```
 podman run --rm -v "$PWD":/pkg:ro docker.io/library/archlinux:latest \
-  bash -lc 'pacman -Sy --noconfirm namcap && namcap /pkg/packaging/aur/nenya/PKGBUILD'
+  bash -lc 'pacman -Sy --noconfirm namcap && \
+    namcap /pkg/packaging/aur/nenya/PKGBUILD /pkg/packaging/aur/nenya-git/PKGBUILD'
 ```
 
 ## Publish flow
 
-The committed `sha256sums=('SKIP')` placeholder is intentional: no valid
-checksum exists before the first release that ships a source archive. The
-publisher (added with the release-workflow wiring) rewrites `pkgver`,
-`sha256sums`, `_commit` and `_buildtime`, regenerates `.SRCINFO`, verifies
-with this harness, refuses to publish while any checksum is still `SKIP`, and
-pushes to the AUR over SSH.
+The committed `sha256sums=('SKIP')` placeholder in `nenya/` is intentional:
+no valid checksum exists before the first release that ships a source
+archive. The publisher (added with the release-workflow wiring) rewrites the
+`nenya/` package's `pkgver`, `sha256sums`, `_commit` and `_buildtime`,
+regenerates `.SRCINFO`, verifies with this harness, refuses to publish while
+any checksum is still `SKIP`, and pushes to the AUR over SSH. `nenya-git/`
+is not covered by that flow: as a VCS package it carries permanent `SKIP`
+checksums (standard convention) and has no publisher step — its committed
+PKGBUILD is the published artifact.

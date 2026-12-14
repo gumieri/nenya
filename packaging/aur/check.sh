@@ -94,6 +94,13 @@ for conflict in "${SIBLINGS[@]}"; do
 done
 ok ".SRCINFO conflicts declare the sibling packages"
 
+if [ "$PKG" = "nenya-git" ]; then
+	if ! grep -qE "^[[:space:]]*provides = nenya$" "$PKGDIR/.SRCINFO"; then
+		fail "$PKG/.SRCINFO does not declare provides = nenya"
+	fi
+	ok ".SRCINFO provides nenya"
+fi
+
 # the release URL must derive pkgver from the tag and name the goreleaser
 # source archive exactly (nenya-<version>.tar.gz, Phase 001 contract)
 if [ "$PKG" = "nenya" ]; then
@@ -199,8 +206,8 @@ EXTRACT="$TMP/extract"
 mkdir -p "$EXTRACT"
 tar --zstd -xf "$PKGTAR" -C "$EXTRACT" || fail "cannot extract the built package: $PKGTAR"
 if [ "$PKG" = "nenya-git" ]; then
-	# the formula must mirror the nenya-git PKGBUILD's pkgver() (that package
-	# pins it once it lands); guarded so a failed describe fails loudly here
+	# the formula must mirror the nenya-git PKGBUILD's pkgver() (this package
+	# pins it); guarded so a failed describe fails loudly here
 	EXPECTED_VER="$(git -C "$WORKDIR/src/nenya" describe --tags --long 2>/dev/null | sed 's/^v//;s/-/.r/;s/-/./g' || true)"
 	if [ -z "$EXPECTED_VER" ]; then
 		fail "cannot derive the expected version from $WORKDIR/src/nenya (git describe failed)"
@@ -211,6 +218,22 @@ if [ "$GOT_VER" != "$EXPECTED_VER" ]; then
 	fail "version mismatch: binary reports '$GOT_VER', expected '$EXPECTED_VER'"
 fi
 ok "binary version output matches pkgver ($EXPECTED_VER)"
+
+# the VCS package self-stamps provenance from the clone; the version --json
+# surface (keys pinned by cmd/nenya/main_test.go) carries commit/build_time
+if [ "$PKG" = "nenya-git" ]; then
+	EXPECTED_COMMIT="$(git -C "$WORKDIR/src/nenya" rev-parse HEAD)" || fail "cannot read the clone's HEAD commit"
+	EXPECTED_BT="$(git -C "$WORKDIR/src/nenya" log -1 --format=%cI)" || fail "cannot read the clone's commit date"
+	GOT_JSON="$("$EXTRACT/usr/bin/nenya" version --json)" || fail "cannot query the installed binary's version --json"
+	# compact json.Marshal output; substring probes, no jq dependency
+	if ! echo "$GOT_JSON" | grep -qF "\"commit\":\"$EXPECTED_COMMIT\""; then
+		fail "stamped commit mismatch: expected $EXPECTED_COMMIT, got $GOT_JSON"
+	fi
+	if ! echo "$GOT_JSON" | grep -qF "\"build_time\":\"$EXPECTED_BT\""; then
+		fail "stamped build time mismatch: expected $EXPECTED_BT, got $GOT_JSON"
+	fi
+	ok "binary commit/build_time match the clone (self-stamped)"
+fi
 
 # --- optional namcap ----------------------------------------------------------
 
