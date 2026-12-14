@@ -1,5 +1,9 @@
 #!/usr/bin/env sh
-set -euo pipefail
+# shellcheck shell=dash  # lint dialect: dash; runtime needs a /bin/sh with pipefail (bash, busybox ash, dash >= 0.5.13 or Debian-patched)
+set -eu
+# pipefail is unavailable on dash releases shipped by Ubuntu/Debian LTS: degrade
+# gracefully instead of dying on a special builtin (the header advertises curl|sh)
+if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 
 # Nenya AI Gateway — Installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/gumieri/nenya/main/install.sh | sh
@@ -328,13 +332,16 @@ INSTALL_DIR="/usr/bin"
 		exit 0
 	fi
 
-	# Release archives store unit files under deploy/ and ship no config
-	# example; extract only the members that exist, and treat the example as
-	# best-effort in install_config.
+	# Release archives store unit files under deploy/ and, in newer releases,
+	# the example config under examples/. Core members (binary, units) must
+	# exist, so their extraction failure aborts the install; the example
+	# member is tolerated as absent for older archives and its absence is
+	# surfaced by install_config below.
 	if [ "$OS" = "linux" ]; then
-		tar -xzf "$ARCHIVE" nenya deploy/nenya.service deploy/nenya.socket 2>/dev/null || true
+		tar -xzf "$ARCHIVE" nenya deploy/nenya.service deploy/nenya.socket
+		tar -xzf "$ARCHIVE" examples/example.config.json 2>/dev/null || true
 	else
-		tar -xzf "$ARCHIVE" nenya 2>/dev/null || true
+		tar -xzf "$ARCHIVE" nenya
 	fi
 	rm -f "$ARCHIVE" "$CHECKSUMS" "$BUNDLE"
 
@@ -346,7 +353,7 @@ INSTALL_DIR="/usr/bin"
 		exit 0
 	fi
 
-	install_config "config.json.example"
+	install_config "examples/example.config.json"
 	install_service "deploy/nenya.service"
 	install_socket "deploy/nenya.socket"
 
