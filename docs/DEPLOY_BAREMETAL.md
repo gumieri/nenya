@@ -11,13 +11,24 @@ curl -fsSL https://raw.githubusercontent.com/gumieri/nenya/main/install.sh | sud
 This detects your OS and architecture, downloads the correct binary from GitHub Releases, verifies the checksum, and installs the binary, example config, and systemd unit.
 
 Pinned version:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gumieri/nenya/main/install.sh | sudo sh -s -- -v 0.1.0
 ```
 
 Dry run (audit before installing):
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gumieri/nenya/main/install.sh | sh -s -- --dry-run
+```
+
+On Arch Linux, the AUR packages (`nenya`, `nenya-git`, `nenya-bin`) replace the
+curl install: they ship the binary and the systemd units under
+`/usr/lib/systemd/system/` plus an example config at `/etc/nenya/config.json.example`.
+After installing with your AUR helper, enable and start:
+
+```bash
+sudo systemctl enable --now nenya.socket
 ```
 
 ## Configuration Directory
@@ -31,6 +42,7 @@ sudo mkdir -p /etc/nenya
 Nenya supports two configuration modes:
 
 **Directory mode (default):**
+
 ```
 /etc/nenya/
 ├── config.json           # single config file
@@ -43,11 +55,13 @@ Nenya supports two configuration modes:
 ```
 
 **Single file mode:**
+
 ```bash
 ./nenya --config /path/to/config.json
 ```
 
 **Environment variables:**
+
 ```bash
 NENYA_CONFIG_DIR=/etc/nenya ./nenya           # directory mode
 NENYA_CONFIG_FILE=/path/to/config.json ./nenya  # single file mode
@@ -59,11 +73,11 @@ When using directory mode, `config.d/*.json` files are loaded in alphabetical or
 
 **Merge rules:**
 
-| Field Type | Behavior |
-|------------|----------|
-| `agents` (map) | Per-key merge — later files add or override individual agents |
-| `providers` (map) | Per-key merge — later files add or override individual providers |
-| `mcp_servers` (map) | Per-key merge |
+| Field Type                                       | Behavior                                                                                                   |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `agents` (map)                                   | Per-key merge — later files add or override individual agents                                              |
+| `providers` (map)                                | Per-key merge — later files add or override individual providers                                           |
+| `mcp_servers` (map)                              | Per-key merge                                                                                              |
 | `server`, `governance`, `bouncer`, etc. (struct) | Last file wins — if multiple files set the same field, the last one in alphabetical order takes precedence |
 
 **Note:** `config.json` is the base and `config.d/*.json` are overlays applied in ascending filename order (a drop-in augments the base; it does not replace it).
@@ -71,6 +85,7 @@ When using directory mode, `config.d/*.json` files are loaded in alphabetical or
 ### Example Config Files
 
 `00-server.json`:
+
 ```json
 {
   "server": {
@@ -87,6 +102,7 @@ When using directory mode, `config.d/*.json` files are loaded in alphabetical or
 ```
 
 `20-agents.json`:
+
 ```json
 {
   "agents": {
@@ -126,7 +142,7 @@ sudo chmod 600 /etc/nenya/secrets.json
 
 **Alternative:** Use a directory with multiple files (auto-merged). A
 `secrets.d` directory is read as CONTRACT.md §6.1 source 2 when delivered as a
-systemd *directory* credential, or as source 3 when `NENYA_SECRETS_DIR` points
+systemd _directory_ credential, or as source 3 when `NENYA_SECRETS_DIR` points
 at it. The shipped unit wires a single file, and because it runs with
 `DynamicUser=yes` it cannot read root-owned `0600` files unless systemd
 delivers them, so prefer a directory credential. Reset the main unit's
@@ -261,6 +277,7 @@ journalctl -u nenya -n 50 --no-pager
 ```
 
 Common issues:
+
 - **`ErrMLockFailure`**: `LimitMEMLOCK=infinity` is missing in the systemd unit
 - **Config validation error**: Check JSON syntax and field names in `/etc/nenya/config.d/`
 - **Port already in use**: Another service is using port 8080, change `server.listen_addr`

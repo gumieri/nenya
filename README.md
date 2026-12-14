@@ -86,13 +86,13 @@ No API key yet? The [offline redaction demo](examples/demo/) runs Nenya against 
 
 Nenya provides native packages for major Linux distributions and community package managers:
 
-| Distribution | Command |
-|-------------|---------|
-| **Debian/Ubuntu (.deb)** | Download `nenya_<version>_linux_amd64.deb` from the release page and run `sudo dpkg -i` |
-| **Fedora/RHEL (.rpm)** | Download `nenya-<version>.x86_64.rpm` from the release page and run `sudo rpm -i` |
-| **Arch Linux (.pkg.tar.zst)** | Download `nenya-<version>-x86_64.pkg.tar.zst` from the release page and run `sudo pacman -U` |
-| **Arch Linux (AUR)** | `yay -S nenya-bin` (or your preferred AUR helper) |
-| **Nix/NixOS** | Add `gumieri/nur-packages` to your NUR registry and use `nenya` |
+| Distribution                  | Command                                                                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **Debian/Ubuntu (.deb)**      | Download `nenya_<version>_linux_amd64.deb` from the release page and run `sudo dpkg -i`                                   |
+| **Fedora/RHEL (.rpm)**        | Download `nenya-<version>.x86_64.rpm` from the release page and run `sudo rpm -i`                                         |
+| **Arch Linux (.pkg.tar.zst)** | Download `nenya-<version>-x86_64.pkg.tar.zst` from the release page and run `sudo pacman -U`                              |
+| **Arch Linux (AUR)**          | `yay -S nenya` (built from source), `nenya-git` (VCS, tracks main), `nenya-bin` (prebuilt) — or your preferred AUR helper |
+| **Nix/NixOS**                 | Add `gumieri/nur-packages` to your NUR registry and use `nenya`                                                           |
 
 All packages install the binary to `/usr/bin/nenya` and include systemd service and socket units. After install, enable and start:
 
@@ -170,6 +170,7 @@ flowchart TD
 ```
 
 Flow notes:
+
 - `/v1/*` endpoints require client bearer auth; `/statsz` and `/metrics` require any key (read-only suffices) unless `server.telemetry_unauthenticated` is set; `/healthz` does not.
 - Pipeline failures degrade gracefully and forward the request instead of returning a 500.
 - MCP-enabled agents can run local/remote tools without exposing MCP complexity to the client.
@@ -247,26 +248,26 @@ The anti-poisoning stack is defense-in-depth: the deterministic floor below is a
 All `/v1/*` endpoints require `Authorization: Bearer <client_token>` or `Bearer <api_key_token>`.
 API keys support **RBAC enforcement** — agent scoping, endpoint allowlists, role-based permissions (admin bypasses all checks).
 
-| Endpoint | Auth | Description |
-|----------|------|-------------|
-| `POST /v1/chat/completions` | Bearer + RBAC | OpenAI-compatible chat with SSE streaming, agent fallback, MCP multi-turn |
-| `POST /v1/messages` | Bearer + RBAC | Anthropic Messages API with bidirectional format conversion |
-| `GET /v1/models` | Bearer + RBAC | Live model catalog from discovered providers + static registry (context window, max tokens) |
-| `POST /v1/embeddings` | Bearer + RBAC | Passthrough proxy |
-| `POST /v1/responses` | Bearer + RBAC | Passthrough proxy |
-| `POST /v1/images/generations` | Bearer + RBAC | Image generation (OpenAI-compatible) |
-| `POST /v1/audio/transcriptions` | Bearer + RBAC | Audio transcription (Whisper-compatible, multipart support) |
-| `POST /v1/audio/speech` | Bearer + RBAC | Text-to-speech synthesis (OpenAI-compatible) |
-| `POST /v1/moderations` | Bearer + RBAC | Content moderation (OpenAI-compatible) |
-| `POST /v1/rerank` | Bearer + RBAC | Re-ranking API (Cohere/Jina/Voyage-compatible) |
-| `POST /v1/a2a` | Bearer + RBAC | Agent-to-Agent protocol (Google A2A) |
-| `GET/POST/DELETE /v1/files` | Bearer + RBAC | File listing, upload, retrieval, deletion |
-| `POST/GET /v1/batches` | Bearer + RBAC | Batch API operations |
-| `POST /proxy/{provider}/*` | Bearer + RBAC | Arbitrary provider endpoint passthrough (all HTTP methods, SSE streaming) |
-| `GET /healthz` | None | Engine health probe |
-| `GET /statsz` | Bearer (read-only+) | Token usage, circuit breaker state, MCP server status (`None` only with `telemetry_unauthenticated`) |
-| `GET /metrics` | Bearer (read-only+) | Prometheus-compatible metrics (`None` only with `telemetry_unauthenticated`) |
-| `GET /debug/pprof/*` | Bearer (user+) | Go profiling endpoints (disabled by default, see `debug.pprof_enabled`) |
+| Endpoint                        | Auth                | Description                                                                                          |
+| ------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------- |
+| `POST /v1/chat/completions`     | Bearer + RBAC       | OpenAI-compatible chat with SSE streaming, agent fallback, MCP multi-turn                            |
+| `POST /v1/messages`             | Bearer + RBAC       | Anthropic Messages API with bidirectional format conversion                                          |
+| `GET /v1/models`                | Bearer + RBAC       | Live model catalog from discovered providers + static registry (context window, max tokens)          |
+| `POST /v1/embeddings`           | Bearer + RBAC       | Passthrough proxy                                                                                    |
+| `POST /v1/responses`            | Bearer + RBAC       | Passthrough proxy                                                                                    |
+| `POST /v1/images/generations`   | Bearer + RBAC       | Image generation (OpenAI-compatible)                                                                 |
+| `POST /v1/audio/transcriptions` | Bearer + RBAC       | Audio transcription (Whisper-compatible, multipart support)                                          |
+| `POST /v1/audio/speech`         | Bearer + RBAC       | Text-to-speech synthesis (OpenAI-compatible)                                                         |
+| `POST /v1/moderations`          | Bearer + RBAC       | Content moderation (OpenAI-compatible)                                                               |
+| `POST /v1/rerank`               | Bearer + RBAC       | Re-ranking API (Cohere/Jina/Voyage-compatible)                                                       |
+| `POST /v1/a2a`                  | Bearer + RBAC       | Agent-to-Agent protocol (Google A2A)                                                                 |
+| `GET/POST/DELETE /v1/files`     | Bearer + RBAC       | File listing, upload, retrieval, deletion                                                            |
+| `POST/GET /v1/batches`          | Bearer + RBAC       | Batch API operations                                                                                 |
+| `POST /proxy/{provider}/*`      | Bearer + RBAC       | Arbitrary provider endpoint passthrough (all HTTP methods, SSE streaming)                            |
+| `GET /healthz`                  | None                | Engine health probe                                                                                  |
+| `GET /statsz`                   | Bearer (read-only+) | Token usage, circuit breaker state, MCP server status (`None` only with `telemetry_unauthenticated`) |
+| `GET /metrics`                  | Bearer (read-only+) | Prometheus-compatible metrics (`None` only with `telemetry_unauthenticated`)                         |
+| `GET /debug/pprof/*`            | Bearer (user+)      | Go profiling endpoints (disabled by default, see `debug.pprof_enabled`)                              |
 
 See [`docs/PASSTHROUGH_PROXY.md`](docs/PASSTHROUGH_PROXY.md) for detailed passthrough proxy usage.
 
@@ -274,45 +275,47 @@ See [`docs/PASSTHROUGH_PROXY.md`](docs/PASSTHROUGH_PROXY.md) for detailed passth
 
 Nenya supports standard environment variables for deployment portability:
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | `8080` | Listening port (overrides `server.listen_addr`) |
-| `HOST` | — | Optional bind address (e.g. `127.0.0.1`). Only used when combined with `PORT` |
-| `NENYA_CONFIG_DIR` | `/etc/nenya/` | Configuration directory path |
-| `NENYA_CONFIG_FILE` | — | Single config file path (takes precedence over `NENYA_CONFIG_DIR`) |
+| Variable            | Default              | Description                                                                                                                                                                                                                                          |
+| ------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`              | `8080`               | Listening port (overrides `server.listen_addr`)                                                                                                                                                                                                      |
+| `HOST`              | —                    | Optional bind address (e.g. `127.0.0.1`). Only used when combined with `PORT`                                                                                                                                                                        |
+| `NENYA_CONFIG_DIR`  | `/etc/nenya/`        | Configuration directory path                                                                                                                                                                                                                         |
+| `NENYA_CONFIG_FILE` | —                    | Single config file path (takes precedence over `NENYA_CONFIG_DIR`)                                                                                                                                                                                   |
 | `NENYA_SECRETS_DIR` | `/run/secrets/nenya` | Secrets merge directory; replaces the `/run/secrets/nenya` default. Used only when `CREDENTIALS_DIRECTORY` does not supply secrets. In directory mode, `<config-root>/secrets.json` is also searched as a final fallback (CONTRACT.md §6.1 source 5) |
 
 Example usage:
+
 ```bash
 PORT=9090 HOST=127.0.0.1 ./nenya --config /path/to/config.json
 ```
 
 Or in Docker:
+
 ```bash
 docker run -e PORT=9090 -p 9090:9090 ghcr.io/gumieri/nenya:latest
 ```
 
 ## Documentation
 
-| Document | Description |
-|----------|-------------|
-| [Consumer Contract](CONTRACT.md) | External interface contract for managers/tooling: CLI surface, on-disk layout and precedence, release artifacts, service units, HTTP surface, versioning |
-| [Providers](docs/PROVIDERS.md) | All 23 providers, capabilities matrix, special behaviors, adding custom providers |
-| [Configuration](docs/CONFIGURATION.md) | Full config reference, directory mode, all sections and fields |
-| [Deploy Bare Metal](docs/DEPLOY_BAREMETAL.md) | Systemd unit, config.d layout, secrets, hot reload |
-| [Deploy Container](docs/DEPLOY_CONTAINER.md) | Podman/Docker Compose, image verification, security notes |
-| [Deploy Kubernetes](docs/DEPLOY_KUBERNETES.md) | Helm chart usage, ConfigMap/Secret, ingress setup |
-| [Passthrough Proxy](docs/PASSTHROUGH_PROXY.md) | Raw provider endpoint proxying, SSE streaming, auth injection |
-| [Architecture](docs/ARCHITECTURE.md) | Package DAG, request lifecycle, circuit breaker, SSE pipeline |
-| [MCP Integration](docs/MCP_INTEGRATION.md) | MCP server integration, tool discovery, multi-turn execution |
-| [Injection & Exfiltration Defense](docs/INJECTION_DEFENSE.md) | Threat model, defense-in-depth layers, rollout playbook, honest limitations |
-| [Adapters](docs/ADAPTERS.md) | Adapter system internals, auth styles, capability flags |
-| [System One Decision Models](docs/SYSTEM_ONE.md) | TypeSafe Jev integration: `/v1/systemone`, non-chat model guard, usage metrics |
-| [Secrets Format](docs/SECRETS_FORMAT.md) | Systemd credentials, env var fallback, container/K8s deployment |
-| [Artifact Verification](docs/VERIFICATION.md) | Verify release images, SBOM attestations, and archives with cosign |
-| [Security](docs/SECURITY.md) | Vulnerability reporting policy |
-| [Disclaimer](docs/DISCLAIMER.md) | Best-effort redaction scope and limitations |
-| [Changelog](CHANGELOG.md) | Release history and notable changes |
+| Document                                                      | Description                                                                                                                                              |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Consumer Contract](CONTRACT.md)                              | External interface contract for managers/tooling: CLI surface, on-disk layout and precedence, release artifacts, service units, HTTP surface, versioning |
+| [Providers](docs/PROVIDERS.md)                                | All 23 providers, capabilities matrix, special behaviors, adding custom providers                                                                        |
+| [Configuration](docs/CONFIGURATION.md)                        | Full config reference, directory mode, all sections and fields                                                                                           |
+| [Deploy Bare Metal](docs/DEPLOY_BAREMETAL.md)                 | Systemd unit, config.d layout, secrets, hot reload                                                                                                       |
+| [Deploy Container](docs/DEPLOY_CONTAINER.md)                  | Podman/Docker Compose, image verification, security notes                                                                                                |
+| [Deploy Kubernetes](docs/DEPLOY_KUBERNETES.md)                | Helm chart usage, ConfigMap/Secret, ingress setup                                                                                                        |
+| [Passthrough Proxy](docs/PASSTHROUGH_PROXY.md)                | Raw provider endpoint proxying, SSE streaming, auth injection                                                                                            |
+| [Architecture](docs/ARCHITECTURE.md)                          | Package DAG, request lifecycle, circuit breaker, SSE pipeline                                                                                            |
+| [MCP Integration](docs/MCP_INTEGRATION.md)                    | MCP server integration, tool discovery, multi-turn execution                                                                                             |
+| [Injection & Exfiltration Defense](docs/INJECTION_DEFENSE.md) | Threat model, defense-in-depth layers, rollout playbook, honest limitations                                                                              |
+| [Adapters](docs/ADAPTERS.md)                                  | Adapter system internals, auth styles, capability flags                                                                                                  |
+| [System One Decision Models](docs/SYSTEM_ONE.md)              | TypeSafe Jev integration: `/v1/systemone`, non-chat model guard, usage metrics                                                                           |
+| [Secrets Format](docs/SECRETS_FORMAT.md)                      | Systemd credentials, env var fallback, container/K8s deployment                                                                                          |
+| [Artifact Verification](docs/VERIFICATION.md)                 | Verify release images, SBOM attestations, and archives with cosign                                                                                       |
+| [Security](docs/SECURITY.md)                                  | Vulnerability reporting policy                                                                                                                           |
+| [Disclaimer](docs/DISCLAIMER.md)                              | Best-effort redaction scope and limitations                                                                                                              |
+| [Changelog](CHANGELOG.md)                                     | Release history and notable changes                                                                                                                      |
 
 ## License
 
