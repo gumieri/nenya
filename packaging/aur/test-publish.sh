@@ -66,7 +66,7 @@ make_fixture() {
 	# disposable copy of the packaging tree, committed and tagged like the
 	# real repository at the release tag
 	mkdir -p "$fix/pkgroot"
-	cp -r "$ROOT/packaging" "$fix/pkgroot/packaging"
+	cp -R "$ROOT/packaging" "$fix/pkgroot/packaging"
 	git -C "$fix/pkgroot" init -q -b master
 	git -C "$fix/pkgroot" add packaging
 	git -C "$fix/pkgroot" commit -q -m "init"

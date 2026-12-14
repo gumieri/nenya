@@ -226,10 +226,10 @@ if [ "$PKG" = "nenya-git" ]; then
 	EXPECTED_BT="$(git -C "$WORKDIR/src/nenya" log -1 --format=%cI)" || fail "cannot read the clone's commit date"
 	GOT_JSON="$("$EXTRACT/usr/bin/nenya" version --json)" || fail "cannot query the installed binary's version --json"
 	# compact json.Marshal output; substring probes, no jq dependency
-	if ! echo "$GOT_JSON" | grep -qF "\"commit\":\"$EXPECTED_COMMIT\""; then
+	if ! grep -qF "\"commit\":\"$EXPECTED_COMMIT\"" <<<"$GOT_JSON"; then
 		fail "stamped commit mismatch: expected $EXPECTED_COMMIT, got $GOT_JSON"
 	fi
-	if ! echo "$GOT_JSON" | grep -qF "\"build_time\":\"$EXPECTED_BT\""; then
+	if ! grep -qF "\"build_time\":\"$EXPECTED_BT\"" <<<"$GOT_JSON"; then
 		fail "stamped build time mismatch: expected $EXPECTED_BT, got $GOT_JSON"
 	fi
 	ok "binary commit/build_time match the clone (self-stamped)"
