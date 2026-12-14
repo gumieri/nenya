@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -741,7 +742,7 @@ func TestAppendMCPResultsSpotlightEnabled(t *testing.T) {
 }
 
 func TestApplyCanaryToBufferedSSE(t *testing.T) {
-	canary := pipeline.CanarResult{Token: pipeline.GenerateCanary(), Action: config.CanaryActionBlock}
+	canary := pipeline.CanarResult{Token: pipeline.GenerateCanary(""), Action: config.CanaryActionBlock}
 
 	buildBuf := func(frames ...string) *bufferedSSE {
 		var raw []byte
@@ -774,18 +775,28 @@ func TestApplyCanaryToBufferedSSE(t *testing.T) {
 		}
 	})
 
-	t.Run("log action strips token", func(t *testing.T) {
+	t.Run("log action strips marker sentence and token", func(t *testing.T) {
 		p := &Proxy{}
 		gw := newTestGateway(nil, nil)
-		logCanary := pipeline.CanarResult{Token: canary.Token, Action: config.CanaryActionLog}
-		frame := `{"choices":[{"delta":{"content":"leak ` + canary.Token + ` done"}}]}`
-		buf := buildBuf(frame)
+		marker, err := pipeline.RenderCanaryMarker(nil, canary.Token)
+		if err != nil {
+			t.Fatalf("render canary marker: %v", err)
+		}
+		logCanary := pipeline.CanarResult{Token: canary.Token, Marker: marker, Action: config.CanaryActionLog}
+		// The frame carries the exact wire form this request had — the
+		// marker-sentence scrub must remove it, not just the bare token
+		// fallback.
+		content, err := json.Marshal("leak " + marker + " done")
+		if err != nil {
+			t.Fatalf("marshal frame content: %v", err)
+		}
+		buf := buildBuf(`{"choices":[{"delta":{"content":` + string(content) + `}}]}`)
 		mcpproxy.ApplyCanaryToBufferedSSE(p.mcpHost(), gw, buf, "agent", logCanary)
 		if buf.CanaryBlocked {
 			t.Fatal("log action must not block")
 		}
-		if strings.Contains(string(buf.RawBytes), canary.Token) {
-			t.Errorf("token must be scrubbed in log mode: %q", buf.RawBytes)
+		if strings.Contains(string(buf.RawBytes), logCanary.Marker) || strings.Contains(string(buf.RawBytes), logCanary.Token) {
+			t.Errorf("marker sentence must be scrubbed in log mode: %q", buf.RawBytes)
 		}
 	})
 }
@@ -822,7 +833,7 @@ func newCanaryTestProxy(t *testing.T) *Proxy {
 }
 
 func TestExecuteMCPCallsCanaryScan(t *testing.T) {
-	canary := pipeline.GenerateCanary()
+	canary := pipeline.GenerateCanary("")
 
 	t.Run("block action refuses call", func(t *testing.T) {
 		p := newCanaryTestProxy(t)

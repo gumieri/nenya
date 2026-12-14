@@ -341,17 +341,17 @@ func TestEgressScreenDisabledPreservesDeterministicPath(t *testing.T) {
 		p := &Proxy{}
 		responseMap := map[string]interface{}{
 			"choices": []interface{}{map[string]interface{}{
-				"message": map[string]interface{}{"content": "leak NENYA-CANARY-abc tail"},
+				"message": map[string]interface{}{"content": "leak NENYA-REQ-abc tail"},
 			}},
 		}
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		done := p.applyBufferedEgressPolicies(gw, w, r, routing.UpstreamTarget{Model: "m"}, "agent", responseMap,
-			bufferedEgressOpts{Canary: pipeline.CanarResult{Token: "NENYA-CANARY-abc", Action: config.CanaryActionLog}})
+			bufferedEgressOpts{Canary: pipeline.CanarResult{Token: "NENYA-REQ-abc", Action: config.CanaryActionLog}})
 		if done {
 			t.Fatal("canary log action must not terminate")
 		}
-		if strings.Contains(responseText(responseMap), "NENYA-CANARY-abc") {
+		if strings.Contains(responseText(responseMap), "NENYA-REQ-abc") {
 			t.Error("canary occurrence must be stripped in place")
 		}
 	})

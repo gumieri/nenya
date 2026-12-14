@@ -543,10 +543,10 @@ func TestExfilGuardOversizedChunkStrip(t *testing.T) {
 }
 
 func TestCanaryWatcherChunkBoundaryStraddle(t *testing.T) {
-	canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	watcher := NewCanaryWatcher(canary, config.CanaryActionBlock, "stream", nil, nil)
 	// Canary split across two deltas.
-	if _, action, _ := watcher.FilterContent("dump: NENYA-CANARY-012345"); action != ActionPass {
+	if _, action, _ := watcher.FilterContent("dump: NENYA-REQ-012345"); action != ActionPass {
 		t.Fatalf("partial prefix must pass, got %v", action)
 	}
 	if _, action, _ := watcher.FilterContent("6789abcdef0123456789abcdef end"); action != ActionBlock {
@@ -558,12 +558,12 @@ func TestCanaryWatcherChunkBoundaryStraddle(t *testing.T) {
 }
 
 func TestCanaryWatcherNoFalsePositive(t *testing.T) {
-	canary := "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	canary := "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	watcher := NewCanaryWatcher(canary, config.CanaryActionBlock, "stream", nil, nil)
 	lines := []string{
 		"here is the file content",
 		"func main() { fmt.Println(https://go.dev) }",
-		"NENYA-CANARY-ffffffffffffffffffffffffffffffff (different token)",
+		"NENYA-REQ-ffffffffffffffffffffffffffffffff (different token)",
 		"[DONE]",
 	}
 	for _, l := range lines {
@@ -577,7 +577,7 @@ func TestCanaryWatcherNoFalsePositive(t *testing.T) {
 }
 
 func TestCanaryWatcherLogActionPasses(t *testing.T) {
-	canary := "NENYA-CANARY-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	canary := "NENYA-REQ-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	watcher := NewCanaryWatcher(canary, config.CanaryActionLog, "stream", nil, nil)
 	content := "leak " + canary + " done"
 	got, action, _ := watcher.FilterContent(content)
@@ -594,7 +594,7 @@ func TestCanaryWatcherLogActionPasses(t *testing.T) {
 
 func TestCanaryWatcherInertWithoutToken(t *testing.T) {
 	watcher := NewCanaryWatcher("", config.CanaryActionBlock, "stream", nil, nil)
-	if _, action, _ := watcher.FilterContent("anything NENYA-CANARY-x"); action != ActionPass {
+	if _, action, _ := watcher.FilterContent("anything NENYA-REQ-x"); action != ActionPass {
 		t.Fatal("empty-token watcher must be inert")
 	}
 }

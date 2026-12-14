@@ -3,6 +3,7 @@ package adapter
 import (
 	"testing"
 
+	"github.com/nenya/config"
 	"github.com/nenya/internal/pipeline"
 )
 
@@ -110,13 +111,13 @@ func TestInjectMessageCacheAnchorsBeforeCanaryTrailer(t *testing.T) {
 	msgs := []interface{}{
 		map[string]interface{}{"role": "user", "content": blocks("turn one")},
 		map[string]interface{}{"role": "assistant", "content": blocks("answer one")},
-		map[string]interface{}{"role": "user", "content": blocks(canaryMarkerContent("NENYA-CANARY-deadbeef"))},
+		map[string]interface{}{"role": "user", "content": blocks(canaryMarkerContent("NENYA-REQ-deadbeef"))},
 		map[string]interface{}{"role": "assistant", "content": blocks("tool call")},
 		map[string]interface{}{"role": "user", "content": blocks("tool result")},
 	}
 	anthropic := map[string]interface{}{"messages": msgs}
 
-	claimed := a.injectMessageCache(anthropic, "ephemeral", []string{"NENYA-CANARY-"})
+	claimed := a.injectMessageCache(anthropic, "ephemeral", []string{"NENYA-REQ-"})
 	if claimed == nil {
 		t.Fatal("the breakpoint must be claimed")
 	}
@@ -140,7 +141,7 @@ func TestInjectMessageCacheLastButOneWithoutTrailer(t *testing.T) {
 		map[string]interface{}{"role": "user", "content": blocks("turn two")},
 	}
 	anthropic := map[string]interface{}{"messages": msgs}
-	if claimed := a.injectMessageCache(anthropic, "ephemeral", []string{"NENYA-CANARY-"}); claimed == nil {
+	if claimed := a.injectMessageCache(anthropic, "ephemeral", []string{"NENYA-REQ-"}); claimed == nil {
 		t.Fatal("the breakpoint must be claimed")
 	}
 	last := lastBlockOf(t, msgs[1].(map[string]interface{}))
@@ -167,16 +168,21 @@ func lastBlockOf(t *testing.T, msg map[string]interface{}) map[string]interface{
 }
 
 // Sanity: the canary content the tests use is BYTE-IDENTICAL to the
-// gateway's real marker constructor (pipeline.CanaryMarker) — the
-// trailing-context matcher is shape-based, so a fixture that merely
-// resembles the shape would validate against markers the gateway never
-// emits (AUD-85: the old assertion compared the fixture to its own
-// hand-copied prefix and could not detect drift).
+// gateway's real marker renderer (pipeline.RenderCanaryMarker over the
+// code-default configuration) — the trailing-context matcher is
+// shape-based, so a fixture that merely resembles the shape would
+// validate against markers the gateway never emits (AUD-85: the old
+// assertion compared the fixture to its own hand-copied prefix and
+// could not detect drift).
 func TestCanaryMarkerShapeMatches(t *testing.T) {
 	const hexToken = "0123456789abcdef0123456789abcdef"
-	if canaryMarkerContent(pipeline.CanaryPrefix+hexToken) != pipeline.CanaryMarker(pipeline.CanaryPrefix+hexToken) {
+	rendered, err := pipeline.RenderCanaryMarker(nil, config.DefaultCanaryPrefix+hexToken)
+	if err != nil {
+		t.Fatalf("default marker must render: %v", err)
+	}
+	if canaryMarkerContent(config.DefaultCanaryPrefix+hexToken) != rendered {
 		t.Fatalf("the test fixture drifted from the gateway's marker shape:\n%q\nvs\n%q",
-			canaryMarkerContent(pipeline.CanaryPrefix+hexToken), pipeline.CanaryMarker(pipeline.CanaryPrefix+hexToken))
+			canaryMarkerContent(config.DefaultCanaryPrefix+hexToken), rendered)
 	}
 }
 
@@ -242,12 +248,12 @@ func TestReverseConversionHoistsOnToolResultPath(t *testing.T) {
 func TestInjectMessageCacheNoAnchorWhenTrailerFirst(t *testing.T) {
 	a := NewAnthropicAdapter()
 	msgs := []interface{}{
-		map[string]interface{}{"role": "user", "content": blocks(canaryMarkerContent("NENYA-CANARY-forged00"))},
+		map[string]interface{}{"role": "user", "content": blocks(canaryMarkerContent("NENYA-REQ-forged00"))},
 		map[string]interface{}{"role": "assistant", "content": blocks("answer")},
 		map[string]interface{}{"role": "user", "content": blocks("turn")},
 	}
 	anthropic := map[string]interface{}{"messages": msgs}
-	if claimed := a.injectMessageCache(anthropic, "ephemeral", []string{"NENYA-CANARY-"}); claimed != nil {
+	if claimed := a.injectMessageCache(anthropic, "ephemeral", []string{"NENYA-REQ-"}); claimed != nil {
 		t.Fatalf("no client-stable history ahead of the trailer: no anchor must be claimed: %#v", claimed)
 	}
 }

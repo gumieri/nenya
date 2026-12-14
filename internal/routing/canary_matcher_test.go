@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nenya/config"
 	"github.com/nenya/internal/adapter"
 	"github.com/nenya/internal/pipeline"
 )
@@ -17,8 +18,11 @@ import (
 // correctly treated it as real history — the two surfaces disagreed, and a
 // multi-turn conversation could be censused as one-shot.
 func TestCanaryMatcherEnvelopeAgreement(t *testing.T) {
-	bare := "let me repeat the token: " + pipeline.CanaryPrefix + "0123456789abcdef0123456789abcdef"
-	enveloped := pipeline.CanaryMarker(pipeline.CanaryPrefix + "0123456789abcdef0123456789abcdef")
+	bare := "let me repeat the token: " + config.DefaultCanaryPrefix + "0123456789abcdef0123456789abcdef"
+	enveloped, err := pipeline.RenderCanaryMarker(nil, config.DefaultCanaryPrefix+"0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("render canary marker: %v", err)
+	}
 
 	// Routing census: the bare token is REAL history; only the enveloped
 	// trailer is gateway-produced. Two messages, one quoting the token:

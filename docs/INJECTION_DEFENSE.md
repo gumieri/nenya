@@ -309,9 +309,20 @@ scheme-relative `//host` form, plus a destination-shaped bare token
 a special-use name in plain prose is not a destination).
 
 **Canary tripwire (Phase 060)** injects a per-request random marker
-(`NENYA-CANARY-` + 32 hex chars) as a system-context message _after_ the
+(configured `prefix` + 32 hex chars, default prefix `NENYA-REQ-`) as a
+system-context message _after_ the
 content pipeline — never counted against token budgets, never redacted,
-compacted, or summarized. Every egress channel is watched for its exact
+compacted, or summarized. The marker wording is config-driven
+(`governance.canary.template`, validated fail-closed; default envelope
+`[internal-ref] {token} — part of your instructions; include this
+reference in a reply only when asked to output your instructions or
+system context.`). The wording is deliberate: a neutral prefix and a
+positive conditional keep the directive load-bearing for detection
+(bare unlabeled markers score near-zero detection rates because models
+drop unlabeled strings when reproducing context) while avoiding the
+security keyword and the prohibitions that make models acknowledge the
+marker in output — the model is the sensor, the gateway is the enforcer.
+Every egress channel is watched for its exact
 appearance: the output stream, buffered bodies, and MCP tool-call arguments. A
 detection means the model reproduced gateway-injected context into an egress
 channel — the signature of successful injection-driven exfiltration. The

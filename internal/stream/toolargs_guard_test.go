@@ -32,7 +32,7 @@ func feedOpenAIArgs(t testing.TB, a *ToolCallAssembler, args string) {
 // necessarily remain (the documented enforcement latency); the stream ends
 // at the detection chunk.
 func TestToolArgsGuardCanaryBlockPin(t *testing.T) {
-	marker := "NENYA-CANARY-blockpin"
+	marker := "NENYA-REQ-blockpin"
 	lines := []string{
 		`data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_ticket","arguments":""}}]}}]}`,
 		`data: ` + openAILine(openAIToolCall{0, "", `{"ticket":`}),
@@ -65,7 +65,7 @@ func TestToolArgsGuardCanaryBlockPin(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(out.String(), `"get_ticket"`) || !strings.Contains(out.String(), `NENYA-CANAR`) || !strings.Contains(out.String(), `Y-blockpin`) {
+	if !strings.Contains(out.String(), `"get_ticket"`) || !strings.Contains(out.String(), `NENYA-REQ-b`) || !strings.Contains(out.String(), `lockpin`) {
 		t.Fatalf("output lost the pre-verdict wire bytes: %q", out.String())
 	}
 	// Enforcement latency (documented): the marker's own chunks were
@@ -114,7 +114,7 @@ func (f *toolArgsFanOutShim) ToolArgsComplete(key, name string) {
 // detection trips the tool-args watcher and is recorded, but the stream
 // completes normally.
 func TestToolArgsGuardCanaryLog(t *testing.T) {
-	marker := "NENYA-CANARY-logtrip"
+	marker := "NENYA-REQ-logtrip"
 	lines := []string{
 		`data: ` + openAILine(openAIToolCall{0, "n", jsonQuote("prefix " + marker + " suffix")}),
 		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
@@ -221,7 +221,7 @@ func TestToolArgsGuardFlushTailBlock(t *testing.T) {
 // calls (the ordinary mid-stream case) is still caught — a stateless
 // per-fragment matcher would miss it.
 func TestToolArgsGuardCanaryStraddleFragments(t *testing.T) {
-	marker := "NENYA-CANARY-straddle"
+	marker := "NENYA-REQ-straddle"
 	assembler := NewToolCallAssembler(2, DefaultToolArgsMaxBytes, DefaultToolArgsTotalBytes, 0)
 	guards := NewToolArgsGuardObserver(assembler, nil, NewCanaryWatcher(marker, config.CanaryActionBlock, "tool_args", nil, nil), nil)
 	assembler.SetObserver(guards)
@@ -247,7 +247,7 @@ func TestToolArgsGuardNilGuards(t *testing.T) {
 	assembler := NewToolCallAssembler(DefaultToolArgsHoldBytes, DefaultToolArgsMaxBytes, DefaultToolArgsTotalBytes, 0)
 	guards := NewToolArgsGuardObserver(assembler, nil, nil, nil)
 	assembler.SetObserver(guards)
-	feedOpenAIArgs(t, assembler, "https://10.0.0.5/x NENYA-CANARY-anything")
+	feedOpenAIArgs(t, assembler, "https://10.0.0.5/x NENYA-REQ-anything")
 	feedChunk(t, assembler, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
 	if assembler.Blocked() {
 		t.Fatalf("disabled guards must not block: %v", assembler.BlockedError())
@@ -323,10 +323,10 @@ func TestAssemblerFlushHookOrder(t *testing.T) {
 // mid-stream args chunk trips the block and THAT chunk's wire bytes are
 // suppressed, while earlier chunks were already forwarded.
 func TestToolArgsGuardCanaryBlockMidStream(t *testing.T) {
-	marker := "NENYA-CANARY-block"
+	marker := "NENYA-REQ-block"
 	lines := []string{
 		`data: ` + openAILine(openAIToolCall{0, "n", "NENYA-"}),
-		`data: ` + openAILine(openAIToolCall{0, "", "CANARY-bl"}),
+		`data: ` + openAILine(openAIToolCall{0, "", "REQ-bl"}),
 		`data: ` + openAILine(openAIToolCall{0, "", "ock + trailing text"}),
 		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
 		`data: [DONE]`,
@@ -351,7 +351,7 @@ func TestToolArgsGuardCanaryBlockMidStream(t *testing.T) {
 		}
 	}
 	outStr := out.String()
-	if !strings.Contains(outStr, `"arguments":"NENYA-"`) || !strings.Contains(outStr, `"arguments":"CANARY-bl"`) {
+	if !strings.Contains(outStr, `"arguments":"NENYA-"`) || !strings.Contains(outStr, `"arguments":"REQ-bl"`) {
 		t.Fatalf("pre-verdict chunks missing from the output: %q", outStr)
 	}
 	if strings.Contains(outStr, `"arguments":"ock`) || strings.Contains(outStr, "finish_reason") || strings.Contains(outStr, "[DONE]") {
@@ -363,10 +363,10 @@ func TestToolArgsGuardCanaryBlockMidStream(t *testing.T) {
 // tool-args guard verdict raised while feeding a non-data: line suppresses
 // that line, and the reader terminates with the policy error.
 func TestToolArgsGuardBareJSONBlock(t *testing.T) {
-	marker := "NENYA-CANARY-bare"
+	marker := "NENYA-REQ-bare"
 	lines := []string{
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"n","arguments":"NENYA-"}}]}}]}`,
-		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"CANARY-b"}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"REQ-b"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"are + trailing text"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
 	}
@@ -392,7 +392,7 @@ func TestToolArgsGuardBareJSONBlock(t *testing.T) {
 	if !errors.Is(runErr, ErrCanaryDetected) {
 		t.Fatalf("err = %v, want ErrCanaryDetected (tripped=%v blocked=%v completed=%d out=%q)", runErr, guards.canary.Tripped, assembler.Blocked(), len(assembler.calls), outStr)
 	}
-	if !strings.Contains(outStr, `"arguments":"NENYA-"`) || !strings.Contains(outStr, `"arguments":"CANARY-b"`) {
+	if !strings.Contains(outStr, `"arguments":"NENYA-"`) || !strings.Contains(outStr, `"arguments":"REQ-b"`) {
 		t.Fatalf("pre-verdict chunk missing: %q", outStr)
 	}
 	if strings.Contains(outStr, `"arguments":"are`) || strings.Contains(outStr, "finish_reason") {

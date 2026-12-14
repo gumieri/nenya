@@ -75,8 +75,15 @@ func injectResponsesCanary(gw *gateway.NenyaGateway, body []byte) (pipeline.Cana
 		gw.Logger.Warn("canary enabled but the responses body is not a JSON object; tripwire disarmed for this request")
 		return pipeline.CanarResult{}, body, false
 	}
-	canary := pipeline.GenerateCanary()
-	marker := pipeline.CanaryMarker(canary)
+	canary := pipeline.GenerateCanary(cfg.EffectivePrefix())
+	marker, markerErr := pipeline.RenderCanaryMarker(cfg, canary)
+	if markerErr != nil {
+		// Unreachable for validated configs (load/reload rejects a
+		// malformed template): disarm honestly rather than inject a
+		// marker the derived matchers would not recognize.
+		gw.Logger.Warn("canary enabled but the configured marker template is invalid; tripwire disarmed for this request", "err", markerErr)
+		return pipeline.CanarResult{}, body, false
+	}
 	merged, ok := mergeInstructionsMarker(fields, marker)
 	if !ok {
 		// A non-string instructions field is provider-defined structure;
@@ -94,7 +101,7 @@ func injectResponsesCanary(gw *gateway.NenyaGateway, body []byte) (pipeline.Cana
 	if action == "" {
 		action = config.CanaryActionBlock
 	}
-	return pipeline.CanarResult{Token: canary, Action: action}, encoded, true
+	return pipeline.CanarResult{Token: canary, Marker: marker, Action: action}, encoded, true
 }
 
 // mergeInstructionsMarker merges the canary marker into the instructions
@@ -108,7 +115,11 @@ func mergeInstructionsMarker(fields map[string]json.RawMessage, marker string) (
 		if err := json.Unmarshal(raw, &existing); err != nil {
 			return nil, false
 		}
-		merged, err := json.Marshal(existing + "\n" + marker)
+		// The rendered marker carries its own leading newline, so the
+		// merge must not add a second separator: trailing newlines in
+		// the instructions are trimmed (a blank line between the
+		// instructions and the envelope would ship to the provider).
+		merged, err := json.Marshal(strings.TrimRight(existing, "\n") + marker)
 		if err != nil {
 			return nil, false
 		}
@@ -433,7 +444,7 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	hit := false
 	if isJSON {
-		hit = inspectCanaryTexts(parsed, canary.Token).hit
+		hit = inspectCanaryTexts(parsed, canary).hit
 	} else {
 		hit = pipeline.CanaryTripped(canary.Token, string(body))
 	}

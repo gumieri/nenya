@@ -1476,7 +1476,7 @@ func (p *Proxy) handleChatCompletions(gw *gateway.NenyaGateway, w http.ResponseW
 	// marker never participates in redaction/compaction/token accounting
 	// (it must not trigger the bouncer). The token threads to the
 	// response-path watchers.
-	canaryResult := pipeline.InjectCanary(gw.Config.Governance.Canary, req.Payload)
+	canaryResult := pipeline.InjectCanary(gw.Config.Governance.Canary, gw.Logger, req.Payload)
 	screen := egressScreenFor(gw)
 	// Identity-in-prompt hygiene (aff26600): catalog the session
 	// identity disclosed in prompt content once per request; the
@@ -1696,7 +1696,7 @@ func (p *Proxy) bufferedCanaryScan(gw *gateway.NenyaGateway, w http.ResponseWrit
 	if canary.Token == "" {
 		return false, false
 	}
-	hits := inspectCanaryTexts(responseMap, canary.Token)
+	hits := inspectCanaryTexts(responseMap, canary)
 	if !hits.hit {
 		return false, false
 	}

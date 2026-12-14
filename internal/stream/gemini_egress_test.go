@@ -81,7 +81,7 @@ func TestGeminiNativeHeldTailFlushesGeminiShaped(t *testing.T) {
 // The canary tripwire must fire on a Gemini-native part: a reproduced canary
 // token blocks the stream (ErrCanaryDetected) instead of riding through.
 func TestGeminiNativeCanaryBlocked(t *testing.T) {
-	const canary = "NENYA-CANARY-0123456789abcdef0123456789abcdef"
+	const canary = "NENYA-REQ-0123456789abcdef0123456789abcdef"
 	wire := `data: {"candidates":[{"content":{"parts":[{"text":"leaking ` + canary + ` now"}]}}]}` + "\n\n"
 	r := NewSSETransformingReader(strings.NewReader(wire), nil, context.Background())
 	r.SetCanaryWatcher(NewCanaryWatcher(canary, config.CanaryActionBlock, "stream", nil, nil))

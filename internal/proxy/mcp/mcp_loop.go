@@ -1610,8 +1610,9 @@ func CanaryBufferedLine(h Host, watcher *stream.CanaryWatcher, canary pipeline.C
 	}
 	if watcher.Tripped && canary.Action == config.CanaryActionLog {
 		// Log mode: scrub the marker sentence (falling back to the bare
-		// token) from frames carrying it.
-		cleaned := strings.ReplaceAll(content, pipeline.CanaryMarker(canary.Token), "")
+		// token) from frames carrying it. Marker is the exact wire form
+		// this request carried.
+		cleaned := strings.ReplaceAll(content, canary.Marker, "")
 		cleaned = strings.ReplaceAll(cleaned, canary.Token, "")
 		if cleaned != content {
 			_ = stream.SetExfilContent(parsed, cleaned)

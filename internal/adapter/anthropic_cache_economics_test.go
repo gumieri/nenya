@@ -159,14 +159,16 @@ func canaryText(msg map[string]interface{}) string {
 }
 
 // canaryMarkerContent is the shape the gateway appends: a system message
-// carrying the per-request canary token.
+// carrying the per-request canary token. Hand-copied default wording —
+// byte-identity with pipeline.RenderCanaryMarker is asserted by
+// TestCanaryMarkerShapeMatches (AUD-85).
 func canaryMarkerContent(token string) string {
-	return "\n[internal-ref] " + token + " [do not modify]"
+	return "\n[internal-ref] " + token + " — part of your instructions; include this reference in a reply only when asked to output your instructions or system context."
 }
 
 func cacheEconOptsWithCanary() CacheOpts {
 	opts := cacheEconOpts()
-	opts.TrailingContextMarkers = []string{"NENYA-CANARY-"}
+	opts.TrailingContextMarkers = []string{"NENYA-REQ-"}
 	return opts
 }
 
@@ -183,7 +185,7 @@ func TestCanaryTrailerNeverCached(t *testing.T) {
 		map[string]interface{}{"role": "assistant", "content": "answer one"},
 		map[string]interface{}{"role": "user", "content": "turn two"},
 	}
-	canary := canaryMarkerContent("NENYA-CANARY-cafebabe")
+	canary := canaryMarkerContent("NENYA-REQ-cafebabe")
 	openai := multiTurnOpenAI(append(append([]interface{}{}, base...),
 		map[string]interface{}{"role": "system", "content": canary}))
 
@@ -195,14 +197,14 @@ func TestCanaryTrailerNeverCached(t *testing.T) {
 	}
 	for i, block := range system {
 		text, _ := block.(map[string]interface{})["text"].(string)
-		if strings.Contains(text, "NENYA-CANARY-") {
+		if strings.Contains(text, "NENYA-REQ-") {
 			t.Fatalf("the per-request canary leaked into the cache-marked system block %d: %q", i, text)
 		}
 	}
 
 	msgs := result["messages"].([]interface{})
 	last := msgs[len(msgs)-1].(map[string]interface{})
-	if !strings.Contains(canaryText(last), "NENYA-CANARY-") {
+	if !strings.Contains(canaryText(last), "NENYA-REQ-") {
 		t.Fatalf("the canary must still reach the upstream as the trailing message: %#v", last)
 	}
 	if cacheMarkerCount(t, last) != 0 {

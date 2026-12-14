@@ -72,17 +72,24 @@ func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string, stemMa
 }
 
 // inspectCanaryTexts scans every model-produced text surface of a
-// buffered response for the canary token. Block action never needs the
+// buffered response for the canary. Block action never needs the
 // surfaces rewritten (the response is discarded); log action strips the
-// canary occurrence from each surface in place.
-func inspectCanaryTexts(responseMap map[string]interface{}, canary string) canaryScanHits {
+// canary occurrence from each surface in place — the exact wire form
+// (the marker sentence) first, then the bare token, matching the MCP
+// replay scrub: a sentence minus its token would still disclose the
+// trap mechanism to an extraction attacker.
+func inspectCanaryTexts(responseMap map[string]interface{}, canary pipeline.CanarResult) canaryScanHits {
 	hits := canaryScanHits{}
 	rewrite := func(surface string) string {
-		if pipeline.CanaryTripped(canary, surface) {
-			hits.hit = true
-			return strings.ReplaceAll(surface, canary, "")
+		if !pipeline.CanaryTripped(canary.Token, surface) {
+			return surface
 		}
-		return surface
+		hits.hit = true
+		scrubbed := surface
+		if canary.Marker != "" {
+			scrubbed = strings.ReplaceAll(scrubbed, canary.Marker, "")
+		}
+		return strings.ReplaceAll(scrubbed, canary.Token, "")
 	}
 	walkResponseText(responseMap, rewrite)
 	return hits
