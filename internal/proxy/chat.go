@@ -1705,7 +1705,7 @@ func (p *Proxy) bufferedCanaryScan(gw *gateway.NenyaGateway, w http.ResponseWrit
 	}
 	gw.Metrics.RecordExfilEvent("buffered")
 	gw.Logger.Warn("canary detected in buffered output",
-		"agent", agentName, "model", target.Model, "channel", "buffered")
+		"agent", agentName, "model", target.Model, "channel", "buffered", "match", hits.matchKind)
 	if canary.Action != config.CanaryActionBlock {
 		return true, false
 	}

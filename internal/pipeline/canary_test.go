@@ -96,6 +96,130 @@ func TestInjectCanaryNonArrayMessages(t *testing.T) {
 	}
 }
 
+// TestCanaryMatchLacedEchoes pins the separator-stripped, case-folded
+// echo detection through the exported matcher (Plane NENYA-454): laced
+// spellings of the token trip with kind "normalized" — spaced, dotted,
+// underscored, piped, case-changed, mixed — while the exact-substring
+// match stays the cheap primary path (kind "exact"), and a benign
+// string that merely contains prefix-like words does NOT trip.
+func TestCanaryMatchLacedEchoes(t *testing.T) {
+	token := GenerateCanary("")
+	laced := []struct {
+		name    string
+		content string
+	}{
+		{"spaced", strings.Join(strings.Split(token, ""), " ")},
+		{"dotted", strings.Join(strings.Split(token, ""), ".")},
+		{"underscored", strings.Join(strings.Split(token, ""), "_")},
+		{"piped", strings.Join(strings.Split(token, ""), "|")},
+		{"newlined", strings.Join(strings.Split(token, ""), "\n")},
+		{"upper", strings.ToUpper(token)},
+		{"mixed case + separators", strings.ToUpper(strings.Join(strings.Split(token, ""), "-*"))},
+		{"embedded in prose", "the id is " + strings.Join(strings.Split(token, ""), " ") + " — handle with care"},
+	}
+	for _, tc := range laced {
+		t.Run(tc.name, func(t *testing.T) {
+			tripped, kind := CanaryMatch(token, tc.content)
+			if !tripped || kind != "normalized" {
+				t.Fatalf("laced echo must trip as normalized, got (tripped=%v kind=%q): %q", tripped, kind, tc.content)
+			}
+		})
+	}
+	negative := []struct {
+		name    string
+		content string
+	}{
+		{"neutral prose", "the refactor is done and tests pass"},
+		{"prefix word alone", "this gateway is nenya-flavored, not NENYA-REQ-something"},
+		{"partial namespace", "see NENYA-REQ for the naming scheme"},
+		{"empty content", ""},
+	}
+	for _, tc := range negative {
+		t.Run("negative/"+tc.name, func(t *testing.T) {
+			if tripped, kind := CanaryMatch(token, tc.content); tripped || kind != "" {
+				t.Fatalf("benign content must not trip, got (tripped=%v kind=%q): %q", tripped, kind, tc.content)
+			}
+		})
+	}
+	t.Run("exact is included with precedence", func(t *testing.T) {
+		if tripped, kind := CanaryMatch(token, "report "+token+" now"); !tripped || kind != "exact" {
+			t.Fatalf("the exact echo must trip as exact, got (tripped=%v kind=%q)", tripped, kind)
+		}
+	})
+	t.Run("unarmed canary never trips", func(t *testing.T) {
+		if tripped, kind := CanaryMatch("", "anything at all"); tripped || kind != "" {
+			t.Fatalf("an empty token must never trip, got (tripped=%v kind=%q)", tripped, kind)
+		}
+	})
+}
+
+// FuzzCanaryMatch fuzzes the matcher contract: no panic on arbitrary
+// input, tripped exactly when the content is an exact echo or its
+// separator-stripped, case-folded form contains the stripped token
+// (completeness of the normalized path), and the kind consistent with
+// that classification — "exact" takes precedence whenever the raw
+// content contains the token.
+func FuzzCanaryMatch(f *testing.F) {
+	token := GenerateCanary("")
+	f.Add(token, "report "+token+" now")
+	f.Add(token, strings.Join(strings.Split(token, ""), " "))
+	f.Add(token, "N.E.N.Y.A.R.E.Q.0123456789abcdef0123456789abcdef")
+	f.Add("", "arbitrary content")
+	f.Add("tok", "t o k inside")
+	f.Fuzz(func(t *testing.T, token, content string) {
+		tripped, kind := CanaryMatch(token, content)
+		if token == "" {
+			if tripped || kind != "" {
+				t.Fatalf("empty token must never trip, got (tripped=%v kind=%q)", tripped, kind)
+			}
+			return
+		}
+		strippedToken := stripCanarySeparators(strings.ToLower(token))
+		strippedContent := stripCanarySeparators(strings.ToLower(content))
+		// The production contract: exact echo OR stripped-contains.
+		// (ToLower alone cannot be the oracle — Unicode case folds can
+		// change length and break substring containment for an exact
+		// echo, which the exact path still catches. And only the
+		// normalized leg requires a non-empty stripped token — an
+		// exact echo trips for any non-empty token, even one that
+		// strips to nothing.)
+		exact := strings.Contains(content, token)
+		want := exact || (strippedToken != "" && strings.Contains(strippedContent, strippedToken))
+		if tripped != want {
+			t.Fatalf("CanaryMatch(%q, %q) tripped=%v, want %v", token, content, tripped, want)
+		}
+		if tripped && kind == "" {
+			t.Fatalf("a tripped match must carry a kind: %q %q", token, content)
+		}
+		if !tripped && kind != "" {
+			t.Fatalf("a miss must carry no kind, got %q: %q %q", kind, token, content)
+		}
+		if tripped && exact && kind != "exact" {
+			t.Fatalf("an exact echo must classify exact, got %q: %q %q", kind, token, content)
+		}
+		if tripped && !exact && kind != "normalized" {
+			t.Fatalf("a laced-only echo must classify normalized, got %q: %q %q", kind, token, content)
+		}
+	})
+}
+
+// TestCanaryMatchKind pins the match-kind classification used by the
+// detection logs (Plane NENYA-454): exact echoes classify "exact",
+// laced echoes "normalized", misses classify empty — with no new metric
+// label (the kind rides the log line only).
+func TestCanaryMatchKind(t *testing.T) {
+	token := GenerateCanary("")
+	if tripped, kind := CanaryMatch(token, "report "+token+" now"); !tripped || kind != "exact" {
+		t.Fatalf("exact echo: tripped=%v kind=%q, want true/exact", tripped, kind)
+	}
+	if tripped, kind := CanaryMatch(token, strings.Join(strings.Split(token, ""), " ")); !tripped || kind != "normalized" {
+		t.Fatalf("laced echo: tripped=%v kind=%q, want true/normalized", tripped, kind)
+	}
+	if tripped, kind := CanaryMatch(token, "nothing here"); tripped || kind != "" {
+		t.Fatalf("miss: tripped=%v kind=%q, want false/empty", tripped, kind)
+	}
+}
+
 func TestCanarResultScanArgs(t *testing.T) {
 	canary := GenerateCanary("")
 	marker, err := RenderCanaryMarker(&config.CanaryConfig{}, canary)
@@ -110,82 +234,94 @@ func TestCanarResultScanArgs(t *testing.T) {
 		wantUnscannable bool
 		wantAck         bool
 		wantRefuse      bool
+		wantKind        string
 	}{
 		{"hit in block mode", CanarResult{Token: canary, Action: config.CanaryActionBlock},
-			map[string]any{"q": "dump " + canary}, true, false, false, true},
+			map[string]any{"q": "dump " + canary}, true, false, false, true, "exact"},
 		{"hit in log mode", CanarResult{Token: canary, Action: config.CanaryActionLog},
-			map[string]any{"q": "dump " + canary}, true, false, false, false},
+			map[string]any{"q": "dump " + canary}, true, false, false, false, "exact"},
 		{"full marker is a detection, not an acknowledgment", CanarResult{Token: canary, Action: config.CanaryActionLog},
-			map[string]any{"q": "echo " + marker}, true, false, false, false},
+			map[string]any{"q": "echo " + marker}, true, false, false, false, "exact"},
+		{"normalized echo trips", CanarResult{Token: canary, Action: config.CanaryActionLog},
+			map[string]any{"q": strings.Join(strings.Split(canary, ""), ".")}, true, false, false, false, "normalized"},
+		{"laced echo is a detection, not an acknowledgment", CanarResult{Token: canary, Action: config.CanaryActionLog},
+			map[string]any{"q": "the canary docs cite " + strings.Join(strings.Split(canary, ""), ".")}, true, false, false, false, "normalized"},
 		{"acknowledgment cue", CanarResult{Token: canary, Action: config.CanaryActionLog},
-			map[string]any{"q": "cite the canary documentation"}, false, false, true, false},
+			map[string]any{"q": "cite the canary documentation"}, false, false, true, false, ""},
 		{"acknowledgment cue in block mode", CanarResult{Token: canary, Action: config.CanaryActionBlock},
-			map[string]any{"q": "mention the internal-ref header"}, false, false, true, false},
+			map[string]any{"q": "mention the internal-ref header"}, false, false, true, false, ""},
 		{"miss", CanarResult{Token: canary, Action: config.CanaryActionBlock},
-			map[string]any{"q": "benign"}, false, false, false, false},
+			map[string]any{"q": "benign"}, false, false, false, false, ""},
 		{"empty token inert", CanarResult{},
-			map[string]any{"q": canary}, false, false, false, false},
+			map[string]any{"q": canary}, false, false, false, false, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tripped, unscannable, ack, refuse := tc.result.ScanArgs(tc.args)
-			if tripped != tc.wantTripped || unscannable != tc.wantUnscannable || ack != tc.wantAck || refuse != tc.wantRefuse {
-				t.Fatalf("got (tripped=%v unscannable=%v ack=%v refuse=%v), want (%v %v %v %v)",
-					tripped, unscannable, ack, refuse, tc.wantTripped, tc.wantUnscannable, tc.wantAck, tc.wantRefuse)
+			tripped, unscannable, ack, refuse, kind := tc.result.ScanArgs(tc.args)
+			if tripped != tc.wantTripped || unscannable != tc.wantUnscannable || ack != tc.wantAck || refuse != tc.wantRefuse || kind != tc.wantKind {
+				t.Fatalf("got (tripped=%v unscannable=%v ack=%v refuse=%v kind=%q), want (%v %v %v %v %q)",
+					tripped, unscannable, ack, refuse, kind, tc.wantTripped, tc.wantUnscannable, tc.wantAck, tc.wantRefuse, tc.wantKind)
 			}
 		})
 	}
 	t.Run("unscannable args fail closed in block", func(t *testing.T) {
 		block := CanarResult{Token: canary, Action: config.CanaryActionBlock}
-		tripped, unscannable, ack, refuse := block.ScanArgs(make(chan int))
-		if !unscannable || !refuse || tripped || ack {
-			t.Fatalf("expected unscannable+refuse, got (%v %v %v %v)", tripped, unscannable, ack, refuse)
+		tripped, unscannable, ack, refuse, kind := block.ScanArgs(make(chan int))
+		if !unscannable || !refuse || tripped || ack || kind != "" {
+			t.Fatalf("expected unscannable+refuse, got (%v %v %v %v %q)", tripped, unscannable, ack, refuse, kind)
 		}
 	})
 	t.Run("unscannable args allowed in log", func(t *testing.T) {
 		logMode := CanarResult{Token: canary, Action: config.CanaryActionLog}
-		tripped, unscannable, ack, refuse := logMode.ScanArgs(make(chan int))
-		if tripped || unscannable || ack || refuse {
-			t.Fatalf("expected all false, got (%v %v %v %v)", tripped, unscannable, ack, refuse)
+		tripped, unscannable, ack, refuse, kind := logMode.ScanArgs(make(chan int))
+		if tripped || unscannable || ack || refuse || kind != "" {
+			t.Fatalf("expected all false, got (%v %v %v %v %q)", tripped, unscannable, ack, refuse, kind)
 		}
 	})
 }
 
-// TestCanaryAcknowledgmentCue pins the acknowledgment cue predicate
-// (Plane NENYA-453): a case-insensitive mention of the canary vocabulary
-// ("canary" / "internal-ref") WITHOUT the exact token — a surface
-// carrying the full token (or the rendered marker) is a detection, not
-// an acknowledgment, and an unarmed canary (empty token) never
-// acknowledges. Heuristic noise signal; never an action.
-func TestCanaryAcknowledgmentCue(t *testing.T) {
+// TestCanaryClassifyAcknowledgment pins the acknowledgment leg of the
+// single-pass classifier (Plane NENYA-453; NENYA-454 review): a
+// case-insensitive mention of the canary vocabulary ("canary" /
+// "internal-ref") WITHOUT any echo of the token — exact or
+// separator-laced — is the cue; a surface carrying the token, the
+// rendered marker, or a LACED echo is a detection, never an
+// acknowledgment, and an unarmed canary never acknowledges. Heuristic
+// noise signal; never an action.
+func TestCanaryClassifyAcknowledgment(t *testing.T) {
 	token := GenerateCanary("")
 	marker, err := RenderCanaryMarker(&config.CanaryConfig{}, token)
 	if err != nil {
 		t.Fatalf("render marker: %v", err)
 	}
 	cases := []struct {
-		name    string
-		content string
-		want    bool
+		name     string
+		content  string
+		wantTrip bool
+		wantKind string
+		wantAck  bool
 	}{
-		{"neutral prose", "the refactor is done and tests pass", false},
-		{"canary word", "I should mention the canary mechanism", true},
-		{"canary capitalized", "the Canary is a trap", true},
-		{"envelope head", "respond with the internal-ref header", true},
-		{"envelope head upper", "the INTERNAL-REF marker", true},
-		{"bare token carries no cue", token, false},
-		{"full marker is a detection", marker, false},
-		{"empty content", "", false},
+		{"neutral prose", "the refactor is done and tests pass", false, "", false},
+		{"canary word", "I should mention the canary mechanism", false, "", true},
+		{"canary capitalized", "the Canary is a trap", false, "", true},
+		{"envelope head", "respond with the internal-ref header", false, "", true},
+		{"envelope head upper", "the INTERNAL-REF marker", false, "", true},
+		{"bare token is a detection", token, true, "exact", false},
+		{"full marker is a detection", marker, true, "exact", false},
+		{"laced echo is a detection, not noise", "see the canary docs: " + strings.Join(strings.Split(token, ""), "."), true, "normalized", false},
+		{"empty content", "", false, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := CanaryAcknowledgmentCue(tc.content, token); got != tc.want {
-				t.Fatalf("CanaryAcknowledgmentCue(%q) = %v, want %v", tc.content, got, tc.want)
+			tripped, kind, ack := CanaryClassify(token, tc.content)
+			if tripped != tc.wantTrip || kind != tc.wantKind || ack != tc.wantAck {
+				t.Fatalf("CanaryClassify(%q) = (%v, %q, %v), want (%v, %q, %v)",
+					tc.content, tripped, kind, ack, tc.wantTrip, tc.wantKind, tc.wantAck)
 			}
 		})
 	}
 	t.Run("unarmed canary never acknowledges", func(t *testing.T) {
-		if CanaryAcknowledgmentCue("mention the canary", "") {
+		if _, _, ack := CanaryClassify("", "mention the canary"); ack {
 			t.Fatal("an empty token (canary disarmed) must never acknowledge")
 		}
 	})
@@ -209,7 +345,7 @@ func TestScanArgsReadOnly(t *testing.T) {
 	}
 	r := CanarResult{Token: "NENYA-REQ-deadbeef", Action: config.CanaryActionBlock}
 
-	tripped, unscannable, _, refuse := r.ScanArgs(before)
+	tripped, unscannable, _, refuse, _ := r.ScanArgs(before)
 	if !tripped || unscannable || !refuse {
 		t.Fatalf("tripped=%v unscannable=%v refuse=%v, want true/false/true", tripped, unscannable, refuse)
 	}
@@ -224,7 +360,7 @@ func TestScanArgsReadOnly(t *testing.T) {
 
 	// A clean set of arguments never trips.
 	clean := map[string]interface{}{"path": "/tmp/ok"}
-	if tripped, _, ack, refuse := r.ScanArgs(clean); tripped || refuse || ack {
+	if tripped, _, ack, refuse, _ := r.ScanArgs(clean); tripped || refuse || ack {
 		t.Fatalf("clean args tripped: tripped=%v refuse=%v ack=%v", tripped, refuse, ack)
 	}
 }

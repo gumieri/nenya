@@ -31,11 +31,11 @@ func egressScreenFor(gw *gateway.NenyaGateway) *egressScreenRuntime {
 // refused; unscannable arguments are reported for observability
 // only (they refuse under block mode, and cannot be adjudicated).
 func scanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse bool) {
-	tripped, unscannable, ack, refuse := canary.ScanArgs(args)
+	tripped, unscannable, ack, refuse, matchKind := canary.ScanArgs(args)
 	if tripped {
 		metrics.RecordExfilEvent("tool_args")
 		logger.Warn("canary detected in MCP tool arguments",
-			"tool", tool, "channel", "tool_args")
+			"tool", tool, "channel", "tool_args", "match", matchKind)
 	}
 	if unscannable {
 		metrics.RecordExfilEvent("tool_args")

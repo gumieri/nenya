@@ -1375,9 +1375,10 @@ func spliceSpans(content string, spans []windowSpan, placeholder string) string 
 }
 
 // CanaryWatcher is the per-request canary tripwire for the output
-// stream: exact substring scan over the sliding window (chunk-boundary
-// safe via the same rune window the egress guard uses). One watcher per
-// response; not safe for concurrent use.
+// stream: exact-first + separator-stripped/case-folded scan (NENYA-454)
+// over the sliding window (chunk-boundary safe via the same rune window
+// the egress guard uses). One watcher per response; not safe for
+// concurrent use.
 type CanaryWatcher struct {
 	canary  string
 	action  string // config.CanaryAction* value
@@ -1423,28 +1424,37 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 	}
 	w.windowN = AppendRuneWindow(&w.window, &w.windowN, exfilWindowRunes, content)
 	windowStr := string(w.window)
-	// The acknowledgment cue rides the SAME window snapshot as the trip
-	// check — no second scan pass — and is gated on !Tripped so a future
-	// caller feeding content after a block-trip can never latch an ack
-	// on a post-trip window (token scrolled out, vocabulary remains).
-	// Latched once per request; a window holding the full token is a
-	// detection (the trip check below), never an acknowledgment.
+	// ONE classification pass per delta serves both consumers (NENYA-177
+	// discipline): pipeline.CanaryClassify runs a single matcher pass
+	// (exact-first) plus one bounded vocabulary scan over this snapshot
+	// — the trip decision below and the acknowledgment cue consume its
+	// three returns; there is no second matcher run. A laced echo
+	// (separator-stripped, case-folded) is a DETECTION via the same
+	// classification, never noise. The normalized leg costs two bounded
+	// allocations over the ≤4096-rune window per armed delta until
+	// first trip/latch (heuristic-grade, disclosed). The old
+	// windowN<token-length guard is retired: the normalized matcher can
+	// legitimately hit on windows slightly smaller than the RAW token
+	// (the stripped token drops internal separators — pinned by
+	// TestCanaryWatcherNormalizedTrip), and both checks are cheap on
+	// short windows.
+	tripped, matchKind, ackCue := pipeline.CanaryClassify(w.canary, windowStr)
+	// The cue leg is gated on the SAME pass's !tripped verdict (plus
+	// the latches) so a future caller feeding content after a
+	// block-trip can never latch an ack on a post-trip window (token
+	// scrolled out, vocabulary remains). Latched once per request; a
+	// window holding any echo of the token (exact or laced) is a
+	// detection — the cue only fires on cue-vocabulary WITHOUT an echo.
 	// Accepted edge: a marker STRADDLING delta frames (envelope head in
 	// this window, token completing in the next) latches the ack before
 	// the detection — the request then counts as both 1 ack and 1 trip;
 	// the latches bound it at 1+1, and the inflation lands exactly where
 	// the sensor worked (noise signal, informational only).
-	// Cost note (NENYA-177 discipline): the cue check ToLowers the
-	// ≤4096-rune window per armed delta until first latch — one bounded
-	// allocation on a heuristic-grade path.
-	if !w.ackSeen && !w.Tripped && pipeline.CanaryAcknowledgmentCue(windowStr, w.canary) {
+	if !w.ackSeen && !w.Tripped && ackCue {
 		w.ackSeen = true
 		w.metrics.RecordCanaryAcknowledgment(w.channel)
 	}
-	if w.windowN < len(w.canary) { // rune count vs byte len: canary is ASCII by construction
-		return content, ActionPass, ""
-	}
-	if !pipeline.CanaryTripped(w.canary, windowStr) {
+	if !tripped {
 		return content, ActionPass, ""
 	}
 	if w.Tripped {
@@ -1459,7 +1469,7 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 		w.logged = true
 		if w.logger != nil {
 			w.logger.Warn("canary detected in output",
-				"channel", w.channel, "action", w.action)
+				"channel", w.channel, "action", w.action, "match", matchKind)
 		}
 	}
 	if w.action == config.CanaryActionBlock {

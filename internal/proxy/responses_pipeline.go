@@ -444,13 +444,15 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	hit := false
 	ack := false
+	matchKind := ""
 	if isJSON {
 		hits := inspectCanaryTexts(parsed, canary)
-		hit, ack = hits.hit, hits.ack
+		hit, ack, matchKind = hits.hit, hits.ack, hits.matchKind
 	} else {
-		bodyStr := string(body)
-		hit = pipeline.CanaryTripped(canary.Token, bodyStr)
-		ack = pipeline.CanaryAcknowledgmentCue(bodyStr, canary.Token)
+		// ONE classification pass over the body (NENYA-177): the cue
+		// leg is computed only on a miss inside CanaryClassify, so a
+		// tripped body never pays the vocabulary scan.
+		hit, matchKind, ack = pipeline.CanaryClassify(canary.Token, string(body))
 	}
 	if ack {
 		gw.Metrics.RecordCanaryAcknowledgment("buffered")
@@ -460,7 +462,7 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	gw.Metrics.RecordExfilEvent("buffered")
 	logger.Warn("canary detected in buffered responses output",
-		"channel", "buffered", "action", canary.Action)
+		"channel", "buffered", "action", canary.Action, "match", matchKind)
 	if canary.Action == config.CanaryActionBlock {
 		writeStructuredError(w, http.StatusForbidden, infra.ErrorKindExfilDetected,
 			"response blocked: canary token detected in output")
@@ -470,5 +472,11 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 		// inspectCanaryTexts already stripped the occurrences in place.
 		return false, true, body
 	}
-	return false, true, []byte(strings.ReplaceAll(string(body), canary.Token, ""))
+	// Exact-only scrub in log mode (block mode above discards the
+	// response): a normalized (laced) echo cannot be scrubbed and
+	// survives in log-mode output — documented limitation. Report
+	// rewrote only when the replacement actually changed the body, so
+	// a normalized-only hit is not served under a false rewrite flag.
+	scrubbed := strings.ReplaceAll(string(body), canary.Token, "")
+	return false, scrubbed != string(body), []byte(scrubbed)
 }
