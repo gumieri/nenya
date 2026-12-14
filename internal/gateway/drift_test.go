@@ -33,6 +33,13 @@ func section(t *testing.T, s, start, end string) string {
 	return rest[:j]
 }
 
+// normText collapses whitespace runs to single spaces, so containment pins
+// are insensitive to the table-column padding a formatter applies (the
+// pinned facts are the row contents, not the alignment).
+func normText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // TestGoreleaserMatchesContract keeps .goreleaser.yml aligned with CONTRACT.md
 // §7: the archive member set, the integrity artifact names, and the sigstore
 // signature must all still be declared. A member added or removed here without
@@ -41,13 +48,19 @@ func TestGoreleaserMatchesContract(t *testing.T) {
 	cfg := repoFile(t, ".goreleaser.yml")
 	archives := section(t, cfg, "archives:", "nfpms:")
 
-	for _, member := range []string{"src: deploy/nenya.service", "src: deploy/nenya.socket", "src: deploy/nenya.plist"} {
+	// The example config is pinned on purpose: the nenya-bin AUR package's
+	// PKGBUILD installs it out of the linux binary archive to
+	// /etc/nenya/config.json.example (CONTRACT.md 7.1 documents it as a
+	// member since the AUR source packages epic).
+	for _, member := range []string{
+		"src: deploy/nenya.service",
+		"src: deploy/nenya.socket",
+		"src: deploy/nenya.plist",
+		"src: examples/example.config.json",
+	} {
 		if !strings.Contains(archives, member) {
 			t.Errorf(".goreleaser.yml archives no longer declare %q (CONTRACT.md 7.1)", member)
 		}
-	}
-	if strings.Contains(archives, "example.config.json") {
-		t.Error(".goreleaser.yml archives must not ship an example config (CONTRACT.md 7.1)")
 	}
 	if !strings.Contains(archives, "id: linux") || !strings.Contains(archives, "id: darwin") {
 		t.Error(".goreleaser.yml should declare both linux and darwin archives")
@@ -87,9 +100,13 @@ func TestInstallerMatchesContract(t *testing.T) {
 // TestContractDocumentListsMembers guards the normative tables in CONTRACT.md
 // §7 so the contract, the release config, and the artifacts stay in sync.
 func TestContractDocumentListsMembers(t *testing.T) {
-	doc := repoFile(t, "CONTRACT.md")
+	// Anchored to the §7 region: a pin satisfied by text outside the
+	// release-artifacts chapter must not count.
+	doc := normText(section(t, repoFile(t, "CONTRACT.md"),
+		"## 7. Release artifacts", "## 8. Service units"))
 	for _, want := range []string{
 		"| `nenya` | all |",
+		"| `examples/example.config.json` | linux |",
 		"`deploy/nenya.service`, `deploy/nenya.socket`",
 		"`deploy/nenya.plist`",
 		"| `checksums.txt` | SHA-256 of every release artifact |",
