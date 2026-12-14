@@ -10,17 +10,37 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
-
-permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+      - "v*"
+  # Manual dispatch: publishes the AUR packages without a new tag — used
+  # for the first publish (nenya-git only) before the next tag ships a
+  # source archive. The aur job below handles dispatches; the release job
+  # itself is guarded to tag pushes.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to publish (vX.Y.Z); required when dispatching without a tag push"
+        required: false
+        type: string
+      packages:
+        description: "Comma-separated AUR packages to publish (default: nenya,nenya-git)"
+        required: false
+        type: string
+        default: "nenya,nenya-git"
 
 jobs:
   release:
+    # Tag pushes only: a manual dispatch must not re-run the release
+    # publisher (the aur job below handles dispatches).
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # Job-scoped permissions (not workflow-wide): the aur job below needs
+    # only contents: read, and handing it the release job's write scopes
+    # would be over-broad (zizmor excessive-permissions audit).
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
     # Deployment-protection gate: the job does not start (no build, no registry
     # login) until the required reviewer approves the pending deployment on the
     # run page. Even a tampered or redirected workflow cannot publish unattended.
@@ -32,9 +52,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Cache-free by design: a publishing pipeline must not read or write
-      # shared caches (zizmor cache-poisoning audit). The module is
-      # zero-dependency (empty go.sum), so a cold build costs seconds.
+      # The Go build is cache-free by design: the release pipeline must not
+      # read caches that a PR could have poisoned (zizmor cache-poisoning
+      # audit). The module is zero-dependency (empty go.sum), so a cold build
+      # costs seconds. The container build below does use the GHA cache, but
+      # this job runs only on tag pushes — never on pull_request — so there
+      # is no PR-writable cache surface.
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
@@ -163,3 +186,104 @@ jobs:
             "nenya-${VERSION}-linux-amd64.spdx.json" \
             "nenya-${VERSION}-linux-arm64.spdx.json" \
             --clobber
+
+  # Publishes the AUR packages (nenya + nenya-git) after the release job
+  # has shipped the release assets the source package builds from. On
+  # workflow_dispatch it runs standalone from main — the first publish
+  # (nenya-git only) happens before the next tag ships a source archive.
+  # The release environment approval gate applies to this job too: a
+  # rejected deployment leaves the AUR untouched.
+  aur:
+    needs: release
+    if: >-
+      always() &&
+      (
+        (github.event_name == 'push' && needs.release.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped')
+      )
+    runs-on: ubuntu-latest
+    # Digest-pinned archlinux image: the manifest-list digest below was
+    # verified against the registry's Docker-Content-Digest header for
+    # docker.io/library/archlinux:base-devel on 2026-12-14.
+    container: archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
+    environment: release
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    # Serializes AUR pushes: a tag-push run and a manual dispatch run never
+    # race on the same AUR git repos (a racing push loses with a
+    # non-fast-forward rejection). Queued, not cancelled.
+    concurrency:
+      group: aur-publish
+      cancel-in-progress: false
+    steps:
+      - name: Preflight
+        # Fails in seconds instead of after the pacman/user setup: a
+        # dispatch without a version has no tag to read one from, and a
+        # missing AUR_KEY would otherwise only surface as an ssh clone
+        # failure. Values travel via env indirection (no template expansion
+        # in the run script); the secret check exposes a boolean, never the
+        # value.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+          HAS_AUR_KEY: ${{ secrets.AUR_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -z "$DISPATCH_VERSION" ]; then
+            echo "::error::workflow_dispatch requires the version input (vX.Y.Z) — a dispatch has no tag to read it from"
+            exit 1
+          fi
+          if [ "$HAS_AUR_KEY" != "true" ]; then
+            echo "::error::the AUR_KEY secret is not set on the release environment"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install packaging tooling
+        run: |
+          pacman -Syu --noconfirm --needed git openssh
+
+      - name: Create the non-root builder user
+        # makepkg and publish.sh refuse root; the checkout lands as the
+        # runner's UID, so the workspace must be handed to the builder.
+        run: |
+          useradd -m -s /bin/bash builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Configure the AUR commit identity
+        # The maintainer identity is public (PKGBUILD headers, goreleaser
+        # config); the container has no signing setup, so AUR commits are
+        # unsigned.
+        run: |
+          runuser -u builder -- git config --global user.name "Rafael Gumieri"
+          runuser -u builder -- git config --global user.email "rgumieri@gmail.com"
+
+      - name: Verify the pinned AUR host keys
+        run: |
+          runuser -u builder -- ssh-keygen -lf "$GITHUB_WORKSPACE/packaging/aur/aur_known_hosts"
+
+      - name: Publish the AUR packages
+        env:
+          AUR_KEY: ${{ secrets.AUR_KEY }}
+          # Env indirection instead of template expansion (zizmor
+          # template-injection audit): tag names and dispatch inputs are
+          # attacker-influenced text and must never be interpolated into
+          # the run script itself.
+          NENYA_AUR_VERSION: ${{ inputs.version || github.ref_name }}
+          NENYA_AUR_PACKAGES: ${{ inputs.packages || 'nenya,nenya-git' }}
+        run: |
+          set -euo pipefail
+          # ssh-agent is deliberately not used: publish.sh handles AUR_KEY
+          # itself (0600 temp file, IdentitiesOnly, pinned known_hosts —
+          # fixture-tested in test-publish.sh T6), so the setup does not
+          # depend on the runner's ~/.ssh.
+          runuser -u builder -- bash -s <<'PUBLISH'
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          packaging/aur/publish.sh --version "$NENYA_AUR_VERSION" --packages "$NENYA_AUR_PACKAGES"
+          PUBLISH

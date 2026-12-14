@@ -84,6 +84,19 @@ run = "go vet ./..."
 description = "Report unreachable-from-main symbols (input to the CI ratchet; version-pinned)"
 run = "go run golang.org/x/tools/cmd/deadcode@v0.52.0 ./..."
 
+[tasks."aur:check"]
+description = "Run the AUR packaging check harness for every package"
+run = '''
+for dir in packaging/aur/*/; do
+  [ -f "$dir/PKGBUILD" ] || continue
+  packaging/aur/check.sh "$(basename "$dir")"
+done
+'''
+
+[tasks."aur:publish"]
+description = "Publish the AUR packages (always dry-run first: mise run aur:publish -- --dry-run)"
+run = "packaging/aur/publish.sh"
+
 [tasks.quality]
 description = "Agent quality gate: lint + vet + race tests + deadcode report"
 depends = ["lint", "vet"]
