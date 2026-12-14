@@ -184,19 +184,25 @@ jobs:
     container: archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
     timeout-minutes: 20
     steps:
+      # git MUST be installed before the checkout: the base-devel image
+      # has none, and actions/checkout without git on PATH silently falls
+      # back to a REST-API archive download that produces NO .git
+      # directory — which silently broke the change detection below (git
+      # diff degraded to --no-index usage inside an `if`, so every PR
+      # detected no changes and skipped the gated steps).
+      - name: Install packaging tooling
+        run: |
+          pacman -Syu --noconfirm --needed git go shellcheck namcap curl tar zstd
+
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install packaging tooling
-        run: |
-          pacman -Syu --noconfirm --needed git go shellcheck namcap curl tar zstd
-
       - name: Create the non-root builder user
-        # makepkg refuses root; the checkout lands as the runner's UID, so
-        # the workspace must be handed to the builder before the gated
-        # steps run.
+        # makepkg refuses root; the checkout lands as the container's
+        # default user (root), so the workspace must be handed to the
+        # builder before the gated steps run.
         run: |
           useradd -m -s /bin/bash builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
@@ -211,6 +217,15 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # git diff below needs a real checkout: without git at checkout
+          # time actions/checkout leaves no .git behind, and this diff
+          # fails with a --no-index usage error whose exit status an `if`
+          # swallows — the gated steps would silently never run again
+          # (the pre-fix behavior). Fail loudly instead.
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::error::workspace is not a git checkout (actions/checkout REST-API fallback — install git before the checkout step)"
+            exit 1
+          fi
           if git diff --name-only "origin/$BASE_REF"...HEAD -- \
               packaging/aur .goreleaser.yml \
               .github/workflows/ci.yml .github/workflows/release.yml | grep -q .; then
