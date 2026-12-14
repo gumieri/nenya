@@ -160,11 +160,19 @@ func (p *Proxy) attemptContextLimitSummarization(ctx context.Context, ctxLogger 
 	// The canary marker (a trailing system message) is part of the
 	// original conversation but is not summarizable content: re-append
 	// it verbatim so the tripwire stays armed on the summarized retry.
-	if canary.Token != "" {
+	// Marker is the exact wire form this request carried (a configured
+	// template must never be re-derived from defaults).
+	if canary.Token != "" && canary.Marker != "" {
 		summarized = append(summarized, map[string]interface{}{
 			"role":    "system",
-			"content": pipeline.CanaryMarker(canary.Token),
+			"content": canary.Marker,
 		})
+	} else if canary.Token != "" {
+		// Token without a rendered Marker cannot be re-appended in a
+		// recognizable form: disarm LOUDLY for the retried conversation
+		// (the InjectCanary contract — unreachable for production
+		// constructors, which always set both).
+		gw.Logger.Warn("canary present but its rendered marker is missing; tripwire disarmed for the summarized retry")
 	}
 	newPayload["messages"] = summarized
 	return newPayload, nil
@@ -185,7 +193,7 @@ func canarySafeMessages(messages []interface{}, canary pipeline.CanarResult) []i
 			filtered = append(filtered, m)
 			continue
 		}
-		if msg["content"] == pipeline.CanaryMarker(canary.Token) {
+		if msg["content"] == canary.Marker && canary.Marker != "" {
 			continue
 		}
 		switch text := msg["content"].(type) {

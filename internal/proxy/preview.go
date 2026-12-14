@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/nenya/config"
@@ -151,6 +152,17 @@ func (p *Proxy) runPreviewStages(gw *gateway.NenyaGateway, req *pipeline.Interce
 	if err != nil {
 		return nil, err
 	}
+	// Preview parity: the preview must classify the gateway's own canary
+	// marker identically to the live chain, so it derives the matcher
+	// from the same live configuration and FAILS CLOSED on derivation
+	// error (503 via the handler), exactly like the serving chain build —
+	// a degraded preview would report classifications (exemptions) the
+	// live gateway can never have. Unreachable post-validation.
+	markerRe, markerErr := pipeline.CanaryMarkerMatcher(gw.Config.Governance.Canary.EffectivePrefix(), gw.Config.Governance.Canary.EffectiveTemplate())
+	if markerErr != nil {
+		return nil, fmt.Errorf("canary marker matcher: %w", markerErr)
+	}
+	injection.SetGatewayMarkerMatcher(markerRe)
 	stage, procErr := runPreviewStage("injection", injection, req)
 	if procErr != nil {
 		return nil, procErr

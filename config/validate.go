@@ -2516,18 +2516,123 @@ func validateMCPGuardConfig(cfg *Config) []string {
 	return errs
 }
 
+// canaryPrefixRe constrains governance.canary.prefix to an uppercase
+// namespace ending in a dash (the full token is Prefix + 32 lowercase
+// hex chars).
+var canaryPrefixRe = regexp.MustCompile(`^[A-Z][A-Z0-9-]{2,23}-$`)
+
+// canaryNegationRe rejects prohibition wording in
+// governance.canary.template: negations prime the model to report the
+// marker instead of ignoring it (the acknowledgment failure the
+// positive-conditional default replaces). The lexicon includes the
+// common bypass spellings: typographic apostrophes (don’t/won’t),
+// hyphenated do-not, and the formal register (shall not, prohibited,
+// disallowed) — a template smuggling any of these re-creates the
+// acknowledgment noise this key exists to iterate away.
+var canaryNegationRe = regexp.MustCompile(`(?i)\b(?:never|do[-\s]?not|don['’]t|won['’]t|must\s+not|shall\s+not|cannot|can['’]t|forbidden|prohibited|disallowed)\b`)
+
+// canaryControlRe rejects control characters (C0, DEL) and the Unicode
+// line/paragraph separators in governance.canary.template: a newline
+// breaks the whole-text harness matcher, and other control bytes would
+// ship literally inside the marker to providers (render and matcher stay
+// consistent either way — detection is unaffected — but the marker must
+// be a single clean line).
+var canaryControlRe = regexp.MustCompile(`[\x00-\x1f\x7f\x{2028}\x{2029}]`)
+
+// canaryTemplateHead is the required envelope head of
+// governance.canary.template: shared by the stable-history census, the
+// Anthropic adapter's trailing-marker exclusion and the NENYA-186
+// gateway-marker matcher.
+const canaryTemplateHead = CanaryEnvelopePrefix + "{token}"
+
+// canaryTemplateMaxLen bounds governance.canary.template.
+const canaryTemplateMaxLen = 240
+
+// CanaryTemplateShapeIssues returns the shape-invariant violations of a
+// canary template as UNPREFIXED reasons: envelope head, exactly one
+// {token} placeholder, no stray braces, no control characters, byte
+// cap, negation lexicon, security keyword. This is the single source of
+// the shape rules — validateCanaryTemplate prefixes each reason with
+// the config key, and the pipeline's matcher derivation
+// (pipeline.CanaryMarkerMatcher) refuses any template this function
+// flags — so the validator and the derived matcher can never disagree
+// about what a valid template is. Trim basis: the head check tolerates
+// edge whitespace (the harness matcher matches the whole TRIMMED text);
+// every other check applies to the RAW value, because the template
+// ships verbatim into the marker — a template padded past the byte cap
+// is rejected even when its trimmed core would fit.
+func CanaryTemplateShapeIssues(template string) []string {
+	var issues []string
+	trimmed := strings.TrimSpace(template)
+	if !strings.HasPrefix(trimmed, canaryTemplateHead) {
+		issues = append(issues, fmt.Sprintf("must start with %q — the envelope is shared by the trailing-marker census, the Anthropic adapter and the NENYA-186 harness matcher (see DefaultCanaryTemplate)", canaryTemplateHead))
+	}
+	if n := strings.Count(template, "{token}"); n != 1 {
+		issues = append(issues, fmt.Sprintf("must carry exactly one {token} placeholder, found %d", n))
+	} else if idx := strings.Index(template, "{token}"); idx >= 0 {
+		rest := template[:idx] + template[idx+len("{token}"):]
+		if strings.ContainsAny(rest, "{}") {
+			issues = append(issues, "{token} is the only placeholder — other braces would be rendered literally")
+		}
+	}
+	if strings.ContainsAny(template, "\n\r") || canaryControlRe.MatchString(template) {
+		issues = append(issues, "must be a single line without control characters (the harness matcher matches whole trimmed text)")
+	}
+	if len(template) > canaryTemplateMaxLen {
+		issues = append(issues, fmt.Sprintf("%d bytes exceeds the %d-byte cap", len(template), canaryTemplateMaxLen))
+	}
+	if hit := canaryNegationRe.FindString(template); hit != "" {
+		issues = append(issues, fmt.Sprintf("prohibition wording %q — negations prime the model to report the marker; phrase the disclosure condition positively (see DefaultCanaryTemplate)", hit))
+	}
+	if strings.Contains(strings.ToLower(template), "canary") {
+		issues = append(issues, `must not contain the word "canary" — models recognize the term and acknowledge the marker in output`)
+	}
+	return issues
+}
+
+// validateCanaryTemplate checks one governance.canary.template value
+// against the shape invariants the derived matchers rely on (shared
+// rule set in CanaryTemplateShapeIssues). Every rule exists because
+// violating it has a live failure mode: a missing envelope head
+// desynchronizes the census/adapter/harness matchers; a second
+// placeholder renders garbage; a newline breaks the whole-text harness
+// matcher; negation wording and the word "canary" prime acknowledgment
+// (the exact noise this config surface exists to iterate away).
+func validateCanaryTemplate(template string) []string {
+	var errs []string
+	for _, issue := range CanaryTemplateShapeIssues(template) {
+		errs = append(errs, "governance.canary.template: "+issue)
+	}
+	return errs
+}
+
 // validateCanaryConfig checks the tripwire action value (a typo would
-// silently degrade block to log at runtime).
+// silently degrade block to log at runtime) and the optional
+// prefix/template overrides (fail-closed on load AND reload: a
+// malformed template would desynchronize the derived matchers).
 func validateCanaryConfig(cfg *Config) []string {
-	if cfg.Governance.Canary == nil {
+	canary := cfg.Governance.Canary
+	if canary == nil {
 		return nil
 	}
-	switch cfg.Governance.Canary.Action {
+	var errs []string
+	switch canary.Action {
 	case "", CanaryActionLog, CanaryActionBlock:
-		return nil
 	default:
-		return []string{fmt.Sprintf("governance.canary.action: invalid value %q, must be empty, \"log\", or \"block\"", cfg.Governance.Canary.Action)}
+		errs = append(errs, fmt.Sprintf("governance.canary.action: invalid value %q, must be empty, \"log\", or \"block\"", canary.Action))
 	}
+	if prefix := canary.Prefix; prefix != "" {
+		if !canaryPrefixRe.MatchString(prefix) {
+			errs = append(errs, fmt.Sprintf("governance.canary.prefix: %q must be an uppercase namespace ending in a dash (^[A-Z][A-Z0-9-]{2,23}-$), e.g. %q", prefix, DefaultCanaryPrefix))
+		}
+		if strings.Contains(strings.ToLower(prefix), "canary") {
+			errs = append(errs, `governance.canary.prefix: must not contain the word "canary" — models recognize the term and acknowledge the marker in output`)
+		}
+	}
+	if canary.Template != "" {
+		errs = append(errs, validateCanaryTemplate(canary.Template)...)
+	}
+	return errs
 }
 
 // isNumericHost reports whether every dot-separated label parses as a

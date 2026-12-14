@@ -1714,6 +1714,10 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 		AgentName: agentName,
 		// The client axis of the (client, target) pair (NENYA-179).
 		SourceFormat: sourceFormat,
+		// The live canary token namespace: the stable-history census and
+		// the adapter's trailing-marker exclusion must agree with the
+		// marker InjectCanary rendered for this request (AUD-47/NENYA-254).
+		CanaryPrefix: gw.Config.Governance.Canary.EffectivePrefix(),
 		// Auto cache-breakpoint anchoring stands down on a compacted
 		// history (NENYA-185).
 		WindowCompacted: windowCompacted,

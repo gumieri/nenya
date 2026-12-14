@@ -53,22 +53,20 @@ var harnessEnvelopeTags = []struct {
 	{harnessKindOther, "<additional_tools>", "</additional_tools>"},
 }
 
-// gatewayCanaryMarkerRe matches the gateway's own canary trailer exactly:
-// CanaryMarker = "\n[internal-ref] NENYA-CANARY-<32 hex> [do not modify]".
-// The structured match matters: a prefix-only test would exempt any message
-// that merely starts with the literal (NENYA-186 review).
-var gatewayCanaryMarkerRe = regexp.MustCompile(
-	`^\[internal-ref\] NENYA-CANARY-[0-9a-f]{32} \[do not modify\]$`)
-
 // classifyHarnessEnvelope reports whether text is entirely harness scaffolding
 // and, if so, which kind (the first envelope's kind). Whitespace between and
-// around envelopes is allowed.
-func classifyHarnessEnvelope(text string) (harnessEnvelopeKind, bool) {
+// around envelopes is allowed. gatewayMarker is the matcher derived from the
+// LIVE canary configuration (pipeline.CanaryMarkerMatcher); nil falls back to
+// the code-default matcher.
+func classifyHarnessEnvelope(text string, gatewayMarker *regexp.Regexp) (harnessEnvelopeKind, bool) {
 	rest := strings.TrimSpace(text)
 	if rest == "" {
 		return "", false
 	}
-	if gatewayCanaryMarkerRe.MatchString(rest) {
+	if gatewayMarker == nil {
+		gatewayMarker = defaultGatewayMarkerRe
+	}
+	if gatewayMarker.MatchString(rest) {
 		return harnessKindGateway, true
 	}
 	first := harnessEnvelopeKind("")
@@ -106,8 +104,10 @@ func nextHarnessSpan(text string) (harnessEnvelopeKind, int, bool) {
 // message that is exactly one or more well-formed envelopes. Tool-role output,
 // the legacy `function` role, assistant turns, and multimodal content arrays
 // are never scaffolding — an envelope smuggled through fetched tool output or
-// inside an array stays ordinary untrusted text.
-func harnessSurface(msg map[string]interface{}) (string, harnessEnvelopeKind, bool) {
+// inside an array stays ordinary untrusted text. gatewayMarker is the
+// matcher derived from the live canary configuration; nil falls back to the
+// code-default matcher.
+func harnessSurface(msg map[string]interface{}, gatewayMarker *regexp.Regexp) (string, harnessEnvelopeKind, bool) {
 	role, _ := msg["role"].(string)
 	// developer is system-class (7db825aa): a developer-role message that
 	// is entirely well-formed scaffolding gets the same injection-action
@@ -120,7 +120,7 @@ func harnessSurface(msg map[string]interface{}) (string, harnessEnvelopeKind, bo
 	if !ok || text == "" {
 		return "", "", false
 	}
-	kind, isHarness := classifyHarnessEnvelope(text)
+	kind, isHarness := classifyHarnessEnvelope(text, gatewayMarker)
 	if !isHarness {
 		return "", "", false
 	}

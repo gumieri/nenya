@@ -1014,6 +1014,10 @@ func ExecuteMCPCallsWithUnavailable(h Host, in mcpExecOptions) []*mcp.CallToolRe
 
 	results := make([]*mcp.CallToolResult, len(calls))
 	var wg sync.WaitGroup
+	// The acknowledgment counter is latched per REQUEST (Plane NENYA-453):
+	// a batch where every call's arguments carry a cue records exactly
+	// once. The goroutines race for the latch — sync.Once arbitrates.
+	var argsAckOnce sync.Once
 
 	for i, call := range calls {
 		wg.Add(1)
@@ -1039,7 +1043,10 @@ func ExecuteMCPCallsWithUnavailable(h Host, in mcpExecOptions) []*mcp.CallToolRe
 			// closed); log action records and allows. The scan runs even
 			// for a non-injected tool (below): the arguments are still an
 			// egress channel worth recording.
-			tripped, refuse := h.ScanToolArgsCanary(canary, c.Arguments, gw.Metrics, ctxLogger, c.Name)
+			tripped, ack, refuse := h.ScanToolArgsCanary(canary, c.Arguments, gw.Metrics, ctxLogger, c.Name)
+			if ack {
+				argsAckOnce.Do(func() { gw.Metrics.RecordCanaryAcknowledgment("tool_args") })
+			}
 			if refuse {
 				results[idx] = &mcp.CallToolResult{
 					Content: []mcp.ContentBlock{{Type: "text", Text: "[blocked by egress policy: canary detected in tool arguments]"}},

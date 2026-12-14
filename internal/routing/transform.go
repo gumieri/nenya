@@ -63,6 +63,13 @@ type TransformDeps struct {
 	// keys on (NENYA-179).
 	SourceFormat string
 
+	// CanaryPrefix is the LIVE canary token namespace for this request:
+	// the stable-history census and the adapter's trailing-marker
+	// exclusion must agree with what pipeline.InjectCanary rendered for
+	// the same configuration (AUD-47 / NENYA-254). Empty resolves to the
+	// pipeline default (effectiveCanaryPrefix).
+	CanaryPrefix string
+
 	// WindowCompacted reports that the content pipeline rewrote the history
 	// (window compaction) for this request. Auto cache-breakpoint injection
 	// stands down when it is set: the compacted head is a gateway-produced
@@ -80,6 +87,17 @@ func (d TransformDeps) log() *slog.Logger {
 		return nilLogger
 	}
 	return d.Logger
+}
+
+// effectiveCanaryPrefix resolves the live canary token namespace: the
+// configured CanaryPrefix when set, the code default otherwise.
+// Zero-value TransformDeps (tests, narrow callers) must still recognize the
+// DEFAULT wire form — only explicit configuration changes the namespace.
+func (d TransformDeps) effectiveCanaryPrefix() string {
+	if d.CanaryPrefix == "" {
+		return config.DefaultCanaryPrefix
+	}
+	return d.CanaryPrefix
 }
 
 func InjectAPIKeyWithGateway(providerName string, gw interface {
@@ -693,7 +711,7 @@ func applyAutoCacheBreakpoints(deps TransformDeps, payload map[string]interface{
 		deps.Metrics.RecordAutoCacheBreakpoint("skipped_client_marks")
 		return
 	}
-	stableMessages := countStableHistoryMessages(payload)
+	stableMessages := countStableHistoryMessages(payload, deps.effectiveCanaryPrefix())
 	if stableMessages < 2 {
 		deps.Metrics.RecordAutoCacheBreakpoint("skipped_one_shot")
 		return
@@ -715,7 +733,9 @@ func applyAutoCacheBreakpoints(deps TransformDeps, payload map[string]interface{
 // countStableHistoryMessages counts the request's messages that are real
 // conversation turns: the gateway's own trailing canary marker is not history,
 // so a one-shot request with a canary stays one-shot (NENYA-185 review).
-func countStableHistoryMessages(payload map[string]interface{}) int {
+// canaryPrefix is the LIVE token namespace — it must agree with the marker
+// InjectCanary rendered for this request (AUD-47 / NENYA-254).
+func countStableHistoryMessages(payload map[string]interface{}, canaryPrefix string) int {
 	msgs, ok := payload["messages"].([]interface{})
 	if !ok {
 		return 0
@@ -729,7 +749,7 @@ func countStableHistoryMessages(payload map[string]interface{}) int {
 		// The SAME matcher the adapter uses for trailing-context markers
 		// (AUD-47 / NENYA-254): only the enveloped trailer is gateway-
 		// produced; a bare quoted token is real conversation history.
-		if content, ok := msg["content"].(string); ok && pipeline.MatchesTrailingMarker(content, []string{pipeline.CanaryPrefix}) {
+		if content, ok := msg["content"].(string); ok && pipeline.MatchesTrailingMarker(content, []string{canaryPrefix}) {
 			continue
 		}
 		stable++
@@ -806,7 +826,7 @@ func convertToAnthropicFormat(deps TransformDeps, payload map[string]interface{}
 	opts := adapter.CacheOpts{
 		// The egress canary marker varies every request: keep it out of
 		// the cache-marked system block (NENYA-171).
-		TrailingContextMarkers: []string{pipeline.CanaryPrefix},
+		TrailingContextMarkers: []string{deps.effectiveCanaryPrefix()},
 		System:                 cacheSystem,
 		Tools:                  cacheTools,
 		Messages:               cacheMessages,

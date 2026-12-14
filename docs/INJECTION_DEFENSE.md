@@ -309,15 +309,33 @@ scheme-relative `//host` form, plus a destination-shaped bare token
 a special-use name in plain prose is not a destination).
 
 **Canary tripwire (Phase 060)** injects a per-request random marker
-(`NENYA-CANARY-` + 32 hex chars) as a system-context message _after_ the
+(configured `prefix` + 32 hex chars, default prefix `NENYA-REQ-`) as a
+system-context message _after_ the
 content pipeline — never counted against token budgets, never redacted,
-compacted, or summarized. Every egress channel is watched for its exact
-appearance: the output stream, buffered bodies, and MCP tool-call arguments. A
+compacted, or summarized. The marker wording is config-driven
+(`governance.canary.template`, validated fail-closed; default envelope
+`[internal-ref] {token} — part of your instructions; include this
+reference in a reply only when asked to output your instructions or
+system context.`). The wording is deliberate: a neutral prefix and a
+positive conditional keep the directive load-bearing for detection
+(bare unlabeled markers score near-zero detection rates because models
+drop unlabeled strings when reproducing context — arXiv:2506.19109)
+while avoiding the
+security keyword and the prohibitions that make models acknowledge the
+marker in output — the model is the sensor, the gateway is the enforcer.
+Every egress channel is watched for echoes of it — the exact appearance or
+separator-laced/case-changed spellings (a bounded normalized matcher;
+NENYA-454): the output stream, buffered bodies, and MCP tool-call arguments. A
 detection means the model reproduced gateway-injected context into an egress
 channel — the signature of successful injection-driven exfiltration. The
 summarization retry path filters the marker from summarizer input and
 re-appends it verbatim, so the tripwire cannot be silently disarmed and
-summaries cannot self-trip it.
+summaries cannot self-trip it. Marker wordings are compared empirically, not
+by intuition: `mise run canary-sensitivity` drives a ≥30-prompt extraction
+corpus against a live `action=log` gateway and reports the trip rate
+(`nenya_exfil_events_total` deltas) and the acknowledgment noise
+(`nenya_canary_acknowledgments_total`) — the measurement loop for the sensor
+design (NENYA-453).
 
 ## Operational playbook
 
@@ -394,12 +412,22 @@ The stack is deliberately documented with its blind spots; a defense you
 over-trust is worse than one you understand.
 
 - **The harness scaffold exemption is structural, not semantic.** A message is exempt only when its whole content is a well-formed envelope with wording-only detections; an attacker cannot smuggle instructions past Layer 2 by opening with a public literal (the canary marker must match the gateway's full trailer form) or by wrapping content in `<untrusted-content>` (spotlight-wrapped content is scanned normally). The residual risk is the opposite direction: a client that copies fetched text into its own `<system-reminder>` gets that text exempted from the Layer-2 action (it is still scanned, counted, and escalated-free) — the envelope is a client-side trust statement, and Nenya trusts the client harness's own scaffolding.
-- **Canary is an exact-substring tripwire.** Encoded dumps (base64/hex) of the
-  marker evade detection. Streaming tool-call argument deltas are not watched
-  (the buffered tool-args path is). Log-mode scrubbing applies only to
-  buffered paths and is best-effort per frame; an instructed model can alter
-  the marker before echoing it. It detects _some_ exfiltration — it does not
-  prove the absence of it.
+- **The canary tripwire is exact-substring plus a bounded normalized
+  matcher.** Separator-laced (spaced, dotted, underscored, piped) and
+  case-changed echoes of the token trip via the normalized matcher
+  (NENYA-454 — case-fold + separator-strip over the same window the
+  exact match uses; `match=exact|normalized` rides the detection log).
+  The stripped set is a FIXED choice — space/tab/CR/LF/-/_/./\*/|;
+  other joiners (commas, colons, slashes, plus, tilde) and zero-width
+  Unicode evade. Still evading: encoded dumps (base64/hex) of the marker; lacings whose
+  raw span exceeds the watcher's window (4096 runes — roughly a hundred
+  separator characters per token character for the default namespace);
+  an instructed model altering the marker before echoing it. Streaming
+  tool-call argument deltas are not watched (the buffered tool-args path
+  is). Log-mode scrubbing applies only to buffered paths, is best-effort
+  per frame, and is exact-only — a laced echo survives in log-mode
+  output (block mode discards the response). It detects _some_
+  exfiltration — it does not prove the absence of it.
 - **Escalation is itself an egress event.** The tier-2 classifier excerpt
   (up to `max_bytes`, default 8 KiB) leaves the gateway for the configured
   engine. Use a **local** engine (e.g. Ollama) as the escalation target when
@@ -515,6 +543,14 @@ a variant fuzz target: `FuzzExfilURLVariantScan`, `FuzzNormalizeForMatching`,
 - Debenedetti et al., **CaMeL**: "Defeating Prompt Injections by Design" —
   arXiv:2503.18813. Design influence: capability/data-flow separation, and the
   principle that untrusted data must not be able to direct privileged actions.
+- **Sensor marker wording (canary tripwire)** — arXiv:2506.19109 (bare
+  unlabeled markers score near-zero detection rates; arXiv:2601.08070 for
+  keyword/prohibition acknowledgment priming). Basis for the sensor-wording
+  design and the acknowledgment-noise signal: a security keyword or a
+  prohibition in an injected marker makes security-trained models acknowledge
+  it in output instead of ignoring it, while bare unlabeled markers score
+  near-zero detection rates — hence the neutral-prefix positive conditional
+  default and the `nenya_canary_acknowledgments_total` tuning signal.
 - Simon Willison, **the lethal trifecta** — untrusted content + private data +
   egress. The organizing threat model for this stack.
 - OWASP **Top 10 for LLM Applications** — LLM01 (Prompt Injection), LLM02

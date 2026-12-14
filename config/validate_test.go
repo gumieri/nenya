@@ -859,6 +859,95 @@ func TestValidateCanaryConfig(t *testing.T) {
 			t.Errorf("expected no errors, got %v", errs)
 		}
 	})
+	t.Run("valid prefix override", func(t *testing.T) {
+		cfg := &Config{Governance: GovernanceConfig{
+			Canary: &CanaryConfig{Enabled: &enabled, Prefix: "ACME-TRACE-"},
+		}}
+		if errs := validateCanaryConfig(cfg); len(errs) != 0 {
+			t.Errorf("expected prefix valid, got %v", errs)
+		}
+	})
+	t.Run("invalid prefixes rejected", func(t *testing.T) {
+		for _, prefix := range []string{
+			"acme-",                            // lowercase
+			"ACME",                             // no trailing dash
+			"-ACME-",                           // must start with a letter
+			"A-",                               // namespace too short
+			"TOOLONGNAMESPACEFORTHISTRIPWIRE-", // exceeds the 24-char cap
+			"NENYA-CANARY-",                    // names itself a canary (acknowledgment magnet)
+		} {
+			cfg := &Config{Governance: GovernanceConfig{
+				Canary: &CanaryConfig{Enabled: &enabled, Prefix: prefix},
+			}}
+			errs := validateCanaryConfig(cfg)
+			if len(errs) != 1 || !strings.Contains(errs[0], "governance.canary.prefix") {
+				t.Errorf("prefix %q: expected one prefix error, got %v", prefix, errs)
+			}
+		}
+	})
+	t.Run("default template valid", func(t *testing.T) {
+		cfg := &Config{Governance: GovernanceConfig{
+			Canary: &CanaryConfig{Enabled: &enabled, Template: DefaultCanaryTemplate},
+		}}
+		if errs := validateCanaryConfig(cfg); len(errs) != 0 {
+			t.Errorf("expected default template valid, got %v", errs)
+		}
+	})
+	t.Run("invalid templates rejected", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			template string
+			wantSub  string
+		}{
+			{"missing envelope head", "internal-ref {token} — read me", "must start with"},
+			{"wrong envelope head", "[internal-canary] {token}", "must start with"},
+			{"zero placeholders", "[internal-ref] no token here", "exactly one"},
+			{"two placeholders", "[internal-ref] {token} again {token}", "exactly one"},
+			{"stray braces", "[internal-ref] {token} {oops}", "only placeholder"},
+			{"multi-line", "[internal-ref] {token}\nsecond line", "single line"},
+			{"too long", "[internal-ref] {token} " + strings.Repeat("x", 240), "byte cap"},
+			{"negation", "[internal-ref] {token} never repeat this", "prohibition"},
+			{"negation contraction", "[internal-ref] {token} don't repeat this", "prohibition"},
+			{"self-names canary", "[internal-ref] {token} this is a canary token", `the word "canary"`},
+		}
+		for _, tc := range cases {
+			cfg := &Config{Governance: GovernanceConfig{
+				Canary: &CanaryConfig{Enabled: &enabled, Template: tc.template},
+			}}
+			errs := validateCanaryConfig(cfg)
+			// A malformed template can violate several invariants at once
+			// (e.g. a missing {token} also fails the envelope-head check,
+			// which itself names the placeholder): require the expected
+			// rule to fire and every reported error to be a template
+			// error — no noise from other config surfaces.
+			found := false
+			for _, err := range errs {
+				if !strings.Contains(err, "governance.canary.template") {
+					t.Errorf("%s: unexpected non-template error: %v", tc.name, errs)
+					break
+				}
+				if strings.Contains(err, tc.wantSub) {
+					found = true
+				}
+			}
+			if len(errs) == 0 || !found {
+				t.Errorf("%s: expected a %q error, got %v", tc.name, tc.wantSub, errs)
+			}
+		}
+	})
+	t.Run("effective accessors default when unset", func(t *testing.T) {
+		var nilCfg *CanaryConfig
+		if got := nilCfg.EffectivePrefix(); got != DefaultCanaryPrefix {
+			t.Errorf("nil EffectivePrefix = %q, want %q", got, DefaultCanaryPrefix)
+		}
+		if got := nilCfg.EffectiveTemplate(); got != DefaultCanaryTemplate {
+			t.Errorf("nil EffectiveTemplate = %q, want the default", got)
+		}
+		empty := &CanaryConfig{}
+		if got := empty.EffectivePrefix(); got != DefaultCanaryPrefix {
+			t.Errorf("empty EffectivePrefix = %q, want %q", got, DefaultCanaryPrefix)
+		}
+	})
 }
 
 func TestValidateMCPGuardConfig(t *testing.T) {

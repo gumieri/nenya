@@ -182,7 +182,7 @@ func TestSkillEnvelopeCarriesCanaryCoverage(t *testing.T) {
 	if _, err := interceptor.Process(context.Background(), req); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
-	canary := InjectCanary(&config.CanaryConfig{Enabled: config.PtrTo(true)}, req.Payload)
+	canary := InjectCanary(&config.CanaryConfig{Enabled: config.PtrTo(true)}, nil, req.Payload)
 	if canary.Token == "" {
 		t.Fatalf("the canary did not inject")
 	}
