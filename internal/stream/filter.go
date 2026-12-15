@@ -620,11 +620,7 @@ func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, conten
 			if !ok || text == "" {
 				continue
 			}
-			field := "text"
-			if thought, _ := part["thought"].(bool); thought {
-				field = "thinking"
-			}
-			out, action := candidateFn(field, text)
+			out, action := candidateFn(geminiPartField(part), text)
 			if action == ActionBlock {
 				return true, rewrote
 			}
@@ -635,6 +631,20 @@ func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, conten
 		}
 	}
 	return false, rewrote
+}
+
+// geminiPartField returns the guarded-bucket field for a Gemini text
+// part: "thinking" for thought:true parts (the Gemini reasoning channel,
+// NENYA-458), "text" otherwise. Single source for the visitor and both
+// surface claimers — the visitor's emitted key and the recorded
+// surface's bucket must never drift (a one-site edit here would
+// silently break the pairing). An out-of-spec string-typed
+// thought:"true" classifies as visible — the strict direction, safe.
+func geminiPartField(part map[string]interface{}) string {
+	if thought, _ := part["thought"].(bool); thought {
+		return "thinking"
+	}
+	return "text"
 }
 
 // hasFilterableText reports whether forEachFilterableTextPart would visit

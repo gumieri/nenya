@@ -909,7 +909,7 @@ func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
 			if !ok || text == "" {
 				continue
 			}
-			thought, _ := part["thought"].(bool)
+			thought := geminiPartField(part) == "thinking"
 			if thought && claimedThought {
 				continue
 			}
@@ -998,7 +998,7 @@ func geminiSurfaceOf(parsed map[string]interface{}) (exfilSurface, bool) {
 			}
 			if text, ok := part["text"].(string); ok && text != "" {
 				s := exfilSurface{gemini: true, key: "text", pos: i}
-				if thought, _ := part["thought"].(bool); thought {
+				if geminiPartField(part) == "thinking" {
 					s.bucket = "thinking"
 				}
 				if idx, has := candidate["index"].(float64); has {
