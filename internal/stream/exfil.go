@@ -665,29 +665,35 @@ type exfilSurface struct {
 	gemini    bool   // candidates[].content.parts[].text (Gemini-native chunk)
 	responses bool   // Responses-format top-level string delta (NENYA-346)
 	key       string // the model-text field the content was read from
-	index     int    // repeated-element index (Anthropic content block, OpenAI choice, Gemini candidate — NENYA-457)
+	index     int    // repeated-element wire index (Anthropic content block, OpenAI choice, Gemini candidate, Responses output_index — NENYA-457)
 	hasIndex  bool
+	pos       int // the element's array position (identity fallback when the wire index is absent — NENYA-457 round 3)
 }
 
-// repeatIndex returns the recorded repeated-element index, defaulting to
-// 0 when the stream never carried one (the synthesized flush frame then
-// targets the first element, the same default the wire shapes imply).
+// repeatIndex returns the repeated-element identity for a synthesized
+// flush frame: the wire index when the chunk carried one, else the
+// element's array position — an index-less choices[1] flushes as index
+// 1, its positional identity (a client that asked for n>1 can attribute
+// it, and a multi-element stream that omits indices entirely is
+// out-of-spec anyway — NENYA-457 round 3).
 func (s exfilSurface) repeatIndex() int {
 	if s.hasIndex {
 		return s.index
 	}
-	return 0
+	return s.pos
 }
 
 // bucketKey returns the guarded-bucket key recorded for this surface —
-// the field, qualified by the repeated-element wire index when the chunk
-// carried one (exfilBucketKey naming; must stay in sync with the
-// visitor's axisFn side, NENYA-457 review).
+// the field, ALWAYS qualified with the element identity: the wire index
+// when present, the array position otherwise (exfilBucketKey naming).
+// Position-defaulting means an intermittent wire index cannot split one
+// logical stream across two buckets (NENYA-457 round 3). Must stay in
+// sync with the visitor's axisFn side.
 func (s exfilSurface) bucketKey() string {
 	if s.hasIndex {
 		return exfilBucketKey(s.key, s.index)
 	}
-	return s.key
+	return exfilBucketKey(s.key, s.pos)
 }
 
 // exfilSurfacesOf enumerates EVERY model-text surface a chunk carries
@@ -755,7 +761,11 @@ func exfilResponsesDoneSurfaces(parsed map[string]interface{}) []exfilSurface {
 		return nil
 	}
 	if text, ok := parsed["text"].(string); ok && text != "" {
-		return []exfilSurface{{responses: true, key: "text"}}
+		s := exfilSurface{responses: true, key: "text"}
+		if idx, has := parsed["output_index"].(float64); has {
+			s.index, s.hasIndex = int(idx), true
+		}
+		return []exfilSurface{s}
 	}
 	return nil
 }
@@ -804,7 +814,11 @@ func exfilDeltaSurfaces(parsed map[string]interface{}) []exfilSurface {
 // (responsesArgsDelta — the assembler + tool-args guards own those).
 func exfilResponsesSurface(parsed map[string]interface{}) []exfilSurface {
 	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
-		return []exfilSurface{{responses: true, key: "delta"}}
+		s := exfilSurface{responses: true, key: "delta"}
+		if idx, has := parsed["output_index"].(float64); has {
+			s.index, s.hasIndex = int(idx), true
+		}
+		return []exfilSurface{s}
 	}
 	return nil
 }
@@ -819,7 +833,7 @@ func exfilOpenAISurfaces(parsed map[string]interface{}) []exfilSurface {
 		return nil
 	}
 	var out []exfilSurface
-	for _, rawChoice := range choices {
+	for i, rawChoice := range choices {
 		choice, ok := rawChoice.(map[string]interface{})
 		if !ok {
 			continue
@@ -830,7 +844,7 @@ func exfilOpenAISurfaces(parsed map[string]interface{}) []exfilSurface {
 		}
 		for _, key := range exfilContentKeys {
 			if text, ok := delta[key].(string); ok && text != "" {
-				s := exfilSurface{key: key}
+				s := exfilSurface{key: key, pos: i}
 				if idx, has := choice["index"].(float64); has {
 					s.index, s.hasIndex = int(idx), true
 				}
@@ -847,7 +861,7 @@ func exfilOpenAISurfaces(parsed map[string]interface{}) []exfilSurface {
 func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
 	candidates, _ := parsed["candidates"].([]interface{})
 	var out []exfilSurface
-	for _, rawCandidate := range candidates {
+	for i, rawCandidate := range candidates {
 		candidate, ok := rawCandidate.(map[string]interface{})
 		if !ok {
 			continue
@@ -863,7 +877,7 @@ func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
 				continue
 			}
 			if text, ok := part["text"].(string); ok && text != "" {
-				s := exfilSurface{gemini: true, key: "text"}
+				s := exfilSurface{gemini: true, key: "text", pos: i}
 				if idx, has := candidate["index"].(float64); has {
 					s.index, s.hasIndex = int(idx), true
 				}
@@ -894,7 +908,11 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 	// STRING delta. Function-call argument deltas carry tool arguments,
 	// not model text, and are never claimed (responsesArgsDelta).
 	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
-		return exfilSurface{responses: true, key: "delta"}
+		s := exfilSurface{responses: true, key: "delta"}
+		if idx, has := parsed["output_index"].(float64); has {
+			s.index, s.hasIndex = int(idx), true
+		}
+		return s
 	}
 	if s, ok := openAIDeltaSurface(parsed); ok {
 		return s
@@ -916,7 +934,7 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 // candidate index for the flush shape.
 func geminiSurfaceOf(parsed map[string]interface{}) (exfilSurface, bool) {
 	candidates, _ := parsed["candidates"].([]interface{})
-	for _, rawCandidate := range candidates {
+	for i, rawCandidate := range candidates {
 		candidate, ok := rawCandidate.(map[string]interface{})
 		if !ok {
 			continue
@@ -932,7 +950,7 @@ func geminiSurfaceOf(parsed map[string]interface{}) (exfilSurface, bool) {
 				continue
 			}
 			if text, ok := part["text"].(string); ok && text != "" {
-				s := exfilSurface{gemini: true, key: "text"}
+				s := exfilSurface{gemini: true, key: "text", pos: i}
 				if idx, has := candidate["index"].(float64); has {
 					s.index, s.hasIndex = int(idx), true
 				}
@@ -951,7 +969,7 @@ func openAIDeltaSurface(parsed map[string]interface{}) (exfilSurface, bool) {
 	if !ok || len(choices) == 0 {
 		return exfilSurface{}, false
 	}
-	for _, rawChoice := range choices {
+	for i, rawChoice := range choices {
 		choice, ok := rawChoice.(map[string]interface{})
 		if !ok {
 			continue
@@ -964,7 +982,7 @@ func openAIDeltaSurface(parsed map[string]interface{}) (exfilSurface, bool) {
 		if !has {
 			continue
 		}
-		s := exfilSurface{key: key}
+		s := exfilSurface{key: key, pos: i}
 		if idx, hasIdx := choice["index"].(float64); hasIdx {
 			s.index, s.hasIndex = int(idx), true
 		}

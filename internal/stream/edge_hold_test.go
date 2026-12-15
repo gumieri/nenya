@@ -437,7 +437,9 @@ func TestExfilGuardForceEmitMultiByteIdentity(t *testing.T) {
 }
 
 // choiceDeltaText attributes the client-visible delta content of every
-// output frame to its choice index (multi-choice attribution).
+// output frame to its choice — by the wire index when the choice
+// carries one, else by its array POSITION (matching the guard bucket's
+// positional fallback, NENYA-457 round 3).
 func choiceDeltaText(t *testing.T, out string) map[int]string {
 	t.Helper()
 	byChoice := map[int]string{}
@@ -455,12 +457,12 @@ func choiceDeltaText(t *testing.T, out string) map[int]string {
 			continue
 		}
 		choices, _ := parsed["choices"].([]interface{})
-		for _, rawChoice := range choices {
+		for i, rawChoice := range choices {
 			choice, ok := rawChoice.(map[string]interface{})
 			if !ok {
 				continue
 			}
-			idx := 0
+			idx := i
 			if v, has := choice["index"].(float64); has {
 				idx = int(v)
 			}
@@ -500,6 +502,41 @@ func TestExfilGuardChoicesHoldIndependently(t *testing.T) {
 	}
 	if c1 := byChoice[1]; strings.Contains(c1, "127.0.0.1:8080") {
 		t.Fatalf("choices[1] violating URL leaked: %q", c1)
+	}
+}
+
+// The positional fallback: a stream whose choices carry NO wire index
+// (out-of-spec aggregators) must still hold per element — array
+// position is the axis, so choices[1]'s held tail stays off choices[0]
+// and flushes under choices[1]'s positional identity (repeatIndex →
+// position). Pre-fix every choice shared the field's plain bucket and
+// choices[0] received choices[1]'s withheld head (NENYA-457 round 3).
+func TestExfilGuardIndexlessChoicesHoldIndependently(t *testing.T) {
+	guard := stripGuard()
+	wire := strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"alpha "}},{"delta":{"content":"see ![x](http://"}}]}`,
+		`data: {"choices":[{"delta":{"content":"beta "}},{"delta":{"content":"127.0.0.1:8080/x) done"}}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	r := NewSSETransformingReader(strings.NewReader(wire), nil, context.Background())
+	r.SetExfilGuard(guard)
+	out, err := io.ReadAll(r)
+	if err != nil && err != io.EOF {
+		t.Fatalf("strip mode must complete the stream: %v", err)
+	}
+	byIndex := choiceDeltaText(t, string(out))
+	if got := byIndex[0]; got != "alpha beta " {
+		t.Fatalf("choices[0] corrupted by the interleaved hold (no wire index): %q", got)
+	}
+	if c1 := byIndex[1]; strings.Contains(c1, "127.0.0.1:8080") {
+		t.Fatalf("choices[1] violating URL leaked (no wire index): %q", c1)
+	}
+	// The held tail must flush under choices[1]'s positional identity:
+	// emitted head + flushed tail reconstruct its stream.
+	if got := byIndex[1]; !strings.Contains(got, "REMOVED") {
+		t.Fatalf("choices[1] held tail not flushed under its positional bucket (per-index: %v):\n%s", byIndex, string(out))
 	}
 }
 

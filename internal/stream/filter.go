@@ -310,9 +310,11 @@ func forEachFilterableTextPart(parsed map[string]interface{}, fn func(content st
 // that armed it. Keys: the delta's model-text field ("content",
 // "reasoning_content", "thinking", "text"), "delta" for
 // Responses-format top-level string deltas, "text" for Gemini parts —
-// each qualified with the repeated element's wire index when the chunk
-// carries one ("content#1" for choices[1], NENYA-457 review), so every
-// choice / candidate / content block guards as its own stream.
+// ALWAYS qualified with the element identity (NENYA-457 round 3): the
+// wire index when the chunk carries one, else the element's array
+// position ("content#1" for choices[1]), so every choice / candidate /
+// content block / Responses output item guards as its own stream and an
+// intermittent wire index cannot fragment a stream across buckets.
 func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if parsed == nil {
 		return false, false
@@ -385,7 +387,7 @@ func forEachAnthropicDeltaKey(parsed map[string]interface{}, fn func(key, conten
 	if !ok {
 		return false, false
 	}
-	return forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, parsed))
+	return forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, parsed, 0))
 }
 
 // forEachChoicesDeltaKey visits every OpenAI choice's delta with the
@@ -397,7 +399,7 @@ func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content 
 	if !ok {
 		return false, false
 	}
-	for _, rawChoice := range choices {
+	for i, rawChoice := range choices {
 		choice, ok := rawChoice.(map[string]interface{})
 		if !ok {
 			continue
@@ -406,7 +408,7 @@ func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content 
 		if !ok {
 			continue
 		}
-		b, r := forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, choice))
+		b, r := forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, choice, i))
 		if b {
 			return true, r
 		}
@@ -419,12 +421,18 @@ func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content 
 // string delta (NENYA-346). Function-call argument deltas carry tool
 // arguments, not model text, and are never visited
 // (responsesArgsDelta — the assembler + tool-args guards own those).
+// The visited key is qualified with the item's output_index when the
+// event carries one, so parallel output items guard as separate streams
+// (NENYA-457 round 3); content segments WITHIN one item share the
+// item's bucket — a one-item stream-of-parts merge accepted like the
+// Gemini same-candidate parts.
 func forEachResponsesStringDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	text, ok := parsed["delta"].(string)
 	if !ok || text == "" || responsesArgsDelta(parsed) {
 		return false, false
 	}
-	out, action := fn("delta", text)
+	idx, _ := wireElemIndex(parsed, "output_index")
+	out, action := fn(exfilBucketKey("delta", idx), text)
 	if action == ActionBlock {
 		return true, false
 	}
@@ -446,14 +454,15 @@ func forEachBlockStartTextKey(parsed map[string]interface{}, fn func(key, conten
 	if !ok {
 		return false, false
 	}
-	return forEachDeltaKey(cb, exfilContentKeys, axisFn(fn, parsed))
+	return forEachDeltaKey(cb, exfilContentKeys, axisFn(fn, parsed, 0))
 }
 
 // forEachResponsesDoneTextKey visits the complete text of a finished
 // Responses segment (response.output_text.done, NENYA-457): the delta
 // stream covered it piecemeal, but the done event's own text field is a
 // distinct copy the client renders — scanning it is safe (watchers
-// latch) and lets strip mode rewrite that copy too.
+// latch) and lets strip mode rewrite that copy too. Bucket-qualified by
+// output_index like the string delta (NENYA-457 round 3).
 func forEachResponsesDoneTextKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if typ, _ := parsed["type"].(string); typ != "response.output_text.done" {
 		return false, false
@@ -462,7 +471,8 @@ func forEachResponsesDoneTextKey(parsed map[string]interface{}, fn func(key, con
 	if !ok || text == "" {
 		return false, false
 	}
-	out, action := fn("text", text)
+	idx, _ := wireElemIndex(parsed, "output_index")
+	out, action := fn(exfilBucketKey("text", idx), text)
 	if action == ActionBlock {
 		return true, false
 	}
@@ -492,21 +502,23 @@ func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(key, c
 	return false, rewrote
 }
 
-// wireElemIndex reports the repeated-element index a chunk carries on
-// the wire (choice / candidate / Anthropic content-block "index") and
-// whether it was present.
-func wireElemIndex(m map[string]interface{}) (int, bool) {
-	idx, ok := m["index"].(float64)
+// wireElemIndex reports the index a chunk carries under the given wire
+// field ("index" for choice/candidate/content-block elements,
+// "output_index" for Responses items) and whether it was present.
+func wireElemIndex(m map[string]interface{}, field string) (int, bool) {
+	idx, ok := m[field].(float64)
 	if !ok {
 		return 0, false
 	}
 	return int(idx), true
 }
 
-// exfilBucketKey qualifies a model-text field with its repeated-element
-// wire index — the shared bucket naming for the guard's pending/window
-// state (via axisFn) and the reader's lastSurfaces bookkeeping (via
-// exfilSurface.bucketKey); the two sides must never drift.
+// exfilBucketKey qualifies a model-text field with its element identity
+// — the shared bucket naming for the guard's pending/window state (via
+// axisFn) and the reader's lastSurfaces bookkeeping (via
+// exfilSurface.bucketKey); the two sides must never drift. Always
+// qualified (NENYA-457 round 3): an intermittent wire index cannot split
+// one logical stream across two buckets.
 func exfilBucketKey(field string, idx int) string {
 	return field + "#" + strconv.Itoa(idx)
 }
@@ -514,14 +526,17 @@ func exfilBucketKey(field string, idx int) string {
 // axisFn scopes fn to one repeated element's guarded bucket (NENYA-457
 // review): each choice / candidate / content block is its own logical
 // stream, so the visited key is qualified with the element's wire
-// index. An element without a wire index shares the field's plain
-// bucket — a client cannot attribute index-less deltas either (accepted
-// degenerate case). Responses-format surfaces carry no element axis
-// (single positional stream per segment).
-func axisFn(fn func(key, content string) (string, FilterAction), m map[string]interface{}) func(key, content string) (string, FilterAction) {
-	idx, has := wireElemIndex(m)
+// index, falling back to the element's array position when the wire
+// omits it (pos — identical within a stream, so an intermittent wire
+// index cannot fragment a stream across buckets; NENYA-457 round 3).
+// Responses surfaces pass their output_index as pos. Allocation note
+// (NENYA-177): one closure per indexed element per chunk, guard path
+// only — acceptable; hoist to a per-chunk slice if a profile ever flags
+// it. Responses-format surfaces carry no array axis beyond output_index.
+func axisFn(fn func(key, content string) (string, FilterAction), m map[string]interface{}, pos int) func(key, content string) (string, FilterAction) {
+	idx, has := wireElemIndex(m, "index")
 	if !has {
-		return fn
+		idx = pos
 	}
 	return func(key, content string) (string, FilterAction) {
 		return fn(exfilBucketKey(key, idx), content)
@@ -533,10 +548,14 @@ func axisFn(fn func(key, content string) (string, FilterAction), m map[string]in
 // forEachFilterableTextPartKey). NENYA-457: every CANDIDATE is visited —
 // text on candidates[1..] is a model-text surface n>1 responses
 // deliver — and each candidate is scoped to its own guarded bucket
-// (axisFn), so a held tail never crosses between candidates.
+// (axisFn), so a held tail never crosses between candidates. Multiple
+// text parts of ONE candidate share the candidate's bucket: a tail
+// withheld from a thought-summary part can chain into the answer
+// part's next delta — accepted same-stream merge (one candidate is one
+// client-visible stream).
 func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	candidates, _ := parsed["candidates"].([]interface{})
-	for _, rawCandidate := range candidates {
+	for i, rawCandidate := range candidates {
 		candidate, ok := rawCandidate.(map[string]interface{})
 		if !ok {
 			continue
@@ -546,7 +565,7 @@ func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, conten
 			continue
 		}
 		parts, _ := content["parts"].([]interface{})
-		candidateFn := axisFn(fn, candidate)
+		candidateFn := axisFn(fn, candidate, i)
 		for _, rawPart := range parts {
 			part, ok := rawPart.(map[string]interface{})
 			if !ok {

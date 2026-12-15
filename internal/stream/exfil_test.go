@@ -301,7 +301,9 @@ func TestExfilGuardPerSurfaceHoldIsolation(t *testing.T) {
 	for _, tail := range tails {
 		keys[tail.Key] = true
 	}
-	if !keys["reasoning_content"] || !keys["content"] || len(tails) != 2 {
+	// Bucket keys are always element-qualified (NENYA-457 round 3): a
+	// single choice without a wire index is position 0.
+	if !keys["reasoning_content#0"] || !keys["content#0"] || len(tails) != 2 {
 		t.Fatalf("both buckets must flush on their own keys, got %+v", tails)
 	}
 }
