@@ -1700,6 +1700,17 @@ func (p *Proxy) bufferedCanaryScan(gw *gateway.NenyaGateway, w http.ResponseWrit
 	if hits.ack {
 		gw.Metrics.RecordCanaryAcknowledgment("buffered")
 	}
+	// NENYA-458: a reasoning-only echo is a counted detection that
+	// never blocks — metric + log with surface="reasoning", response
+	// proceeds. A mixed response (actionable hit too) is recorded once
+	// by the actionable branch below; the log line covers both.
+	if hits.reasoningHit && !hits.hit {
+		gw.Metrics.RecordExfilEvent("buffered")
+		gw.Logger.Warn("canary detected in buffered output",
+			"agent", agentName, "model", target.Model, "channel", "buffered",
+			"match", hits.matchKind, "surface", "reasoning")
+		return false, false
+	}
 	if !hits.hit {
 		return false, false
 	}

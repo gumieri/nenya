@@ -523,6 +523,28 @@ func exfilBucketKey(field string, idx int) string {
 	return field + "#" + strconv.Itoa(idx)
 }
 
+// canarySurfaceIsReasoning reports whether the visited model-text field
+// (the key grammar of exfilBucketKey: field[#element]) is the REASONING
+// channel — reasoning_content (OpenAI-style deltas), thinking (Anthropic
+// blocks), reasoning (Responses reasoning items). NENYA-458: an echo on
+// a reasoning surface is counted (metric + log) but never actionable —
+// thinking agents quoting the injected marker in their own reasoning are
+// benign for the user's own agent, and under block action a trip would
+// cut off benign streams. The empty key (raw bytes, tool arguments — no
+// field grammar) is actionable, fail-closed: only a positively
+// identified reasoning field relaxes the action.
+func canarySurfaceIsReasoning(key string) bool {
+	field := key
+	if i := strings.IndexByte(key, '#'); i >= 0 {
+		field = key[:i]
+	}
+	switch field {
+	case "reasoning_content", "thinking", "reasoning":
+		return true
+	}
+	return false
+}
+
 // axisFn scopes fn to one repeated element's guarded bucket (NENYA-457
 // review): each choice / candidate / content block is its own logical
 // stream, so the visited key is qualified with the element's wire

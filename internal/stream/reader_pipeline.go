@@ -223,8 +223,8 @@ func (r *SSETransformingReader) scanRawLineCanary(data []byte) {
 }
 
 func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) map[string]interface{} {
-	blocked, _ := forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
-		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {
+	blocked, _ := forEachFilterableTextPartKey(parsed, func(key, content string) (string, FilterAction) {
+		if _, action, _ := watcher.FilterContentOn(key, content); action == ActionBlock {
 			return content, ActionBlock
 		}
 		return content, ActionPass
@@ -239,14 +239,17 @@ func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) m
 // chunk through the watcher (all OpenAI choices, all Gemini candidates
 // and parts, the Anthropic delta and content_block_start text, Responses
 // text surfaces) and, after a log-mode trip, scrubs the marker sentence
-// and the bare token from every surface. Exported for the buffered MCP
-// replay (NENYA-457 gap 6), which evaluates whole frames outside the
-// streaming reader and previously saw only the first text surface per
-// frame. Returns whether the chunk carries a blocking verdict (callers
-// truncate) and whether any surface was rewritten (callers re-encode).
+// and the bare token from every surface. The visited surface key is
+// threaded to the watcher, so the reasoning channel is classified under
+// the NENYA-458 policy (counted, never actionable). Exported for the
+// buffered MCP replay (NENYA-457 gap 6), which evaluates whole frames
+// outside the streaming reader and previously saw only the first text
+// surface per frame. Returns whether the chunk carries a blocking
+// verdict (callers truncate) and whether any surface was rewritten
+// (callers re-encode).
 func ScanChunkForCanary(parsed map[string]interface{}, watcher *CanaryWatcher, marker, token string) (blocked, rewrote bool) {
-	return forEachFilterableTextPartKey(parsed, func(_ string, content string) (string, FilterAction) {
-		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {
+	return forEachFilterableTextPartKey(parsed, func(key, content string) (string, FilterAction) {
+		if _, action, _ := watcher.FilterContentOn(key, content); action == ActionBlock {
 			return content, ActionBlock
 		}
 		if watcher.Tripped && watcher.action == config.CanaryActionLog {
