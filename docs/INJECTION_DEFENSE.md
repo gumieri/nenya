@@ -343,7 +343,13 @@ marker in their own reasoning are benign for the user's own agent, and
 under `block` an actionable trip would cut off benign streams. Visible
 text and tool arguments keep the configured action, and a delta echoing
 in both channels blocks (the visible surface is scanned first and its
-verdict is decisive). A
+verdict is decisive). One edge kept explicit: raw Responses
+reasoning-summary deltas on the streaming relay still carry the shared
+`delta` key — the key doubles as the URL policy's guarded-bucket grammar,
+so re-keying summaries as reasoning means re-keying the guard's hold
+state too (tracked separately); the converted chat path (summaries
+surface as `reasoning_content`) and the buffered Responses walk
+(`summary`) already classify them as reasoning. A
 detection means the model reproduced gateway-injected context into an
 egress channel — the signature of successful injection-driven
 exfiltration. A tripped stream is never cached: the cache lookup
