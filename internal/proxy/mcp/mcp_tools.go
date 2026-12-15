@@ -1014,10 +1014,18 @@ func ExecuteMCPCallsWithUnavailable(h Host, in mcpExecOptions) []*mcp.CallToolRe
 
 	results := make([]*mcp.CallToolResult, len(calls))
 	var wg sync.WaitGroup
-	// The acknowledgment counter is latched per REQUEST (Plane NENYA-453):
-	// a batch where every call's arguments carry a cue records exactly
-	// once. The goroutines race for the latch — sync.Once arbitrates.
-	var argsAckOnce sync.Once
+	// The acknowledgment counter is latched per REQUEST (NENYA-457 gap
+	// 7): the MCP loop seeds one sync.Once per request
+	// (ForwardOptions.ArgsAck) and every batch and client-side call site
+	// shares it, so a multi-round request whose every round carries cues
+	// records exactly once. in.ArgsAck nil (direct-test constructions)
+	// falls back to a per-batch latch. The goroutines race for the latch
+	// — sync.Once arbitrates.
+	argsAckOnce := in.ArgsAck
+	if argsAckOnce == nil {
+		local := sync.Once{}
+		argsAckOnce = &local
+	}
 
 	for i, call := range calls {
 		wg.Add(1)

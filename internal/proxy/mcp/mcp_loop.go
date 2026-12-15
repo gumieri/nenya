@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nenya/config"
@@ -576,6 +577,14 @@ func ForwardToUpstreamWithMCP(h Host, gw *gateway.NenyaGateway,
 	totalToolCalls := 0
 	actualIter := 0
 
+	// NENYA-457 gap 7: the tool-args acknowledgment latch is REQUEST-
+	// scoped — one request records at most one tool-args acknowledgment
+	// no matter how many loop rounds, tool batches, or client-side
+	// (non-MCP) calls carry cues. Seeded once here so every round shares
+	// the same Once.
+	var argsAck sync.Once
+	opts.ArgsAck = &argsAck
+
 	// NENYA-370: stream-through eligibility is request-scoped — the agent
 	// opt-in, an OpenAI-family client format, no canary marker (the tripwire
 	// needs the full-buffer verdict), and no egress guard. The tap forwards
@@ -765,6 +774,41 @@ func handleMCPBufferOutcome(h Host, in mcpIterInput, buf *bufferedSSE, err error
 	return false
 }
 
+// scanNonMCPArgsCanary scans client-side (non-MCP) tool-call arguments
+// before the loop replays them to the executing client (NENYA-457 gap
+// 1): the round carries no MCP dispatch, so nothing else watches this
+// egress channel. Block refusal terminates the round with the
+// exfil_detected payload (mirroring handleMCPBufferOutcome) and the call
+// never replays; log mode records through the request-scoped latch
+// (gap 7) and the replay continues. Returns true when the caller must
+// return immediately.
+func scanNonMCPArgsCanary(h Host, in mcpIterInput, calls []mcpToolCall) bool {
+	if in.Opts.Canary.Token == "" || len(calls) == 0 {
+		return false
+	}
+	logger := in.GW.Logger.With("agent", in.Opts.AgentName)
+	latch := in.Opts.ArgsAck
+	if latch == nil {
+		// Direct-test constructions without the loop entry's seed: fall
+		// back to a per-call latch (still deduped across one batch's
+		// goroutines via the sites' own latching).
+		latch = &sync.Once{}
+	}
+	for _, c := range calls {
+		_, ack, refuse := h.ScanToolArgsCanary(in.Opts.Canary, c.Arguments, in.GW.Metrics, logger, c.Name)
+		if ack {
+			latch.Do(func() { in.GW.Metrics.RecordCanaryAcknowledgment("tool_args") })
+		}
+		if refuse {
+			in.GW.Logger.Warn("MCP loop: client tool call blocked by canary tripwire",
+				"iteration", in.Iteration, "agent", in.Opts.AgentName, "tool", c.Name)
+			h.WriteExfilDetectedSSE(in.GW, in.W)
+			return true
+		}
+	}
+	return false
+}
+
 func mcpIteration(h Host, in mcpIterInput) int {
 	select {
 	case <-in.MCPLoopCtx.Done():
@@ -864,6 +908,14 @@ func mcpIteration(h Host, in mcpIterInput) int {
 	}
 
 	if len(mcpCalls) == 0 && len(nonMcpCalls) > 0 {
+		// NENYA-457 gap 1: the client tool call replays without any MCP
+		// dispatch, so its arguments are an otherwise-unwatched egress
+		// channel — scan them before the replay. A block refusal
+		// terminates the round with the exfil_detected payload; the call
+		// never reaches the executing client.
+		if scanNonMCPArgsCanary(h, in, nonMcpCalls) {
+			return mcpIterReturn
+		}
 		in.GW.Logger.Debug("MCP loop: non-MCP tool calls only, replaying",
 			"non_mcp_calls", len(nonMcpCalls),
 			"raw_bytes_len", len(buf.RawBytes))
@@ -927,6 +979,7 @@ func ExecuteAndAppendMCPResults(h Host, in mcpIterInput, working map[string]any,
 		Screen:      in.Opts.Screen,
 		APIKey:      in.Opts.APIKey,
 		Unavailable: UnavailableMCPToolCalls(mcpCalls, InjectedToolNameSet(in.Opts.InjectedMCPTools)),
+		ArgsAck:     in.Opts.ArgsAck,
 	})
 	mcpAssistantMsg := map[string]any{
 		"role":       "assistant",
