@@ -605,10 +605,10 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// response cache with the partial cut stream.
 		if isStreamCut(cont, transformingReader, copyErr) {
 			gw.Metrics.RecordStreamContinuation(target.Model, target.Provider, "gave_up_exhausted")
-			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
+			return p.handleStreamDone(gw, w, target, opts.agentName, action, "", cooldownDuration, payload, buf, copyErr, nil, nil, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), canaryTripped: transformingReader.CanaryTripped(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
 		}
 
-		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
+		return p.handleStreamDone(gw, w, target, opts.agentName, action, cacheKey, cooldownDuration, payload, buf, copyErr, captureBuf, tee, contentBuilder, stallR, r.Context(), terminalSignals{injectedErr: transformingReader.InjectedError(), slowCall: slowCall, upstreamErr: upstreamErr, resumable: transformingReader.SawResumableStop(), sawContent: transformingReader.SawContent(), canaryTripped: transformingReader.CanaryTripped(), errorTerminal: transformingReader.EndedOnErrorTerminal()}, opts.apiKey)
 	}
 
 	putStreamBuffer(buf)
@@ -1170,6 +1170,11 @@ type terminalSignals struct {
 	// error frames followed by the upstream's own [DONE], which a
 	// captured-line scan cannot classify).
 	errorTerminal bool
+	// canaryTripped (NENYA-457 gap 2): the canary watcher tripped during
+	// the stream (log mode completes normally). The captured stream must
+	// not reach the response cache — the cache lookup precedes injection,
+	// so a replay would serve the echo with no watcher armed.
+	canaryTripped bool
 }
 
 func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter, target routing.UpstreamTarget, agentName string, action upstreamAction, cacheKey string, cooldownDuration time.Duration, payload map[string]any, buf *[]byte, copyErr error, captureBuf *bytes.Buffer, tee *sseTeeWriter, contentBuilder *contentBuilder, stallR *stallReader, reqCtx context.Context, terminal terminalSignals, apiKey *config.ApiKey) streamResult {
@@ -1258,7 +1263,7 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 		// converted shapes too. Recovering streams (content or finish after
 		// the error) keep their normal outcome.
 		if !terminal.errorTerminal {
-			storeStreamCache(gw, cacheKey, captureBuf, tee, payload, reqCtx, terminal.resumable)
+			storeStreamCache(gw, cacheKey, captureBuf, tee, payload, reqCtx, terminal.resumable, terminal.canaryTripped)
 			p.asyncMCPAutoSave(gw, agentName, contentBuilder, apiKey)
 		}
 		return streamResult{}
@@ -1406,8 +1411,15 @@ func recordStreamServedOutcome(gw *gateway.NenyaGateway, o streamOutcome) {
 	}
 }
 
-func storeStreamCache(gw *gateway.NenyaGateway, cacheKey string, captureBuf *bytes.Buffer, tee *sseTeeWriter, payload map[string]any, reqCtx context.Context, resumable bool) {
+func storeStreamCache(gw *gateway.NenyaGateway, cacheKey string, captureBuf *bytes.Buffer, tee *sseTeeWriter, payload map[string]any, reqCtx context.Context, resumable bool, canaryTripped bool) {
 	if cacheKey == "" || gw.ResponseCache == nil || tee == nil || tee.exceeded || captureBuf.Len() <= 0 {
+		return
+	}
+	// NENYA-457 gap 2: a canary-tripped stream must never reach the
+	// cache — the cache lookup precedes injection, so a replay would
+	// serve the echo verbatim with no watcher armed. Only log mode
+	// reaches here with a trip (block terminates the stream earlier).
+	if canaryTripped {
 		return
 	}
 

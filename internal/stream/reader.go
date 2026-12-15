@@ -474,6 +474,15 @@ func (r *SSETransformingReader) SawResumableStop() bool {
 	return r.sawResumableStop
 }
 
+// CanaryTripped reports whether the canary watcher tripped during the
+// stream (log mode completes normally with the watcher tripped —
+// NENYA-457 gap 2). The response-cache store gate reads it: a lookup
+// precedes injection, so a cached tripped stream would replay the echo
+// with no watcher armed.
+func (r *SSETransformingReader) CanaryTripped() bool {
+	return r.canaryWatcher != nil && r.canaryWatcher.Tripped
+}
+
 // isResumableStopPayload checks a parsed frame's stop/finish-reason
 // surfaces (OpenAI choice level and delta level, Anthropic delta and
 // top-level message shapes) for a resumable reason (NENYA-174).
