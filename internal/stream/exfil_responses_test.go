@@ -32,20 +32,9 @@ func responsesArgsDeltaFragment(text string) map[string]interface{} {
 	}
 }
 
-// TestResponsesTextDeltaExtractedForGuards pins that the guard text
-// extraction reads the Responses text delta.
-func TestResponsesTextDeltaExtractedForGuards(t *testing.T) {
-	if got := extractExfilContent(responsesTextDelta("hello")); got != "hello" {
-		t.Fatalf("extractExfilContent = %q, want %q", got, "hello")
-	}
-}
-
 // TestResponsesArgsDeltaNotATextSurface pins the channel boundary: the
 // function-call argument delta must NOT surface to the text-path guards.
 func TestResponsesArgsDeltaNotATextSurface(t *testing.T) {
-	if got := extractExfilContent(responsesArgsDeltaFragment(`{"a":1}`)); got != "" {
-		t.Fatalf("extractExfilContent read an argument delta as text: %q", got)
-	}
 	visited := false
 	forEachFilterableTextPart(responsesArgsDeltaFragment(`{"a":1}`), func(content string) (string, FilterAction) {
 		visited = true
@@ -59,31 +48,17 @@ func TestResponsesArgsDeltaNotATextSurface(t *testing.T) {
 // TestResponsesTextDeltaVisitedAndRewritten pins that the text walker visits
 // the Responses text delta and that rewrites land back in the same field.
 func TestResponsesTextDeltaVisitedAndRewritten(t *testing.T) {
+	chunk := responsesTextDelta("body")
 	seen := false
-	blocked, rewrote := forEachFilterableTextPart(responsesTextDelta("body"), func(content string) (string, FilterAction) {
+	blocked, rewrote := forEachFilterableTextPart(chunk, func(content string) (string, FilterAction) {
 		seen = true
 		return content + "!", ActionRedact
 	})
 	if !seen || blocked || !rewrote {
 		t.Fatalf("visited=%v blocked=%v rewrote=%v, want true/false/true", seen, blocked, rewrote)
 	}
-
-	chunk := responsesTextDelta("body")
-	setExfilContent(chunk, "redacted")
-	if chunk["delta"] != "redacted" {
+	if chunk["delta"] != "body!" {
 		t.Fatalf("rewrite landed in %v, want the top-level delta field", chunk["delta"])
-	}
-}
-
-// TestResponsesArgsDeltaRewriteExcluded pins that the write-back also skips
-// argument deltas (it mirrors the extraction boundary).
-func TestResponsesArgsDeltaRewriteExcluded(t *testing.T) {
-	chunk := responsesArgsDeltaFragment(`{"a":1}`)
-	if setExfilContent(chunk, "redacted") {
-		t.Fatal("setExfilContent rewrote a function-call argument delta")
-	}
-	if chunk["delta"] != `{"a":1}` {
-		t.Fatalf("argument delta mutated: %v", chunk["delta"])
 	}
 }
 

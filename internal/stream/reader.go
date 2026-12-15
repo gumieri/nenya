@@ -248,7 +248,9 @@ type SSETransformingReader struct {
 	// streaming flush synthesizes per bucket from lastSurfaces
 	// (NENYA-427).
 	lastSurface exfilSurface
-	// lastSurfaces records, PER model-text key (NENYA-427), the wire
+	// lastSurfaces records, PER guarded bucket (NENYA-427; the bucket is
+	// the model-text field qualified by the repeated element's wire
+	// index — NENYA-457 review), the wire
 	// shape of the last chunk that carried text for that key — the
 	// terminal flush synthesizes each surface bucket's held tail in its
 	// OWN surface's shape (a reasoning-held tail must not flush as
@@ -472,6 +474,15 @@ func NewSSETransformingReader(src io.Reader, transformer ResponseTransformer, ct
 // reason (pause_turn, NENYA-174).
 func (r *SSETransformingReader) SawResumableStop() bool {
 	return r.sawResumableStop
+}
+
+// CanaryTripped reports whether the canary watcher tripped during the
+// stream (log mode completes normally with the watcher tripped —
+// NENYA-457 gap 2). The response-cache store gate reads it: a lookup
+// precedes injection, so a cached tripped stream would replay the echo
+// with no watcher armed.
+func (r *SSETransformingReader) CanaryTripped() bool {
+	return r.canaryWatcher != nil && r.canaryWatcher.Tripped
 }
 
 // isResumableStopPayload checks a parsed frame's stop/finish-reason

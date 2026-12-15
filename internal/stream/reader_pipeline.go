@@ -9,7 +9,9 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 
+	"github.com/nenya/config"
 	"github.com/nenya/internal/util"
 )
 
@@ -208,9 +210,21 @@ func (r *SSETransformingReader) applyCanaryStage(parsed map[string]interface{}) 
 	return out, r.canaryWatcher.IsBlocked()
 }
 
+// scanRawLineCanary runs the canary watcher over the RAW bytes of an
+// unparseable data: payload (NENYA-457 gap 4) — the line still reaches
+// the client verbatim, so a malformed envelope cannot smuggle an echo
+// past the tripwire. A block verdict flips the watcher; the shared
+// anyFilterBlocked gate suppresses the line.
+func (r *SSETransformingReader) scanRawLineCanary(data []byte) {
+	if r.canaryWatcher == nil || r.canaryWatcher.IsBlocked() {
+		return
+	}
+	_, _, _ = r.canaryWatcher.FilterContent(string(data))
+}
+
 func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) map[string]interface{} {
-	blocked, _ := forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
-		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {
+	blocked, _ := forEachFilterableTextPartKey(parsed, func(key, content string) (string, FilterAction) {
+		if _, action, _ := watcher.FilterContentOn(key, content); action == ActionBlock {
 			return content, ActionBlock
 		}
 		return content, ActionPass
@@ -221,6 +235,54 @@ func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) m
 	return parsed
 }
 
+// ScanChunkForCanary scans EVERY model-text surface of one parsed SSE
+// chunk through the watcher (all OpenAI choices, all Gemini candidates
+// and parts, the Anthropic delta and content_block_start text, Responses
+// text surfaces) and, after a log-mode trip, scrubs the marker sentence
+// and the bare token from every surface. The visited surface key is
+// threaded to the watcher, so the reasoning channel is classified under
+// the NENYA-458 policy (counted, never actionable). Exported for the
+// buffered MCP replay (NENYA-457 gap 6), which evaluates whole frames
+// outside the streaming reader and previously saw only the first text
+// surface per frame. Returns whether the chunk carries a blocking
+// verdict (callers truncate) and whether any surface was rewritten
+// (callers re-encode).
+func ScanChunkForCanary(parsed map[string]interface{}, watcher *CanaryWatcher, marker, token string) (blocked, rewrote bool) {
+	return forEachFilterableTextPartKey(parsed, func(key, content string) (string, FilterAction) {
+		if _, action, _ := watcher.FilterContentOn(key, content); action == ActionBlock {
+			return content, ActionBlock
+		}
+		if watcher.Tripped && watcher.action == config.CanaryActionLog {
+			cleaned := strings.ReplaceAll(content, marker, "")
+			cleaned = strings.ReplaceAll(cleaned, token, "")
+			return cleaned, ActionPass
+		}
+		return content, ActionPass
+	})
+}
+
+// ScanChunkForExfil runs the URL egress policy over EVERY model-text
+// surface of one parsed SSE chunk (the same surfaces ScanChunkForCanary
+// visits) for the buffered MCP replay, which previously saw only the
+// first text surface per frame (NENYA-457 review). The guard's shared
+// unnamed bucket is deliberate: the replay's held-tail flush drains the
+// unnamed bucket (FlushExfilHeldFrame), so a withheld tail survives to
+// the drain; text surfaces of one frame merging into one bucket is the
+// accepted trade-off against first-surface blindness (block verdicts
+// are unaffected). Returns whether the guard blocked (callers
+// truncate), whether any surface was rewritten (callers re-encode), and
+// whether the chunk carried any model text at all (callers keep it as
+// the flush-shape record only then).
+func ScanChunkForExfil(parsed map[string]interface{}, guard *ExfilGuard) (blocked, rewrote, hasText bool) {
+	hasText = false
+	blocked, rewrote = forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
+		hasText = true
+		rewritten, action, _ := guard.FilterContent(content)
+		return rewritten, action
+	})
+	return blocked, rewrote, hasText
+}
+
 // applyExfilStage runs the URL egress policy over one parsed chunk: it
 // records the wire shape being evaluated (the terminal flush mimics it,
 // NENYA-205), applies the guard's client-visible return, and reports
@@ -228,17 +290,18 @@ func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) m
 func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (out map[string]interface{}, mutated, blocked bool) {
 	if hasFilterableText(parsed) {
 		r.lastSurface = exfilSurfaceOf(parsed)
-		// NENYA-427: per-surface bookkeeping for EVERY key the chunk
-		// carries (aggregators emit hybrid deltas) — each bucket's
-		// terminal flush must synthesize in its OWN surface's shape, so
-		// the recorded surfaces are keyed by the model-text field they
-		// carried. exfilSurfacesOf only emits surfaces with non-empty
-		// keys (every shape helper guards text != "").
+		// NENYA-427 + NENYA-457 review: per-surface bookkeeping for EVERY
+		// surface the chunk carries (aggregators emit hybrid deltas), and
+		// per guarded BUCKET — the field qualified by the repeated
+		// element's wire index — so each bucket's terminal flush
+		// synthesizes in its OWN surface's shape with the right element
+		// index. The bucket key here and the visitor's axisFn key must
+		// never drift (exfilSurface.bucketKey / exfilBucketKey).
 		for _, s := range exfilSurfacesOf(parsed) {
 			if r.lastSurfaces == nil {
 				r.lastSurfaces = make(map[string]exfilSurface)
 			}
-			r.lastSurfaces[s.key] = s
+			r.lastSurfaces[s.bucketKey()] = s
 		}
 	}
 	out, _, mutated = applyExfilGuard(parsed, r.exfilGuard)
@@ -247,7 +310,9 @@ func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (
 }
 
 // applyExfilGuard runs the URL egress policy over every model-text surface
-// of one SSE chunk (AUD-04). The guard's return is the client-visible
+// of one SSE chunk (AUD-04), each scoped to its own guarded bucket (the
+// field, qualified by the repeated element's wire index — see axisFn).
+// The guard's return is the client-visible
 // content for each surface and is applied on EVERY action: stripped spans
 // replace the text field, and a shortened emit (the guard withheld a
 // whitespace-free tail, NENYA-205) must not stream the original — the
@@ -574,10 +639,25 @@ func (r *SSETransformingReader) noteAndAssembleBareJSON(parsed map[string]interf
 	return !r.toolArgs.Blocked()
 }
 
+// canaryGateNonSSE runs the raw canary scan over a bare-JSON line and
+// reports whether a block verdict suppresses it (NENYA-457).
+func (r *SSETransformingReader) canaryGateNonSSE(line []byte) bool {
+	r.scanRawLineCanary(line)
+	return r.canaryWatcher != nil && r.canaryWatcher.IsBlocked()
+}
+
 // transformNonSSELine handles bare-JSON lines (the sseDataLine convention:
 // some upstreams emit raw JSON bodies under text/event-stream). The
 // private-event filter applies here too (NENYA-174).
 func (r *SSETransformingReader) transformNonSSELine(line []byte) []byte {
+	// NENYA-457: bare-JSON lines never pass the data:-framed filter
+	// pipeline — scan the RAW bytes for the canary (covers parsed and
+	// malformed lines alike; the token carries no JSON-escapable bytes).
+	// A block verdict suppresses this line; the Read loop's
+	// anyFilterBlocked check then terminates the stream.
+	if r.canaryGateNonSSE(line) {
+		return nil
+	}
 	// NENYA-344: bare-JSON lines carry the same tool-call argument shapes;
 	// the assembler observes them too (the egress guards themselves remain
 	// scoped to data:-framed lines — a pre-existing gap documented in the

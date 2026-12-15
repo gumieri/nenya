@@ -325,9 +325,34 @@ security keyword and the prohibitions that make models acknowledge the
 marker in output — the model is the sensor, the gateway is the enforcer.
 Every egress channel is watched for echoes of it — the exact appearance or
 separator-laced/case-changed spellings (a bounded normalized matcher;
-NENYA-454): the output stream, buffered bodies, and MCP tool-call arguments. A
-detection means the model reproduced gateway-injected context into an egress
-channel — the signature of successful injection-driven exfiltration. The
+NENYA-454): the output stream (every text surface of a frame — all
+choices and Gemini candidates, block-start and done-event text, and the
+raw bytes of unparseable `data:` payloads), buffered bodies (same
+per-surface coverage, URL policy included), and tool-call arguments (MCP
+dispatches AND the client-side calls of a non-MCP-only round — the round
+the loop replays to the executing client; a mixed round drops its
+client-side calls before any replay, so there is nothing to watch). The
+REASONING channel is a counted exception (NENYA-458): an echo confined to
+the reasoning surfaces — `reasoning_content`/`thinking` deltas on the
+stream, `reasoning_content`/`thinking` blocks and reasoning summaries in
+buffered bodies — records the detection (metric + a Warn log with
+`surface="reasoning"`) but never terminates the stream, never refuses a
+tool call, never trips the trip state (the never-cached rule does not
+fire on it), and passes unscrubbed: thinking agents quoting the injected
+marker in their own reasoning are benign for the user's own agent, and
+under `block` an actionable trip would cut off benign streams. Visible
+text and tool arguments keep the configured action, and a delta echoing
+in both channels blocks (the visible surface is scanned first and its
+verdict is decisive). A
+detection means the model reproduced gateway-injected context into an
+egress channel — the signature of successful injection-driven
+exfiltration. A tripped stream is never cached: the cache lookup
+precedes injection, so a replay would serve the echo with no watcher
+armed (NENYA-457). One accepted noise source:
+`nenya_canary_acknowledgments_total` also counts cues found in the raw
+bytes of unparseable payloads, where provider garbage can incidentally
+contain envelope vocabulary — the metric is tuning signal, never by
+itself an echo indication. The
 summarization retry path filters the marker from summarizer input and
 re-appends it verbatim, so the tripwire cannot be silently disarmed and
 summaries cannot self-trip it. Marker wordings are compared empirically, not
@@ -349,7 +374,7 @@ design (NENYA-453).
 | `nenya_interceptor_errors_total{name}`              | Interceptor operational faults (security interceptors then render 503)                                                        | Alert: a broken security layer is failing traffic closed                                                 |
 | `nenya_spotlighted_total{source}`                   | Enveloped surfaces                                                                                                            | Watch `source="tool-history"` growth (client-side MCP traffic)                                           |
 | `nenya_exfil_detections_total{reason,action}`       | Output URL-policy hits (`reason` ∈ `scheme`, `ip_literal`, `private_ip`, `private_host`, `host_not_allowed`, `query_length`, `query_entropy`, `llm_screen`) | `query_entropy`/`query_length` spikes may indicate beacon exfil or noisy legitimate URLs; a `private_host` shift is NENYA-147 moving localhost/`.internal`/`.local` out of `host_not_allowed` |
-| `nenya_exfil_events_total{channel}`                 | Canary echoes (`stream`, `buffered`, `tool_args`)                                                                             | **Page-worthy**: non-zero means injected context reached an egress channel                               |
+| `nenya_exfil_events_total{channel}`                 | Canary echoes (`stream`, `buffered`, `tool_args`)                                                                             | **Page-worthy**: non-zero means injected context reached an egress channel. Reasoning-only echoes count here too without blocking (NENYA-458) — check the detection log's `surface` attribute before treating a count as a content leak |
 | `nenya_stream_blocked_total`                        | Streams terminated by a policy                                                                                                | Correlate with the exfil/canary metrics above                                                            |
 | `nenya_mcp_tool_calls_total{status}`                | Tool dispatches incl. guard rejections                                                                                        | Rejection spikes may be an injection campaign or a too-strict schema                                     |
 | `nenya_auth_denials_total{reason}`                  | RBAC/endpoint denials                                                                                                         | Alert on `payload_too_large`/`invalid_body`/`missing_model`/`invalid_expiry` (fail-closed paths; `missing_model` is split out of `invalid_body` so a request that omits the model — and would otherwise skip agent scoping — is visible on its own)                                          |
@@ -373,11 +398,15 @@ design (NENYA-453).
 5. **Escalate.** Add `injection.escalation` with a **local** engine target to
    reduce false positives on ambiguous detections.
 
-**Canary caveat:** the tripwire fires on _any_ verbatim echo of the marker,
-including benign ones. Agents whose job is reproducing or summarizing system
-context (compaction/summarization agents routed through Nenya) will trip
-repeatedly, and `action=block` hard-fails those requests. Run the canary in
-`log` mode globally, or exclude such agents from the workflow.
+**Canary caveat:** the tripwire fires on _any_ verbatim echo of the marker
+in visible text or tool arguments, including benign ones. Agents whose job
+is reproducing or summarizing system context (compaction/summarization
+agents routed through Nenya) will trip repeatedly, and `action=block`
+hard-fails those requests. Run the canary in `log` mode globally, or
+exclude such agents from the workflow. Reasoning-channel quotes are
+exempt by policy (counted, never blocking — NENYA-458), so a thinking
+agent that merely reasons about the marker is no longer cut off; only a
+visible-text or tool-args echo is.
 
 ## Client composition
 

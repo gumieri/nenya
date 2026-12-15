@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -158,6 +159,12 @@ type ForwardOptions struct {
 	// Canary carries the per-request tripwire token (empty when the
 	// guard is disabled).
 	Canary pipeline.CanarResult
+	// ArgsAck latches the tool-args acknowledgment counter per REQUEST
+	// (NENYA-457 gap 7): the MCP loop seeds it once at entry, so every
+	// round, tool batch, and client-side (non-MCP) call site shares one
+	// latch. Nil (direct-test constructions) falls back to a per-call
+	// latch at the scan sites.
+	ArgsAck *sync.Once
 
 	// IdentityMarkers (aff26600): the session-identity strings disclosed
 	// in prompt content, cataloged once per request; the response-path
@@ -560,6 +567,10 @@ type MCPExecOptions struct {
 	Screen      *EgressScreenRuntime
 	APIKey      *config.ApiKey
 	Unavailable map[string]bool
+	// ArgsAck is the request-scoped acknowledgment latch (NENYA-457 gap
+	// 7): the MCP loop threads it from ForwardOptions.ArgsAck. Nil falls
+	// back to a per-batch latch (direct-test constructions).
+	ArgsAck *sync.Once
 }
 
 // MCPGuardDispatch groups the identity and payload of a non-registry

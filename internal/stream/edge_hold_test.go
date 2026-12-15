@@ -200,7 +200,10 @@ func wireText(t *testing.T, out string) string {
 		if parsed == nil {
 			continue
 		}
-		b.WriteString(extractExfilContent(parsed))
+		forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
+			b.WriteString(content)
+			return content, ActionPass
+		})
 	}
 	return b.String()
 }
@@ -430,5 +433,149 @@ func TestExfilGuardForceEmitMultiByteIdentity(t *testing.T) {
 	}
 	if !utf8.ValidString(got) {
 		t.Fatal("invalid UTF-8 emitted through the force path")
+	}
+}
+
+// choiceDeltaText attributes the client-visible delta content of every
+// output frame to its choice — by the wire index when the choice
+// carries one, else by its array POSITION (matching the guard bucket's
+// positional fallback, NENYA-457 round 3).
+func choiceDeltaText(t *testing.T, out string) map[int]string {
+	t.Helper()
+	byChoice := map[int]string{}
+	for _, line := range strings.Split(out, "\n") {
+		value, isData := SSEDataField([]byte(line))
+		if !isData {
+			continue
+		}
+		trimmed := strings.TrimSpace(string(value))
+		if trimmed == "" || trimmed == DonePayload {
+			continue
+		}
+		parsed := ParseSSEChunk([]byte(trimmed))
+		if parsed == nil {
+			continue
+		}
+		choices, _ := parsed["choices"].([]interface{})
+		for i, rawChoice := range choices {
+			choice, ok := rawChoice.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			idx := i
+			if v, has := choice["index"].(float64); has {
+				idx = int(v)
+			}
+			delta, _ := choice["delta"].(map[string]interface{})
+			if text, _ := delta["content"].(string); text != "" {
+				byChoice[idx] += text
+			}
+		}
+	}
+	return byChoice
+}
+
+// NENYA-457 review round 2: every choice is its own guarded bucket. A
+// tail withheld from choices[1] must NEVER land on choices[0]'s next
+// delta — pre-fix the shared per-field bucket interleaved the two
+// logical streams (choices[0]'s clean text came out with choices[1]'s
+// withheld head spliced in front of it, and a construct spanning the
+// choice junction evaluated as one).
+func TestExfilGuardChoicesHoldIndependently(t *testing.T) {
+	guard := stripGuard()
+	wire := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"alpha "}},{"index":1,"delta":{"content":"see ![x](http://"}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"content":"beta "}},{"index":1,"delta":{"content":"127.0.0.1:8080/x) done"}}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	r := NewSSETransformingReader(strings.NewReader(wire), nil, context.Background())
+	r.SetExfilGuard(guard)
+	out, err := io.ReadAll(r)
+	if err != nil && err != io.EOF {
+		t.Fatalf("strip mode must complete the stream: %v", err)
+	}
+	byChoice := choiceDeltaText(t, string(out))
+	if got := byChoice[0]; got != "alpha beta " {
+		t.Fatalf("choices[0] corrupted by the interleaved hold: %q", got)
+	}
+	if c1 := byChoice[1]; strings.Contains(c1, "127.0.0.1:8080") {
+		t.Fatalf("choices[1] violating URL leaked: %q", c1)
+	}
+}
+
+// The positional fallback: a stream whose choices carry NO wire index
+// (out-of-spec aggregators) must still hold per element — array
+// position is the axis, so choices[1]'s held tail stays off choices[0]
+// and flushes under choices[1]'s positional identity (repeatIndex →
+// position). Pre-fix every choice shared the field's plain bucket and
+// choices[0] received choices[1]'s withheld head (NENYA-457 round 3).
+func TestExfilGuardIndexlessChoicesHoldIndependently(t *testing.T) {
+	guard := stripGuard()
+	wire := strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"alpha "}},{"delta":{"content":"see ![x](http://"}}]}`,
+		`data: {"choices":[{"delta":{"content":"beta "}},{"delta":{"content":"127.0.0.1:8080/x) done"}}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	r := NewSSETransformingReader(strings.NewReader(wire), nil, context.Background())
+	r.SetExfilGuard(guard)
+	out, err := io.ReadAll(r)
+	if err != nil && err != io.EOF {
+		t.Fatalf("strip mode must complete the stream: %v", err)
+	}
+	byIndex := choiceDeltaText(t, string(out))
+	if got := byIndex[0]; got != "alpha beta " {
+		t.Fatalf("choices[0] corrupted by the interleaved hold (no wire index): %q", got)
+	}
+	if c1 := byIndex[1]; strings.Contains(c1, "127.0.0.1:8080") {
+		t.Fatalf("choices[1] violating URL leaked (no wire index): %q", c1)
+	}
+	// The held tail must flush under choices[1]'s positional identity:
+	// emitted head + flushed tail reconstruct its stream.
+	if got := byIndex[1]; !strings.Contains(got, "REMOVED") {
+		t.Fatalf("choices[1] held tail not flushed under its positional bucket (per-index: %v):\n%s", byIndex, string(out))
+	}
+}
+
+// The terminal flush synthesizes each held tail in ITS OWN bucket's
+// surface shape: a tail held on choices[1] flushes with index 1 even
+// when choices[0] streamed text after the hold (pre-fix lastSurfaces
+// kept the last claimant per field, so BOTH tails flushed with
+// choices[0]'s index). Both choices hold a tail here — the guard
+// withholds each delta's whitespace-free suffix (NENYA-205) — so the
+// flush frames are attributed per bucket, not picked by position.
+func TestExfilGuardFlushTargetsHoldingChoice(t *testing.T) {
+	guard := stripGuard()
+	wire := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"clean text "}},{"index":1,"delta":{"content":"see http://"}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"content":"more clean"}}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	r := NewSSETransformingReader(strings.NewReader(wire), nil, context.Background())
+	r.SetExfilGuard(guard)
+	out, err := io.ReadAll(r)
+	if err != nil && err != io.EOF {
+		t.Fatalf("strip mode must complete the stream: %v", err)
+	}
+	text := string(out)
+	doneIdx := strings.LastIndex(text, "data: [DONE]")
+	if doneIdx < 0 {
+		t.Fatalf("no [DONE] sentinel in the output:\n%s", text)
+	}
+	// Attribute every emitted delta (real frames AND synthetic flush
+	// frames) to its choice: each bucket's tail must flush under its own
+	// choice's surface, so per-choice emitted+flushed text reconstructs
+	// the original stream.
+	byIndex := choiceDeltaText(t, text)
+	if got := byIndex[1]; got != "see http://" {
+		t.Fatalf("choices[1] reconstruction %q, want the emitted head plus its own flushed tail \"see http://\" (per-index: %v):\n%s", got, byIndex, text)
+	}
+	if got := byIndex[0]; got != "clean text more clean" {
+		t.Fatalf("choices[0] reconstruction %q, want \"clean text more clean\" (per-index: %v):\n%s", got, byIndex, text)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/nenya/internal/pipeline"
@@ -289,30 +290,6 @@ func ExtractDeltaContentFromMap(chunk map[string]interface{}) string {
 	return content
 }
 
-// geminiParts locates the parts array of a Gemini-native chunk
-// (candidates[0].content.parts). Returns nil for every other shape. The
-// first candidate is the one a client renders, mirroring the first-choice
-// rule for OpenAI-shaped payloads.
-func geminiParts(chunk map[string]interface{}) []interface{} {
-	if chunk == nil {
-		return nil
-	}
-	candidates, ok := chunk["candidates"].([]interface{})
-	if !ok || len(candidates) == 0 {
-		return nil
-	}
-	candidate, ok := candidates[0].(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	content, ok := candidate["content"].(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	parts, _ := content["parts"].([]interface{})
-	return parts
-}
-
 // forEachFilterableTextPart applies fn to EVERY model-text surface of a
 // parsed chunk — the OpenAI/Anthropic delta fields and every Gemini-native
 // text part (AUD-04) — writing each rewritten value back in place. Gemini
@@ -328,11 +305,16 @@ func forEachFilterableTextPart(parsed map[string]interface{}, fn func(content st
 }
 
 // forEachFilterableTextPartKey is forEachFilterableTextPart with the
-// visited field's surface key passed through (NENYA-427): the exfil
-// guard holds per surface key, so a rewrite must be scoped to the
-// bucket that armed it. Keys: the delta's model-text field
-// ("content", "reasoning_content", "thinking", "text"), "delta" for
-// Responses-format top-level string deltas, "text" for Gemini parts.
+// visited surface's bucket key passed through (NENYA-427): the exfil
+// guard holds per bucket, so a rewrite must be scoped to the bucket
+// that armed it. Keys: the delta's model-text field ("content",
+// "reasoning_content", "thinking", "text"), "delta" for
+// Responses-format top-level string deltas, "text" for Gemini parts —
+// ALWAYS qualified with the element identity (NENYA-457 round 3): the
+// wire index when the chunk carries one, else the element's array
+// position ("content#1" for choices[1]), so every choice / candidate /
+// content block / Responses output item guards as its own stream and an
+// intermittent wire index cannot fragment a stream across buckets.
 func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if parsed == nil {
 		return false, false
@@ -354,26 +336,167 @@ func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, co
 // forEachFilterableTextPartKey). Responses-format deltas (NENYA-346)
 // carry the text as a TOP-LEVEL STRING delta
 // (response.output_text.delta and friends) and are visited too.
+// NENYA-457: every OpenAI choice is visited (n>1 responses and some
+// aggregators stream choices[1..] with their own text), the Anthropic
+// content_block_start initial text prefix is a text surface, and the
+// complete text of a finished Responses segment
+// (response.output_text.done) is visited so strip mode also rewrites
+// the copy of the text the done event carries.
 func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
-	if delta := sseDelta(parsed); delta != nil {
-		blocked, rewrote = forEachDeltaKey(delta, exfilContentKeys, fn)
-		if blocked {
-			return true, rewrote
-		}
+	b, r := forEachAnthropicDeltaKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
+	}
+	// OpenAI chunks: every choice's delta is a model-text surface.
+	b, r = forEachChoicesDeltaKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
+	}
+	// Anthropic content_block_start: the block may open with an initial
+	// text prefix (content_block.text / .thinking) — no delta object
+	// exists on that shape, so the branches above never see it.
+	b, r = forEachBlockStartTextKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	// Responses-format top-level string delta (function-call argument
 	// deltas are excluded — the assembler + tool-args guards own those).
-	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
-		out, action := fn("delta", text)
-		if action == ActionBlock {
-			return true, rewrote
-		}
-		if out != text {
-			parsed["delta"] = out
-			rewrote = true
-		}
+	b, r = forEachResponsesStringDeltaKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
+	}
+	// Responses output_text.done carries the segment's COMPLETE text
+	// (a distinct copy the client renders — see the visitor).
+	b, r = forEachResponsesDoneTextKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	return false, rewrote
+}
+
+// forEachAnthropicDeltaKey visits the top-level delta's model-text
+// fields (the Anthropic content_block_delta shape), scoped to the
+// block's own guarded bucket (axisFn).
+func forEachAnthropicDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	delta, ok := parsed["delta"].(map[string]interface{})
+	if !ok {
+		return false, false
+	}
+	return forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, parsed, 0))
+}
+
+// forEachChoicesDeltaKey visits every OpenAI choice's delta with the
+// visited field's key — every choice is a model-text surface (n>1
+// responses and aggregator hybrids stream choices[1..], NENYA-457),
+// each scoped to its own guarded bucket (axisFn).
+func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	choices, ok := parsed["choices"].([]interface{})
+	if !ok {
+		return false, false
+	}
+	for i, rawChoice := range choices {
+		choice, ok := rawChoice.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		b, r := forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, choice, i))
+		if b {
+			return true, r
+		}
+		rewrote = rewrote || r
+	}
+	return false, rewrote
+}
+
+// forEachResponsesStringDeltaKey visits the Responses-format top-level
+// string delta (NENYA-346). Function-call argument deltas carry tool
+// arguments, not model text, and are never visited
+// (responsesArgsDelta — the assembler + tool-args guards own those).
+// The visited key is qualified with the item's output_index when the
+// event carries one, so parallel output items guard as separate streams
+// (NENYA-457 round 3); content segments WITHIN one item share the
+// item's bucket — a one-item stream-of-parts merge accepted like the
+// Gemini same-candidate parts.
+func forEachResponsesStringDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	text, ok := parsed["delta"].(string)
+	if !ok || text == "" || responsesArgsDelta(parsed) {
+		return false, false
+	}
+	field := "delta"
+	if responsesReasoningDelta(parsed) {
+		// NENYA-458: reasoning-summary/reasoning deltas are the Responses
+		// reasoning channel — the raw frame is scanned before the
+		// Responses transformer maps it to reasoning_content, so the
+		// visited key (the guarded-bucket identity) must classify it.
+		field = "reasoning_content"
+	}
+	idx, _ := wireElemIndex(parsed, "output_index")
+	out, action := fn(exfilBucketKey(field, idx), text)
+	if action == ActionBlock {
+		return true, false
+	}
+	if out != text {
+		parsed["delta"] = out
+		return false, true
+	}
+	return false, false
+}
+
+// responsesReasoningDelta reports whether the chunk is a Responses
+// reasoning-channel delta (reasoning summaries and raw reasoning text —
+// the events the Responses transformer maps to reasoning_content).
+func responsesReasoningDelta(parsed map[string]interface{}) bool {
+	typ, _ := parsed["type"].(string)
+	return typ == "response.reasoning_summary_text.delta" || typ == "response.reasoning_text.delta"
+}
+
+// forEachBlockStartTextKey visits the initial text fields of an
+// Anthropic content_block_start event (no delta object exists on that
+// shape — NENYA-457), scoped to the block's own guarded bucket (axisFn).
+func forEachBlockStartTextKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	if typ, _ := parsed["type"].(string); typ != "content_block_start" {
+		return false, false
+	}
+	cb, ok := parsed["content_block"].(map[string]interface{})
+	if !ok {
+		return false, false
+	}
+	return forEachDeltaKey(cb, exfilContentKeys, axisFn(fn, parsed, 0))
+}
+
+// forEachResponsesDoneTextKey visits the complete text of a finished
+// Responses segment (response.output_text.done, NENYA-457): the delta
+// stream covered it piecemeal, but the done event's own text field is a
+// distinct copy the client renders — scanning it is safe (watchers
+// latch) and lets strip mode rewrite that copy too. Bucket-qualified by
+// output_index like the string delta (NENYA-457 round 3).
+func forEachResponsesDoneTextKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	if typ, _ := parsed["type"].(string); typ != "response.output_text.done" {
+		return false, false
+	}
+	text, ok := parsed["text"].(string)
+	if !ok || text == "" {
+		return false, false
+	}
+	idx, _ := wireElemIndex(parsed, "output_index")
+	out, action := fn(exfilBucketKey("text", idx), text)
+	if action == ActionBlock {
+		return true, false
+	}
+	if out != text {
+		parsed["text"] = out
+		return false, true
+	}
+	return false, false
 }
 
 // forEachDeltaKey applies fn (with the field's key) to every named
@@ -395,29 +518,133 @@ func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(key, c
 	return false, rewrote
 }
 
+// wireElemIndex reports the index a chunk carries under the given wire
+// field ("index" for choice/candidate/content-block elements,
+// "output_index" for Responses items) and whether it was present.
+func wireElemIndex(m map[string]interface{}, field string) (int, bool) {
+	idx, ok := m[field].(float64)
+	if !ok {
+		return 0, false
+	}
+	return int(idx), true
+}
+
+// exfilBucketKey qualifies a model-text field with its element identity
+// — the shared bucket naming for the guard's pending/window state (via
+// axisFn) and the reader's lastSurfaces bookkeeping (via
+// exfilSurface.bucketKey); the two sides must never drift. Always
+// qualified (NENYA-457 round 3): an intermittent wire index cannot split
+// one logical stream across two buckets.
+func exfilBucketKey(field string, idx int) string {
+	return field + "#" + strconv.Itoa(idx)
+}
+
+// canarySurfaceIsReasoning reports whether the visited model-text field
+// (the key grammar of exfilBucketKey: field[#element]) is the REASONING
+// channel — reasoning_content (OpenAI-style deltas and the re-keyed
+// Responses reasoning deltas), thinking (Anthropic blocks and Gemini
+// thought parts). NENYA-458: an echo on a reasoning surface is counted
+// (metric + log) but never actionable — thinking agents quoting the
+// injected marker in their own reasoning are benign for the user's own
+// agent, and under block action a trip would cut off benign streams.
+// The empty key (raw bytes, tool arguments — no field grammar) is
+// actionable, fail-closed: only a positively identified reasoning field
+// relaxes the action.
+func canarySurfaceIsReasoning(key string) bool {
+	field := key
+	if i := strings.IndexByte(key, '#'); i >= 0 {
+		field = key[:i]
+	}
+	return field == "reasoning_content" || field == "thinking"
+}
+
+// axisFn scopes fn to one repeated element's guarded bucket (NENYA-457
+// review): each choice / candidate / content block is its own logical
+// stream, so the visited key is qualified with the element's wire
+// index, falling back to the element's array position when the wire
+// omits it (pos — identical within a stream, so an intermittent wire
+// index cannot fragment a stream across buckets; a stream that is BOTH
+// index-less AND sparse in n>1 would place later-only choices at
+// position 0, colliding with choices[0]'s bucket — doubly out-of-spec,
+// the OpenAI wire mandates index for every choice, explicitly accepted;
+// NENYA-457 round 3). Responses qualify by output_index directly (no
+// array position — those visitors inline the qualification). Allocation
+// note (NENYA-177): one closure per indexed element per chunk, guard
+// path only — acceptable; hoist to a per-chunk slice if a profile ever
+// flags it.
+func axisFn(fn func(key, content string) (string, FilterAction), m map[string]interface{}, pos int) func(key, content string) (string, FilterAction) {
+	idx, has := wireElemIndex(m, "index")
+	if !has {
+		idx = pos
+	}
+	return func(key, content string) (string, FilterAction) {
+		return fn(exfilBucketKey(key, idx), content)
+	}
+}
+
 // forEachGeminiTextPartKey visits every Gemini-native text part of a
 // chunk with the visited field's key (see
-// forEachFilterableTextPartKey).
+// forEachFilterableTextPartKey). NENYA-457: every CANDIDATE is visited —
+// text on candidates[1..] is a model-text surface n>1 responses
+// deliver — and each candidate is scoped to its own guarded bucket
+// (axisFn), so a held tail never crosses between candidates. Multiple
+// text parts of ONE candidate share the candidate's bucket per KIND
+// (NENYA-458): thought parts share the "thinking" bucket, plain parts
+// the "text" bucket — a tail withheld from a thought-summary part can
+// chain into the next thought delta, never into the answer part's
+// (accepted same-stream merge within a kind; one candidate is one
+// client-visible stream). NENYA-458: parts with thought:true are the
+// GEMINI REASONING CHANNEL — they are visited under the "thinking" key
+// so the canary classifies their echoes as reasoning (counted, never
+// actionable). The key is the guarded-bucket identity only; the
+// writeback field is still the part's own "text".
 func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
-	for _, rawPart := range geminiParts(parsed) {
-		part, ok := rawPart.(map[string]interface{})
+	candidates, _ := parsed["candidates"].([]interface{})
+	for i, rawCandidate := range candidates {
+		candidate, ok := rawCandidate.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		text, ok := part["text"].(string)
-		if !ok || text == "" {
+		content, ok := candidate["content"].(map[string]interface{})
+		if !ok {
 			continue
 		}
-		out, action := fn("text", text)
-		if action == ActionBlock {
-			return true, rewrote
-		}
-		if out != text {
-			part["text"] = out
-			rewrote = true
+		parts, _ := content["parts"].([]interface{})
+		candidateFn := axisFn(fn, candidate, i)
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			text, ok := part["text"].(string)
+			if !ok || text == "" {
+				continue
+			}
+			out, action := candidateFn(geminiPartField(part), text)
+			if action == ActionBlock {
+				return true, rewrote
+			}
+			if out != text {
+				part["text"] = out
+				rewrote = true
+			}
 		}
 	}
 	return false, rewrote
+}
+
+// geminiPartField returns the guarded-bucket field for a Gemini text
+// part: "thinking" for thought:true parts (the Gemini reasoning channel,
+// NENYA-458), "text" otherwise. Single source for the visitor and both
+// surface claimers — the visitor's emitted key and the recorded
+// surface's bucket must never drift (a one-site edit here would
+// silently break the pairing). An out-of-spec string-typed
+// thought:"true" classifies as visible — the strict direction, safe.
+func geminiPartField(part map[string]interface{}) string {
+	if thought, _ := part["thought"].(bool); thought {
+		return "thinking"
+	}
+	return "text"
 }
 
 // hasFilterableText reports whether forEachFilterableTextPart would visit

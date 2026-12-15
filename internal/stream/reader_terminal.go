@@ -457,21 +457,23 @@ func (r *SSETransformingReader) transformSSEData(line []byte) []byte {
 		return line
 	}
 	if IsDonePayload(origData) {
-		r.sawDone = true
-		// upstreamLine keeps the SSEObserver contract (Raw is the pre-filter
-		// upstream bytes) while the emitted frame is canonicalized.
-		upstreamLine := line
-		if string(line) != canonicalDoneFrame {
-			// Forward the canonical spelling: a client with a strict parser
-			// must see the sentinel (the tolerance premise is that strict
-			// parsers exist in the wild).
-			line = []byte(canonicalDoneFrame)
-		}
-		return r.finishStreamFrames(upstreamLine, line)
+		return r.transformDoneFrame(line)
 	}
 
 	data := origData
 	parsed := r.tryParseJSON(data)
+
+	// NENYA-457 gap 4: a data: payload that fails JSON parsing is still
+	// forwarded to the client verbatim below — scan the RAW bytes for the
+	// canary so a malformed envelope cannot smuggle an echo past the
+	// tripwire (the acknowledgment leg counts the same way). A block
+	// verdict flips the watcher; the shared anyFilterBlocked gate on the
+	// filters' result then suppresses this line. The URL policy and the
+	// secret filter need rewriteable text surfaces and stay
+	// parsed-frame-only (documented limitation).
+	if parsed == nil {
+		r.scanRawLineCanary(data)
+	}
 
 	// Resumable terminals (NENYA-174) are remembered on the RAW surface:
 	// format transformers erase the reason before the capture tee sees it.
@@ -861,6 +863,22 @@ func (r *SSETransformingReader) synthesizeTerminalFinish() ([]byte, bool) {
 
 func (r *SSETransformingReader) tryParseJSON(data []byte) map[string]interface{} {
 	return r.tryParseJSONLabeled(data, "malformed JSON in SSE data line")
+}
+
+// transformDoneFrame canonicalizes the [DONE] sentinel and finishes the
+// stream frames: the upstream line keeps the SSEObserver contract (Raw
+// is the pre-filter upstream bytes) while the emitted frame is
+// canonicalized.
+func (r *SSETransformingReader) transformDoneFrame(line []byte) []byte {
+	r.sawDone = true
+	upstreamLine := line
+	if string(line) != canonicalDoneFrame {
+		// Forward the canonical spelling: a client with a strict parser
+		// must see the sentinel (the tolerance premise is that strict
+		// parsers exist in the wild).
+		line = []byte(canonicalDoneFrame)
+	}
+	return r.finishStreamFrames(upstreamLine, line)
 }
 
 // tryParseJSONQuiet parses a bare (non-`data:`) JSON line, returning nil on

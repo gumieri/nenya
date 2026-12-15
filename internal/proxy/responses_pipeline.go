@@ -445,9 +445,11 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 	hit := false
 	ack := false
 	matchKind := ""
+	reasoningHit := false
 	if isJSON {
 		hits := inspectCanaryTexts(parsed, canary)
 		hit, ack, matchKind = hits.hit, hits.ack, hits.matchKind
+		reasoningHit = hits.reasoningHit
 	} else {
 		// ONE classification pass over the body (NENYA-177): the cue
 		// leg is computed only on a miss inside CanaryClassify, so a
@@ -456,6 +458,17 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	if ack {
 		gw.Metrics.RecordCanaryAcknowledgment("buffered")
+	}
+	// NENYA-458: a reasoning-only echo is a counted detection that
+	// never blocks — metric + log with surface="reasoning"; the response
+	// proceeds unscrubbed (rewriting is trip-bound, and a
+	// reasoning-only detection never trips).
+	if reasoningHit && !hit {
+		gw.Metrics.RecordExfilEvent("buffered")
+		logger.Warn("canary detected in buffered responses output",
+			"channel", "buffered", "action", canary.Action, "match", matchKind,
+			"surface", "reasoning")
+		return false, false, body
 	}
 	if !hit {
 		return false, false, body

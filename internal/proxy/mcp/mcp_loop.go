@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nenya/config"
@@ -576,6 +578,14 @@ func ForwardToUpstreamWithMCP(h Host, gw *gateway.NenyaGateway,
 	totalToolCalls := 0
 	actualIter := 0
 
+	// NENYA-457 gap 7: the tool-args acknowledgment latch is REQUEST-
+	// scoped — one request records at most one tool-args acknowledgment
+	// no matter how many loop rounds, tool batches, or client-side
+	// (non-MCP) calls carry cues. Seeded once here so every round shares
+	// the same Once.
+	var argsAck sync.Once
+	opts.ArgsAck = &argsAck
+
 	// NENYA-370: stream-through eligibility is request-scoped — the agent
 	// opt-in, an OpenAI-family client format, no canary marker (the tripwire
 	// needs the full-buffer verdict), and no egress guard. The tap forwards
@@ -765,6 +775,66 @@ func handleMCPBufferOutcome(h Host, in mcpIterInput, buf *bufferedSSE, err error
 	return false
 }
 
+// scanNonMCPArgsCanary scans client-side (non-MCP) tool-call arguments
+// before the loop replays them to the executing client (NENYA-457 gap
+// 1): the round carries no MCP dispatch, so nothing else watches this
+// egress channel. Block refusal terminates the round with the
+// exfil_detected payload (mirroring handleMCPBufferOutcome) and the call
+// never replays; log mode records through the request-scoped latch
+// (gap 7) and the replay continues. Returns true when the caller must
+// return immediately.
+func scanNonMCPArgsCanary(h Host, in mcpIterInput, calls []mcpToolCall) bool {
+	if in.Opts.Canary.Token == "" || len(calls) == 0 {
+		return false
+	}
+	logger := in.GW.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	logger = logger.With("agent", in.Opts.AgentName)
+	latch := in.Opts.ArgsAck
+	if latch == nil {
+		// Direct-test constructions without the loop entry's seed: fall
+		// back to a per-batch latch (still deduped across one batch's
+		// goroutines via the sites' own latching).
+		latch = &sync.Once{}
+	}
+	for _, c := range calls {
+		_, ack, refuse := h.ScanToolArgsCanary(in.Opts.Canary, c.Arguments, in.GW.Metrics, logger, c.Name)
+		if ack {
+			latch.Do(func() { in.GW.Metrics.RecordCanaryAcknowledgment("tool_args") })
+		}
+		if refuse {
+			in.GW.Logger.Warn("MCP loop: client tool call blocked by canary tripwire",
+				"iteration", in.Iteration, "agent", in.Opts.AgentName, "tool", c.Name)
+			h.WriteExfilDetectedSSE(in.GW, in.W)
+			return true
+		}
+	}
+	return false
+}
+
+// finishNonMCPRound handles a round whose tool calls are all
+// client-side: their arguments are scanned before the replay (NENYA-457
+// gap 1 — the round carries no MCP dispatch, so nothing else watches
+// this egress channel), then the buffer replays. A block refusal
+// terminates the round with the exfil_detected payload and the call
+// never reaches the executing client.
+func finishNonMCPRound(h Host, in mcpIterInput, buf *BufferedSSE, nonMcpCalls []MCPToolCall) int {
+	if scanNonMCPArgsCanary(h, in, nonMcpCalls) {
+		return mcpIterReturn
+	}
+	in.GW.Logger.Debug("MCP loop: non-MCP tool calls only, replaying",
+		"non_mcp_calls", len(nonMcpCalls),
+		"raw_bytes_len", len(buf.RawBytes))
+	// Stream-through: the client tool call held until its round resolved
+	// and delivered complete (or — if the round spliced on an MCP call —
+	// withheld; the re-dispatch re-emits it), so nothing is left to
+	// replay.
+	finishWithBuffered(h, in, buf)
+	return mcpIterReturn
+}
+
 func mcpIteration(h Host, in mcpIterInput) int {
 	select {
 	case <-in.MCPLoopCtx.Done():
@@ -864,15 +934,7 @@ func mcpIteration(h Host, in mcpIterInput) int {
 	}
 
 	if len(mcpCalls) == 0 && len(nonMcpCalls) > 0 {
-		in.GW.Logger.Debug("MCP loop: non-MCP tool calls only, replaying",
-			"non_mcp_calls", len(nonMcpCalls),
-			"raw_bytes_len", len(buf.RawBytes))
-		// Stream-through: the client tool call held until its round resolved
-		// and delivered complete (or — if the round spliced on an MCP call —
-		// withheld; the re-dispatch re-emits it), so nothing is left to
-		// replay.
-		finishWithBuffered(h, in, buf)
-		return mcpIterReturn
+		return finishNonMCPRound(h, in, buf, nonMcpCalls)
 	}
 
 	*in.LastBuf = buf
@@ -927,6 +989,7 @@ func ExecuteAndAppendMCPResults(h Host, in mcpIterInput, working map[string]any,
 		Screen:      in.Opts.Screen,
 		APIKey:      in.Opts.APIKey,
 		Unavailable: UnavailableMCPToolCalls(mcpCalls, InjectedToolNameSet(in.Opts.InjectedMCPTools)),
+		ArgsAck:     in.Opts.ArgsAck,
 	})
 	mcpAssistantMsg := map[string]any{
 		"role":       "assistant",
@@ -1582,7 +1645,10 @@ func ApplyCanaryToBufferedSSE(h Host, gw *gateway.NenyaGateway, buf *BufferedSSE
 
 // canaryBufferedLine runs the canary watcher over one buffered SSE
 // line: block verdicts report truncation; log verdicts scrub the marker
-// sentence from frames after the trip.
+// sentence from frames after the trip. NENYA-457 gap 6: EVERY model-text
+// surface of the frame is scanned (all choices, all Gemini candidates
+// and parts, block-start and done-text shapes) — the old first-surface
+// extraction let an echo on a secondary surface stream through.
 func CanaryBufferedLine(h Host, watcher *stream.CanaryWatcher, canary pipeline.CanarResult, line string) (string, bool, bool) {
 	// Tolerant field recognition (NENYA-197): a no-space data line must be
 	// scanned, or the tripwire silently skips the payload it exists to catch.
@@ -1596,34 +1662,29 @@ func CanaryBufferedLine(h Host, watcher *stream.CanaryWatcher, canary pipeline.C
 	}
 	parsed := stream.ParseSSEChunk([]byte(trimmed))
 	if parsed == nil {
+		// NENYA-457 gap 4: an unparseable data payload still reaches the
+		// client verbatim — scan the RAW bytes for the canary. A block
+		// verdict truncates the buffer exactly like a parsed-frame trip;
+		// log mode counts (and the caller keeps the line).
+		if _, action, _ := watcher.FilterContent(trimmed); action == stream.ActionBlock {
+			return "", true, true
+		}
 		return line + "\n", false, false
 	}
-	content := stream.ExtractExfilContent(parsed)
-	if content == "" {
-		return line + "\n", false, false
-	}
-	_, action, _ := watcher.FilterContent(content)
-	if action == stream.ActionBlock {
+	blocked, scrubbed := stream.ScanChunkForCanary(parsed, watcher, canary.Marker, canary.Token)
+	if blocked {
 		// The watcher emits the one-time detection warning (with agent
 		// context).
 		return "", true, true
 	}
-	if watcher.Tripped && canary.Action == config.CanaryActionLog {
-		// Log mode: scrub the marker sentence (falling back to the bare
-		// token) from frames carrying it. Marker is the exact wire form
-		// this request carried.
-		cleaned := strings.ReplaceAll(content, canary.Marker, "")
-		cleaned = strings.ReplaceAll(cleaned, canary.Token, "")
-		if cleaned != content {
-			_ = stream.SetExfilContent(parsed, cleaned)
-			reencoded, err := json.Marshal(parsed)
-			if err != nil {
-				// Log mode is fail-open: pass the original line through
-				// rather than dropping content.
-				return line + "\n", false, false
-			}
-			return "data: " + string(reencoded) + "\n", false, true
+	if scrubbed {
+		reencoded, err := json.Marshal(parsed)
+		if err != nil {
+			// Log mode is fail-open: pass the original line through
+			// rather than dropping content.
+			return line + "\n", false, false
 		}
+		return "data: " + string(reencoded) + "\n", false, true
 	}
 	return line + "\n", false, false
 }
@@ -1668,39 +1729,28 @@ func GuardBufferedLine(h Host, guard *stream.ExfilGuard, line string) (string, b
 	if parsed == nil {
 		return line + "\n", false, false, nil
 	}
-	content := stream.ExtractExfilContent(parsed)
-	if content == "" {
-		return line + "\n", false, false, nil
-	}
-	rewritten, action, _ := guard.FilterContent(content)
-	switch action {
-	case stream.ActionBlock:
+	// EVERY model-text surface is guarded (NENYA-457 review): the
+	// previous first-surface extract let a violating URL on a secondary
+	// choice/candidate/done-text surface stream through the buffered
+	// replay. Blocked and rewritten frames re-encode the parsed map in
+	// place; a clean frame passes through untouched.
+	blocked, rewrote, hasText := stream.ScanChunkForExfil(parsed, guard)
+	if blocked {
 		return "", true, true, nil
-	case stream.ActionRedact:
-		_ = stream.SetExfilContent(parsed, rewritten)
+	}
+	if rewrote {
 		reencoded, err := json.Marshal(parsed)
 		if err != nil {
-			// Fail-safe: drop the line rather than leak the unredacted
-			// original when re-encoding fails.
+			// Fail-safe: drop the frame rather than leak the unrewritten
+			// original.
 			return "", false, true, nil
 		}
 		return "data: " + string(reencoded) + "\n", false, true, parsed
-	default:
-		// Pass with a (possibly) shortened emit: the guard withheld a
-		// whitespace-free tail (NENYA-205); its return is the
-		// client-visible content for this frame and the held remainder
-		// is appended by the Flush drain after the loop.
-		if rewritten != content {
-			_ = stream.SetExfilContent(parsed, rewritten)
-			reencoded, err := json.Marshal(parsed)
-			if err != nil {
-				// Fail-safe: drop the frame rather than leak the held tail.
-				return "", false, true, nil
-			}
-			return "data: " + string(reencoded) + "\n", false, true, parsed
-		}
-		return line + "\n", false, false, parsed
 	}
+	if !hasText {
+		return line + "\n", false, false, nil
+	}
+	return line + "\n", false, false, parsed
 }
 
 // replayGuardedBuffered replays a buffered MCP response through the

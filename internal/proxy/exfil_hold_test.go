@@ -104,7 +104,24 @@ func bufferedWireText(t *testing.T, out string) string {
 		if parsed == nil {
 			continue
 		}
-		b.WriteString(stream.ExtractExfilContent(parsed))
+		// The fixtures here are OpenAI shapes; walk the delta's content
+		// directly (the stream package's multi-surface visitor is
+		// internal).
+		if choices, ok := parsed["choices"].([]interface{}); ok {
+			for _, rawChoice := range choices {
+				choice, ok := rawChoice.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				delta, ok := choice["delta"].(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if text, ok := delta["content"].(string); ok {
+					b.WriteString(text)
+				}
+			}
+		}
 	}
 	return b.String()
 }
