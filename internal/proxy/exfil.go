@@ -44,6 +44,11 @@ func exfilGuardFor(gw *gateway.NenyaGateway, agentName string) *stream.ExfilGuar
 // canaryScanHits aggregates a buffered canary scan.
 type canaryScanHits struct {
 	hit bool
+	// reasoningHit reports that an echo appeared on a REASONING-channel
+	// surface (NENYA-458): a counted detection that never blocks and
+	// never scrubs — the caller records the event and logs
+	// surface="reasoning" only when no actionable hit exists.
+	reasoningHit bool
 	// matchKind is the matcher that hit ("exact"|"normalized" — the
 	// exact echo is scrubbed below, a normalized (laced) echo cannot be
 	// and remains in log-mode output); feeds the detection log only.
@@ -88,16 +93,29 @@ func pseudonymRestoreGuardFor(gw *gateway.NenyaGateway, agentName string, stemMa
 // trap mechanism to an extraction attacker.
 func inspectCanaryTexts(responseMap map[string]interface{}, canary pipeline.CanarResult) canaryScanHits {
 	hits := canaryScanHits{}
-	rewrite := func(surface string) string {
+	rewrite := func(surface, text string) string {
 		// ONE classification pass per surface (NENYA-177): trip verdict
 		// first, cue vocabulary only on a miss — ordered inside
 		// pipeline.CanaryClassify, no second matcher run.
-		tripped, kind, ackCue := pipeline.CanaryClassify(canary.Token, surface)
+		tripped, kind, ackCue := pipeline.CanaryClassify(canary.Token, text)
 		if !tripped {
 			if ackCue {
 				hits.ack = true
 			}
-			return surface
+			return text
+		}
+		// NENYA-458: the reasoning channel is a counted detection that
+		// never blocks and never scrubs — rewriting is trip-bound and a
+		// reasoning-only detection never trips. The response proceeds
+		// in BOTH actions; the caller records the event and logs
+		// surface="reasoning" when no actionable hit exists.
+		switch surface {
+		case "reasoning_content", "thinking", "summary":
+			hits.reasoningHit = true
+			if hits.matchKind != "exact" {
+				hits.matchKind = kind
+			}
+			return text
 		}
 		hits.hit = true
 		// Prefer the exact classification for the log; a response can
@@ -107,13 +125,13 @@ func inspectCanaryTexts(responseMap map[string]interface{}, canary pipeline.Cana
 		if hits.matchKind != "exact" {
 			hits.matchKind = kind
 		}
-		scrubbed := surface
+		scrubbed := text
 		if canary.Marker != "" {
 			scrubbed = strings.ReplaceAll(scrubbed, canary.Marker, "")
 		}
 		return strings.ReplaceAll(scrubbed, canary.Token, "")
 	}
-	walkResponseText(responseMap, rewrite)
+	walkResponseTextSurface(responseMap, rewrite)
 	return hits
 }
 
@@ -242,6 +260,16 @@ func collectResponseTexts(responseMap map[string]interface{}, maxBytes int) stri
 // Responses function_call_output items are structured JSON / tool output,
 // not model prose — excluded (documented).
 func walkResponseText(responseMap map[string]interface{}, fn func(string) string) {
+	walkResponseTextSurface(responseMap, func(_ string, text string) string { return fn(text) })
+}
+
+// walkResponseTextSurface is walkResponseText with the visited surface's
+// field label passed through ("content", "reasoning_content", "thinking",
+// "text", "refusal", "arguments", "summary") — the canary policy splits
+// the reasoning channel from visible text (NENYA-458). Coverage is
+// identical to walkResponseText; only the buffered canary scan consumes
+// the label today.
+func walkResponseTextSurface(responseMap map[string]interface{}, fn func(surface, text string) string) {
 	if responseMap == nil {
 		return
 	}
@@ -265,11 +293,11 @@ func walkResponseText(responseMap map[string]interface{}, fn func(string) string
 			switch block["type"] {
 			case "text":
 				if text, ok := block["text"].(string); ok {
-					block["text"] = fn(text)
+					block["text"] = fn("text", text)
 				}
 			case "thinking":
 				if text, ok := block["thinking"].(string); ok {
-					block["thinking"] = fn(text)
+					block["thinking"] = fn("thinking", text)
 				}
 			}
 		}
@@ -284,7 +312,7 @@ func walkResponseText(responseMap map[string]interface{}, fn func(string) string
 // refusal, and reasoning summary[] text. function_call_output items carry
 // TOOL output (untrusted content, not model text) and stay excluded,
 // matching the chat walker's treatment of tool results.
-func walkResponsesOutput(responseMap map[string]interface{}, fn func(string) string) {
+func walkResponsesOutput(responseMap map[string]interface{}, fn func(surface, text string) string) {
 	items, ok := responseMap["output"].([]interface{})
 	if !ok {
 		return
@@ -297,12 +325,12 @@ func walkResponsesOutput(responseMap map[string]interface{}, fn func(string) str
 		switch item["type"] {
 		case "function_call":
 			if args, ok := item["arguments"].(string); ok {
-				item["arguments"] = fn(args)
+				item["arguments"] = fn("arguments", args)
 			}
 		case "message":
 			walkResponsesContentParts(item["content"], fn)
 			if refusal, ok := item["refusal"].(string); ok {
-				item["refusal"] = fn(refusal)
+				item["refusal"] = fn("refusal", refusal)
 			}
 		case "reasoning":
 			walkResponsesSummaryParts(item["summary"], fn)
@@ -312,7 +340,7 @@ func walkResponsesOutput(responseMap map[string]interface{}, fn func(string) str
 
 // walkResponsesContentParts applies fn to the model-text fields of a
 // Responses message item's content[] parts: output_text text and refusal.
-func walkResponsesContentParts(content interface{}, fn func(string) string) {
+func walkResponsesContentParts(content interface{}, fn func(surface, text string) string) {
 	parts, ok := content.([]interface{})
 	if !ok {
 		return
@@ -325,19 +353,19 @@ func walkResponsesContentParts(content interface{}, fn func(string) string) {
 		switch part["type"] {
 		case "output_text":
 			if text, ok := part["text"].(string); ok {
-				part["text"] = fn(text)
+				part["text"] = fn("text", text)
 			}
 		case "refusal":
 			if refusal, ok := part["refusal"].(string); ok {
-				part["refusal"] = fn(refusal)
+				part["refusal"] = fn("refusal", refusal)
 			}
 		}
 	}
 }
 
 // walkResponsesSummaryParts applies fn to the text of a Responses reasoning
-// item's summary[] parts (summary_text).
-func walkResponsesSummaryParts(summary interface{}, fn func(string) string) {
+// item's summary[] parts (summary_text) — the reasoning channel.
+func walkResponsesSummaryParts(summary interface{}, fn func(surface, text string) string) {
 	parts, ok := summary.([]interface{})
 	if !ok {
 		return
@@ -349,7 +377,7 @@ func walkResponsesSummaryParts(summary interface{}, fn func(string) string) {
 		}
 		if part["type"] == "summary_text" {
 			if text, ok := part["text"].(string); ok {
-				part["text"] = fn(text)
+				part["text"] = fn("summary", text)
 			}
 		}
 	}
@@ -358,14 +386,14 @@ func walkResponsesSummaryParts(summary interface{}, fn func(string) string) {
 // walkOpenAIMessage applies fn to every model-produced text surface of
 // one OpenAI choice: message.content, reasoning_content, and tool-call
 // argument strings.
-func walkOpenAIMessage(choice map[string]interface{}, fn func(string) string) {
+func walkOpenAIMessage(choice map[string]interface{}, fn func(surface, text string) string) {
 	msg, ok := choice["message"].(map[string]interface{})
 	if !ok {
 		return
 	}
-	msg["content"] = walkContentSurface(msg["content"], fn)
+	msg["content"] = walkContentSurface(msg["content"], "content", fn)
 	if reasoning, isStr := msg["reasoning_content"].(string); isStr {
-		msg["reasoning_content"] = fn(reasoning)
+		msg["reasoning_content"] = fn("reasoning_content", reasoning)
 	}
 	toolCalls, ok := msg["tool_calls"].([]interface{})
 	if !ok {
@@ -381,17 +409,18 @@ func walkOpenAIMessage(choice map[string]interface{}, fn func(string) string) {
 			continue
 		}
 		if args, ok := fnObj["arguments"].(string); ok {
-			fnObj["arguments"] = fn(args)
+			fnObj["arguments"] = fn("arguments", args)
 		}
 	}
 }
 
-// walkContentSurface handles a single content field: plain string or
-// OpenAI content-array (text parts only; other part types untouched).
-func walkContentSurface(content interface{}, fn func(string) string) interface{} {
+// walkContentSurface handles a single content field: plain string (the
+// given surface label) or OpenAI content-array (text parts only; other
+// part types untouched).
+func walkContentSurface(content interface{}, surface string, fn func(surface, text string) string) interface{} {
 	switch v := content.(type) {
 	case string:
-		return fn(v)
+		return fn(surface, v)
 	case []interface{}:
 		for _, p := range v {
 			part, ok := p.(map[string]interface{})
@@ -399,7 +428,7 @@ func walkContentSurface(content interface{}, fn func(string) string) interface{}
 				continue
 			}
 			if text, ok := part["text"].(string); ok {
-				part["text"] = fn(text)
+				part["text"] = fn("text", text)
 			}
 		}
 		return content
