@@ -431,8 +431,16 @@ func forEachResponsesStringDeltaKey(parsed map[string]interface{}, fn func(key, 
 	if !ok || text == "" || responsesArgsDelta(parsed) {
 		return false, false
 	}
+	field := "delta"
+	if responsesReasoningDelta(parsed) {
+		// NENYA-458: reasoning-summary/reasoning deltas are the Responses
+		// reasoning channel — the raw frame is scanned before the
+		// Responses transformer maps it to reasoning_content, so the
+		// visited key (the guarded-bucket identity) must classify it.
+		field = "reasoning_content"
+	}
 	idx, _ := wireElemIndex(parsed, "output_index")
-	out, action := fn(exfilBucketKey("delta", idx), text)
+	out, action := fn(exfilBucketKey(field, idx), text)
 	if action == ActionBlock {
 		return true, false
 	}
@@ -441,6 +449,14 @@ func forEachResponsesStringDeltaKey(parsed map[string]interface{}, fn func(key, 
 		return false, true
 	}
 	return false, false
+}
+
+// responsesReasoningDelta reports whether the chunk is a Responses
+// reasoning-channel delta (reasoning summaries and raw reasoning text —
+// the events the Responses transformer maps to reasoning_content).
+func responsesReasoningDelta(parsed map[string]interface{}) bool {
+	typ, _ := parsed["type"].(string)
+	return typ == "response.reasoning_summary_text.delta" || typ == "response.reasoning_text.delta"
 }
 
 // forEachBlockStartTextKey visits the initial text fields of an
@@ -525,24 +541,21 @@ func exfilBucketKey(field string, idx int) string {
 
 // canarySurfaceIsReasoning reports whether the visited model-text field
 // (the key grammar of exfilBucketKey: field[#element]) is the REASONING
-// channel — reasoning_content (OpenAI-style deltas), thinking (Anthropic
-// blocks), reasoning (Responses reasoning items). NENYA-458: an echo on
-// a reasoning surface is counted (metric + log) but never actionable —
-// thinking agents quoting the injected marker in their own reasoning are
-// benign for the user's own agent, and under block action a trip would
-// cut off benign streams. The empty key (raw bytes, tool arguments — no
-// field grammar) is actionable, fail-closed: only a positively
-// identified reasoning field relaxes the action.
+// channel — reasoning_content (OpenAI-style deltas and the re-keyed
+// Responses reasoning deltas), thinking (Anthropic blocks and Gemini
+// thought parts). NENYA-458: an echo on a reasoning surface is counted
+// (metric + log) but never actionable — thinking agents quoting the
+// injected marker in their own reasoning are benign for the user's own
+// agent, and under block action a trip would cut off benign streams.
+// The empty key (raw bytes, tool arguments — no field grammar) is
+// actionable, fail-closed: only a positively identified reasoning field
+// relaxes the action.
 func canarySurfaceIsReasoning(key string) bool {
 	field := key
 	if i := strings.IndexByte(key, '#'); i >= 0 {
 		field = key[:i]
 	}
-	switch field {
-	case "reasoning_content", "thinking", "reasoning":
-		return true
-	}
-	return false
+	return field == "reasoning_content" || field == "thinking"
 }
 
 // axisFn scopes fn to one repeated element's guarded bucket (NENYA-457
@@ -575,10 +588,16 @@ func axisFn(fn func(key, content string) (string, FilterAction), m map[string]in
 // text on candidates[1..] is a model-text surface n>1 responses
 // deliver — and each candidate is scoped to its own guarded bucket
 // (axisFn), so a held tail never crosses between candidates. Multiple
-// text parts of ONE candidate share the candidate's bucket: a tail
-// withheld from a thought-summary part can chain into the answer
-// part's next delta — accepted same-stream merge (one candidate is one
-// client-visible stream).
+// text parts of ONE candidate share the candidate's bucket per KIND
+// (NENYA-458): thought parts share the "thinking" bucket, plain parts
+// the "text" bucket — a tail withheld from a thought-summary part can
+// chain into the next thought delta, never into the answer part's
+// (accepted same-stream merge within a kind; one candidate is one
+// client-visible stream). NENYA-458: parts with thought:true are the
+// GEMINI REASONING CHANNEL — they are visited under the "thinking" key
+// so the canary classifies their echoes as reasoning (counted, never
+// actionable). The key is the guarded-bucket identity only; the
+// writeback field is still the part's own "text".
 func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	candidates, _ := parsed["candidates"].([]interface{})
 	for i, rawCandidate := range candidates {
@@ -601,7 +620,11 @@ func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, conten
 			if !ok || text == "" {
 				continue
 			}
-			out, action := candidateFn("text", text)
+			field := "text"
+			if thought, _ := part["thought"].(bool); thought {
+				field = "thinking"
+			}
+			out, action := candidateFn(field, text)
 			if action == ActionBlock {
 				return true, rewrote
 			}

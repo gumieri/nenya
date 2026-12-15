@@ -664,10 +664,17 @@ type exfilSurface struct {
 	anthropic bool   // content_block_delta (top-level delta) vs OpenAI chunk
 	gemini    bool   // candidates[].content.parts[].text (Gemini-native chunk)
 	responses bool   // Responses-format top-level string delta (NENYA-346)
-	key       string // the model-text field the content was read from
-	index     int    // repeated-element wire index (Anthropic content block, OpenAI choice, Gemini candidate, Responses output_index — NENYA-457)
-	hasIndex  bool
-	pos       int // the element's array position (identity fallback when the wire index is absent — NENYA-457 round 3)
+	key       string // the model-text field the content was read from (the FLUSH wire field)
+	// bucket is the guarded-bucket identity when it differs from the
+	// wire field (NENYA-458: a Gemini thought part or a Responses
+	// reasoning delta writes back to its plain wire field but guards as
+	// the reasoning channel). Empty = the wire field keys the bucket.
+	// Pairing invariant: the visitor's emitted key and this bucket must
+	// never drift (the visitor key IS the bucket the guard holds under).
+	bucket   string
+	index    int // repeated-element wire index (Anthropic content block, OpenAI choice, Gemini candidate, Responses output_index — NENYA-457)
+	hasIndex bool
+	pos      int // the element's array position (identity fallback when the wire index is absent — NENYA-457 round 3)
 }
 
 // repeatIndex returns the repeated-element identity for a synthesized
@@ -690,10 +697,14 @@ func (s exfilSurface) repeatIndex() int {
 // logical stream across two buckets (NENYA-457 round 3). Must stay in
 // sync with the visitor's axisFn side.
 func (s exfilSurface) bucketKey() string {
-	if s.hasIndex {
-		return exfilBucketKey(s.key, s.index)
+	field := s.key
+	if s.bucket != "" {
+		field = s.bucket
 	}
-	return exfilBucketKey(s.key, s.pos)
+	if s.hasIndex {
+		return exfilBucketKey(field, s.index)
+	}
+	return exfilBucketKey(field, s.pos)
 }
 
 // exfilSurfacesOf enumerates EVERY model-text surface a chunk carries
@@ -818,9 +829,16 @@ func exfilDeltaSurfaces(parsed map[string]interface{}) []exfilSurface {
 // exfilResponsesSurface claims the Responses-format top-level string
 // delta (NENYA-346); function-call argument deltas are never claimed
 // (responsesArgsDelta — the assembler + tool-args guards own those).
+// NENYA-458: reasoning-channel deltas guard as "reasoning_content" (the
+// wire field stays "delta" — the flush still synthesizes a Responses
+// delta event; the pre-458 flush shape for a withheld reasoning tail is
+// unchanged, accepted).
 func exfilResponsesSurface(parsed map[string]interface{}) []exfilSurface {
 	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
 		s := exfilSurface{responses: true, key: "delta"}
+		if responsesReasoningDelta(parsed) {
+			s.bucket = "reasoning_content"
+		}
 		if idx, has := parsed["output_index"].(float64); has {
 			s.index, s.hasIndex = int(idx), true
 		}
@@ -863,7 +881,10 @@ func exfilOpenAISurfaces(parsed map[string]interface{}) []exfilSurface {
 
 // exfilGeminiSurfaces claims the Gemini-native text parts of EVERY
 // candidate (the visitor scans candidates[1..] too — NENYA-457), each
-// with its candidate index for the flush shape.
+// with its candidate index for the flush shape. NENYA-458: a candidate
+// can carry BOTH channels — up to one surface per bucket is claimed
+// (thought parts guard as "thinking", plain parts as "text"), so a tail
+// withheld on either flushes in the candidate's part shape.
 func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
 	candidates, _ := parsed["candidates"].([]interface{})
 	var out []exfilSurface
@@ -877,19 +898,35 @@ func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
 			continue
 		}
 		parts, _ := content["parts"].([]interface{})
+		claimedThought := false
+		claimedPlain := false
 		for _, rawPart := range parts {
 			part, ok := rawPart.(map[string]interface{})
 			if !ok {
 				continue
 			}
-			if text, ok := part["text"].(string); ok && text != "" {
-				s := exfilSurface{gemini: true, key: "text", pos: i}
-				if idx, has := candidate["index"].(float64); has {
-					s.index, s.hasIndex = int(idx), true
-				}
-				out = append(out, s)
-				break
+			text, ok := part["text"].(string)
+			if !ok || text == "" {
+				continue
 			}
+			thought, _ := part["thought"].(bool)
+			if thought && claimedThought {
+				continue
+			}
+			if !thought && claimedPlain {
+				continue
+			}
+			s := exfilSurface{gemini: true, key: "text", pos: i}
+			if thought {
+				s.bucket = "thinking"
+				claimedThought = true
+			} else {
+				claimedPlain = true
+			}
+			if idx, has := candidate["index"].(float64); has {
+				s.index, s.hasIndex = int(idx), true
+			}
+			out = append(out, s)
 		}
 	}
 	return out
@@ -915,6 +952,9 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 	// not model text, and are never claimed (responsesArgsDelta).
 	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
 		s := exfilSurface{responses: true, key: "delta"}
+		if responsesReasoningDelta(parsed) {
+			s.bucket = "reasoning_content"
+		}
 		if idx, has := parsed["output_index"].(float64); has {
 			s.index, s.hasIndex = int(idx), true
 		}
@@ -937,7 +977,8 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 
 // geminiSurfaceOf claims the first Gemini-native text surface across ALL
 // candidates (the visitor scans candidates[1..] too, NENYA-457), with its
-// candidate index for the flush shape.
+// candidate index for the flush shape — and its guarded bucket when the
+// part is a thought part (NENYA-458).
 func geminiSurfaceOf(parsed map[string]interface{}) (exfilSurface, bool) {
 	candidates, _ := parsed["candidates"].([]interface{})
 	for i, rawCandidate := range candidates {
@@ -957,6 +998,9 @@ func geminiSurfaceOf(parsed map[string]interface{}) (exfilSurface, bool) {
 			}
 			if text, ok := part["text"].(string); ok && text != "" {
 				s := exfilSurface{gemini: true, key: "text", pos: i}
+				if thought, _ := part["thought"].(bool); thought {
+					s.bucket = "thinking"
+				}
 				if idx, has := candidate["index"].(float64); has {
 					s.index, s.hasIndex = int(idx), true
 				}
@@ -1542,15 +1586,21 @@ type CanaryWatcher struct {
 // one-time detection warning in log mode (nil-safe). An empty token
 // (guard disabled) yields an inert watcher.
 func NewCanaryWatcher(canary, action, channel string, metrics *infra.Metrics, logger *slog.Logger) *CanaryWatcher {
-	return &CanaryWatcher{
-		canary:          canary,
-		action:          action,
-		channel:         channel,
-		window:          make([]rune, 0, exfilWindowRunes),
-		reasoningWindow: make([]rune, 0, exfilWindowRunes),
-		metrics:         metrics,
-		logger:          logger,
+	w := &CanaryWatcher{
+		canary:  canary,
+		action:  action,
+		channel: channel,
+		metrics: metrics,
+		logger:  logger,
 	}
+	// Review round 1 [C]: inert watchers (empty token — the disabled
+	// fast path) allocate no windows; both 4096-rune windows exist only
+	// when the tripwire is armed.
+	if canary != "" {
+		w.window = make([]rune, 0, exfilWindowRunes)
+		w.reasoningWindow = make([]rune, 0, exfilWindowRunes)
+	}
+	return w
 }
 
 // runeLen is the rune length of s (hot-path shorthand).
@@ -1717,9 +1767,10 @@ func (w *CanaryWatcher) classifyDelta(content string, reasoning bool) (tripped b
 
 // recordReasoningDetection counts a reasoning-channel echo (NENYA-458):
 // one metric + one Warn log (surface="reasoning") per watcher, verdict
-// always Pass — never actionable. The latch bounds it at one counted
-// detection per watcher (subsequent deltas whose windows still hold the
-// echo re-classify as tripped until it scrolls out).
+// always Pass — never actionable. Post-latch reasoning feeds never reach
+// this path: the FilterContentOn latch short-circuit freezes the
+// reasoning window (no scan, no append), so the count and the log line
+// are bounded at one per watcher.
 func (w *CanaryWatcher) recordReasoningDetection(matchKind, content string) (string, FilterAction, string) {
 	if !w.reasoningLogged {
 		w.reasoningLogged = true
