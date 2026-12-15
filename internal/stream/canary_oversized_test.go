@@ -42,11 +42,12 @@ func TestCanaryWatcherOversizedDeltaStraddlesWindowTail(t *testing.T) {
 }
 
 // A separator-LACED echo longer than the per-token overlap the chunked
-// walk originally used, placed across a chunk boundary: the half-window
-// stride guarantees every exact or laced echo of up to half the window is
-// fully contained in some chunk wherever it falls (the 2×token overlap it
-// replaced had a miss band for exactly this shape — NENYA-457 review).
-func TestCanaryWatcherOversizedDeltaLacedEchoStraddlesChunkBoundary(t *testing.T) {
+// walk originally used, sitting in the band the legacy chunking could
+// MISS (an echo this long straddled a legacy chunk boundary and fit
+// neither chunk). Under the current half-window stride it lies fully
+// inside one chunk — this pin is the regression guard against
+// reintroducing a narrow overlap (NENYA-457 review round 2).
+func TestCanaryWatcherOversizedDeltaLacedEchoInLegacyMissBand(t *testing.T) {
 	laced := strings.Join(strings.Split(oversizedCanary, ""), strings.Repeat(".", 27))
 	if got := len([]rune(laced)); got > exfilWindowRunes/2 {
 		t.Fatalf("fixture must fit the guaranteed band: %d runes", got)

@@ -322,11 +322,16 @@ func (g *ExfilGuard) FilterContent(content string) (string, FilterAction, string
 	return g.FilterContentOn("", content)
 }
 
-// FilterContentOn is FilterContent for one NAMED surface key
+// FilterContentOn is FilterContent for one NAMED surface bucket
 // (NENYA-427): the withheld tail is held per key and re-evaluated
-// prepended to the NEXT DELTA OF THAT KEY, so a construct split across
-// any chunking of one surface is spliced whole instead of streaming its
-// head — and never crosses into another surface's channel.
+// prepended to the NEXT DELTA OF THAT BUCKET, so a construct split
+// across any chunking of one surface is spliced whole instead of
+// streaming its head — and never crosses into another surface's
+// channel. The key is the model-text field, qualified with the
+// repeated element's wire index when the chunk carries one
+// (exfilBucketKey, NENYA-457 review) — every choice / candidate /
+// content block guards as its own stream, so a held tail from
+// choices[1] can never land on choices[0]'s next delta.
 func (g *ExfilGuard) FilterContentOn(key, content string) (string, FilterAction, string) {
 	if g.drained {
 		// Flush already ran: the stream is ending and nothing more is
@@ -674,6 +679,17 @@ func (s exfilSurface) repeatIndex() int {
 	return 0
 }
 
+// bucketKey returns the guarded-bucket key recorded for this surface —
+// the field, qualified by the repeated-element wire index when the chunk
+// carried one (exfilBucketKey naming; must stay in sync with the
+// visitor's axisFn side, NENYA-457 review).
+func (s exfilSurface) bucketKey() string {
+	if s.hasIndex {
+		return exfilBucketKey(s.key, s.index)
+	}
+	return s.key
+}
+
 // exfilSurfacesOf enumerates EVERY model-text surface a chunk carries
 // (NENYA-427 round 2): aggregators emit hybrid deltas — content and
 // reasoning_content in one chunk — and each carried key needs its own
@@ -987,15 +1003,20 @@ func buildExfilFlushChunk(s exfilSurface, text string) []byte {
 		payload["delta"] = text
 	case s.anthropic && s.key == "thinking":
 		payload["type"] = "content_block_delta"
-		if s.hasIndex {
-			payload["index"] = s.index
-		}
+		payload["index"] = s.repeatIndex()
 		payload["delta"] = map[string]interface{}{"type": "thinking_delta", "thinking": text}
 	case s.anthropic:
+		// repeatIndex everywhere (NENYA-457 round 2): an index-less
+		// Anthropic stream synthesizes index 0 — the same default every
+		// other shape emits, and block 0 is the only plausible block for
+		// an index-less stream.
 		payload["type"] = "content_block_delta"
-		if s.hasIndex {
-			payload["index"] = s.index
-		}
+		payload["index"] = s.repeatIndex()
+		// A reasoning_content key on an Anthropic-shaped surface (a
+		// hybrid aggregator's spelling) flushes as visible text_delta
+		// text — fidelity-preserving (the withheld reasoning tail is
+		// never dropped), accepted: Anthropic's own reasoning field is
+		// "thinking", matched by the case above.
 		payload["delta"] = map[string]interface{}{"type": "text_delta", "text": text}
 	case s.key == "reasoning_content":
 		payload["choices"] = []interface{}{map[string]interface{}{
@@ -1501,12 +1522,14 @@ func runeLen(s string) int { return len([]rune(s)) }
 // classifyOversized classifies a delta larger than the scan window
 // (NENYA-457 gap 5) by walking it in window-sized chunks at a
 // half-window stride, so consecutive chunks overlap by half the window.
-// Guarantee (NENYA-457 review): any exact or separator-laced echo of up
-// to half the window — ~47× separator inflation of this token — is fully
-// contained in some chunk wherever it falls, boundary or not (an echo of
-// length L ≤ stride starting at byte p fits [floor(p/stride)·stride,
-// +window) with room to spare, and a tail-truncated final chunk still
-// contains everything up to len). Longer laced forms approach the
+// Guarantee (NENYA-457 review, round 2): any exact or separator-laced
+// echo of up to half the window MINUS the stride's rune-alignment drift
+// (at most 3 bytes per stride; the guaranteed band is ≥ 2045 bytes —
+// ~46× separator inflation of this token) is fully contained in some
+// chunk wherever it falls, boundary or not (an echo of length L ≤ stride
+// starting at byte p fits [floor(p/stride)·stride, +window) with room to
+// spare, and a tail-truncated final chunk still contains everything up
+// to len). Longer laced forms approach the
 // fits-one-snapshot cap that bounds the unchunked window path too. The
 // echo spelling (token + separators from stripCanarySeparators) is pure
 // ASCII, so the byte-offset chunking and rune accounting coincide on the

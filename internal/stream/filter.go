@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/nenya/internal/pipeline"
@@ -304,11 +305,14 @@ func forEachFilterableTextPart(parsed map[string]interface{}, fn func(content st
 }
 
 // forEachFilterableTextPartKey is forEachFilterableTextPart with the
-// visited field's surface key passed through (NENYA-427): the exfil
-// guard holds per surface key, so a rewrite must be scoped to the
-// bucket that armed it. Keys: the delta's model-text field
-// ("content", "reasoning_content", "thinking", "text"), "delta" for
-// Responses-format top-level string deltas, "text" for Gemini parts.
+// visited surface's bucket key passed through (NENYA-427): the exfil
+// guard holds per bucket, so a rewrite must be scoped to the bucket
+// that armed it. Keys: the delta's model-text field ("content",
+// "reasoning_content", "thinking", "text"), "delta" for
+// Responses-format top-level string deltas, "text" for Gemini parts —
+// each qualified with the repeated element's wire index when the chunk
+// carries one ("content#1" for choices[1], NENYA-457 review), so every
+// choice / candidate / content block guards as its own stream.
 func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if parsed == nil {
 		return false, false
@@ -374,18 +378,20 @@ func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content
 }
 
 // forEachAnthropicDeltaKey visits the top-level delta's model-text
-// fields (the Anthropic content_block_delta shape).
+// fields (the Anthropic content_block_delta shape), scoped to the
+// block's own guarded bucket (axisFn).
 func forEachAnthropicDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	delta, ok := parsed["delta"].(map[string]interface{})
 	if !ok {
 		return false, false
 	}
-	return forEachDeltaKey(delta, exfilContentKeys, fn)
+	return forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, parsed))
 }
 
 // forEachChoicesDeltaKey visits every OpenAI choice's delta with the
 // visited field's key — every choice is a model-text surface (n>1
-// responses and aggregator hybrids stream choices[1..], NENYA-457).
+// responses and aggregator hybrids stream choices[1..], NENYA-457),
+// each scoped to its own guarded bucket (axisFn).
 func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	choices, ok := parsed["choices"].([]interface{})
 	if !ok {
@@ -400,7 +406,7 @@ func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content 
 		if !ok {
 			continue
 		}
-		b, r := forEachDeltaKey(delta, exfilContentKeys, fn)
+		b, r := forEachDeltaKey(delta, exfilContentKeys, axisFn(fn, choice))
 		if b {
 			return true, r
 		}
@@ -431,7 +437,7 @@ func forEachResponsesStringDeltaKey(parsed map[string]interface{}, fn func(key, 
 
 // forEachBlockStartTextKey visits the initial text fields of an
 // Anthropic content_block_start event (no delta object exists on that
-// shape — NENYA-457).
+// shape — NENYA-457), scoped to the block's own guarded bucket (axisFn).
 func forEachBlockStartTextKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	if typ, _ := parsed["type"].(string); typ != "content_block_start" {
 		return false, false
@@ -440,7 +446,7 @@ func forEachBlockStartTextKey(parsed map[string]interface{}, fn func(key, conten
 	if !ok {
 		return false, false
 	}
-	return forEachDeltaKey(cb, exfilContentKeys, fn)
+	return forEachDeltaKey(cb, exfilContentKeys, axisFn(fn, parsed))
 }
 
 // forEachResponsesDoneTextKey visits the complete text of a finished
@@ -486,11 +492,48 @@ func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(key, c
 	return false, rewrote
 }
 
+// wireElemIndex reports the repeated-element index a chunk carries on
+// the wire (choice / candidate / Anthropic content-block "index") and
+// whether it was present.
+func wireElemIndex(m map[string]interface{}) (int, bool) {
+	idx, ok := m["index"].(float64)
+	if !ok {
+		return 0, false
+	}
+	return int(idx), true
+}
+
+// exfilBucketKey qualifies a model-text field with its repeated-element
+// wire index — the shared bucket naming for the guard's pending/window
+// state (via axisFn) and the reader's lastSurfaces bookkeeping (via
+// exfilSurface.bucketKey); the two sides must never drift.
+func exfilBucketKey(field string, idx int) string {
+	return field + "#" + strconv.Itoa(idx)
+}
+
+// axisFn scopes fn to one repeated element's guarded bucket (NENYA-457
+// review): each choice / candidate / content block is its own logical
+// stream, so the visited key is qualified with the element's wire
+// index. An element without a wire index shares the field's plain
+// bucket — a client cannot attribute index-less deltas either (accepted
+// degenerate case). Responses-format surfaces carry no element axis
+// (single positional stream per segment).
+func axisFn(fn func(key, content string) (string, FilterAction), m map[string]interface{}) func(key, content string) (string, FilterAction) {
+	idx, has := wireElemIndex(m)
+	if !has {
+		return fn
+	}
+	return func(key, content string) (string, FilterAction) {
+		return fn(exfilBucketKey(key, idx), content)
+	}
+}
+
 // forEachGeminiTextPartKey visits every Gemini-native text part of a
 // chunk with the visited field's key (see
 // forEachFilterableTextPartKey). NENYA-457: every CANDIDATE is visited —
-// geminiParts mirrors the first-choice rule for shape claims, but text
-// on candidates[1..] is a model-text surface n>1 responses deliver.
+// text on candidates[1..] is a model-text surface n>1 responses
+// deliver — and each candidate is scoped to its own guarded bucket
+// (axisFn), so a held tail never crosses between candidates.
 func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
 	candidates, _ := parsed["candidates"].([]interface{})
 	for _, rawCandidate := range candidates {
@@ -503,6 +546,7 @@ func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, conten
 			continue
 		}
 		parts, _ := content["parts"].([]interface{})
+		candidateFn := axisFn(fn, candidate)
 		for _, rawPart := range parts {
 			part, ok := rawPart.(map[string]interface{})
 			if !ok {
@@ -512,7 +556,7 @@ func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, conten
 			if !ok || text == "" {
 				continue
 			}
-			out, action := fn("text", text)
+			out, action := candidateFn("text", text)
 			if action == ActionBlock {
 				return true, rewrote
 			}

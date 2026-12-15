@@ -248,7 +248,9 @@ type SSETransformingReader struct {
 	// streaming flush synthesizes per bucket from lastSurfaces
 	// (NENYA-427).
 	lastSurface exfilSurface
-	// lastSurfaces records, PER model-text key (NENYA-427), the wire
+	// lastSurfaces records, PER guarded bucket (NENYA-427; the bucket is
+	// the model-text field qualified by the repeated element's wire
+	// index — NENYA-457 review), the wire
 	// shape of the last chunk that carried text for that key — the
 	// terminal flush synthesizes each surface bucket's held tail in its
 	// OWN surface's shape (a reasoning-held tail must not flush as

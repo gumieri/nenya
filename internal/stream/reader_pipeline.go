@@ -287,17 +287,18 @@ func ScanChunkForExfil(parsed map[string]interface{}, guard *ExfilGuard) (blocke
 func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (out map[string]interface{}, mutated, blocked bool) {
 	if hasFilterableText(parsed) {
 		r.lastSurface = exfilSurfaceOf(parsed)
-		// NENYA-427: per-surface bookkeeping for EVERY key the chunk
-		// carries (aggregators emit hybrid deltas) — each bucket's
-		// terminal flush must synthesize in its OWN surface's shape, so
-		// the recorded surfaces are keyed by the model-text field they
-		// carried. exfilSurfacesOf only emits surfaces with non-empty
-		// keys (every shape helper guards text != "").
+		// NENYA-427 + NENYA-457 review: per-surface bookkeeping for EVERY
+		// surface the chunk carries (aggregators emit hybrid deltas), and
+		// per guarded BUCKET — the field qualified by the repeated
+		// element's wire index — so each bucket's terminal flush
+		// synthesizes in its OWN surface's shape with the right element
+		// index. The bucket key here and the visitor's axisFn key must
+		// never drift (exfilSurface.bucketKey / exfilBucketKey).
 		for _, s := range exfilSurfacesOf(parsed) {
 			if r.lastSurfaces == nil {
 				r.lastSurfaces = make(map[string]exfilSurface)
 			}
-			r.lastSurfaces[s.key] = s
+			r.lastSurfaces[s.bucketKey()] = s
 		}
 	}
 	out, _, mutated = applyExfilGuard(parsed, r.exfilGuard)
@@ -306,7 +307,9 @@ func (r *SSETransformingReader) applyExfilStage(parsed map[string]interface{}) (
 }
 
 // applyExfilGuard runs the URL egress policy over every model-text surface
-// of one SSE chunk (AUD-04). The guard's return is the client-visible
+// of one SSE chunk (AUD-04), each scoped to its own guarded bucket (the
+// field, qualified by the repeated element's wire index — see axisFn).
+// The guard's return is the client-visible
 // content for each surface and is applied on EVERY action: stripped spans
 // replace the text field, and a shortened emit (the guard withheld a
 // whitespace-free tail, NENYA-205) must not stream the original — the
