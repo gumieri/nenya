@@ -325,9 +325,16 @@ security keyword and the prohibitions that make models acknowledge the
 marker in output — the model is the sensor, the gateway is the enforcer.
 Every egress channel is watched for echoes of it — the exact appearance or
 separator-laced/case-changed spellings (a bounded normalized matcher;
-NENYA-454): the output stream, buffered bodies, and MCP tool-call arguments. A
-detection means the model reproduced gateway-injected context into an egress
-channel — the signature of successful injection-driven exfiltration. The
+NENYA-454): the output stream (every text surface of a frame — all
+choices and Gemini candidates, block-start and done-event text, and the
+raw bytes of unparseable `data:` payloads), buffered bodies (same
+per-surface coverage), and tool-call arguments (MCP dispatches AND the
+client-side calls the MCP loop replays to the executing client). A
+detection means the model reproduced gateway-injected context into an
+egress channel — the signature of successful injection-driven
+exfiltration. A tripped stream is never cached: the cache lookup
+precedes injection, so a replay would serve the echo with no watcher
+armed (NENYA-457). The
 summarization retry path filters the marker from summarizer input and
 re-appends it verbatim, so the tripwire cannot be silently disarmed and
 summaries cannot self-trip it. Marker wordings are compared empirically, not

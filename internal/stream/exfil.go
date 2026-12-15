@@ -1580,7 +1580,10 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 	// The cue leg is gated on the SAME pass's !tripped verdict (plus
 	// the latches) so a future caller feeding content after a
 	// block-trip can never latch an ack on a post-trip window (token
-	// scrolled out, vocabulary remains). Latched once per request; a
+	// scrolled out, vocabulary remains). Latched once per watcher — per
+	// failover attempt, since a fresh watcher is built per attempt; the
+	// request-scoped latching lives at the tool-args sites
+	// (ForwardOptions.ArgsAck, NENYA-457 gap 7). A
 	// window holding any echo of the token (exact or laced) is a
 	// detection — the cue only fires on cue-vocabulary WITHOUT an echo.
 	// Accepted edge: a marker STRADDLING delta frames (envelope head in
