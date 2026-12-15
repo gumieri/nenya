@@ -55,3 +55,17 @@ func TestApplyCanaryToBufferedSSEResponsesDoneText(t *testing.T) {
 		t.Fatal("expected canaryBlocked when the echo rides the done event text")
 	}
 }
+
+// NENYA-457 gap 4: an unparseable data payload still reaches the client
+// verbatim — the raw line must be scanned, and a block verdict truncates
+// the buffer exactly like a parsed-frame trip.
+func TestApplyCanaryToBufferedSSERawMalformedLine(t *testing.T) {
+	canary := pipeline.CanarResult{Token: pipeline.GenerateCanary(""), Action: config.CanaryActionBlock}
+	p := &Proxy{}
+	gw := newTestGateway(nil, nil)
+	buf := bufferedCanaryBuf(t, "not-json-at-all "+canary.Token)
+	mcpproxy.ApplyCanaryToBufferedSSE(p.mcpHost(), gw, buf, "agent", canary)
+	if !buf.CanaryBlocked {
+		t.Fatal("expected canaryBlocked when the echo rides an unparseable data line")
+	}
+}

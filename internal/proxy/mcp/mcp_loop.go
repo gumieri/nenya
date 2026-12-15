@@ -1599,6 +1599,13 @@ func CanaryBufferedLine(h Host, watcher *stream.CanaryWatcher, canary pipeline.C
 	}
 	parsed := stream.ParseSSEChunk([]byte(trimmed))
 	if parsed == nil {
+		// NENYA-457 gap 4: an unparseable data payload still reaches the
+		// client verbatim — scan the RAW bytes for the canary. A block
+		// verdict truncates the buffer exactly like a parsed-frame trip;
+		// log mode counts (and the caller keeps the line).
+		if _, action, _ := watcher.FilterContent(trimmed); action == stream.ActionBlock {
+			return "", true, true
+		}
 		return line + "\n", false, false
 	}
 	blocked, scrubbed := stream.ScanChunkForCanary(parsed, watcher, canary.Marker, canary.Token)

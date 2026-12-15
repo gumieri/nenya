@@ -473,6 +473,18 @@ func (r *SSETransformingReader) transformSSEData(line []byte) []byte {
 	data := origData
 	parsed := r.tryParseJSON(data)
 
+	// NENYA-457 gap 4: a data: payload that fails JSON parsing is still
+	// forwarded to the client verbatim below — scan the RAW bytes for the
+	// canary so a malformed envelope cannot smuggle an echo past the
+	// tripwire (the acknowledgment leg counts the same way). A block
+	// verdict flips the watcher; the shared anyFilterBlocked gate on the
+	// filters' result then suppresses this line. The URL policy and the
+	// secret filter need rewriteable text surfaces and stay
+	// parsed-frame-only (documented limitation).
+	if parsed == nil && r.canaryWatcher != nil {
+		_, _, _ = r.canaryWatcher.FilterContent(string(data))
+	}
+
 	// Resumable terminals (NENYA-174) are remembered on the RAW surface:
 	// format transformers erase the reason before the capture tee sees it.
 	if !r.sawResumableStop && isResumableStopPayload(parsed) {
