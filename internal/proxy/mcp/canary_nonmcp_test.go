@@ -29,7 +29,7 @@ import (
 // argsHost is a fake Host whose canary scan reports the given
 // classification and records block writes.
 type argsHost struct {
-	Host // nil-embedded: only ScanToolArgsCanary / WriteExfilDetectedSSE are reached
+	Host      // nil-embedded: only ScanToolArgsCanary / WriteExfilDetectedSSE are reached
 	tripped   bool
 	ack       bool
 	scanCalls int

@@ -210,6 +210,18 @@ func (r *SSETransformingReader) applyCanaryStage(parsed map[string]interface{}) 
 	return out, r.canaryWatcher.IsBlocked()
 }
 
+// scanRawLineCanary runs the canary watcher over the RAW bytes of an
+// unparseable data: payload (NENYA-457 gap 4) — the line still reaches
+// the client verbatim, so a malformed envelope cannot smuggle an echo
+// past the tripwire. A block verdict flips the watcher; the shared
+// anyFilterBlocked gate suppresses the line.
+func (r *SSETransformingReader) scanRawLineCanary(data []byte) {
+	if r.canaryWatcher == nil {
+		return
+	}
+	_, _, _ = r.canaryWatcher.FilterContent(string(data))
+}
+
 func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) map[string]interface{} {
 	blocked, _ := forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
 		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {

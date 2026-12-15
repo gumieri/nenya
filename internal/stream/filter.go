@@ -361,74 +361,134 @@ func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, co
 // (response.output_text.done) is visited so strip mode also rewrites
 // the copy of the text the done event carries.
 func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
-	// Anthropic content_block_delta carries the delta at top level.
-	if delta, ok := parsed["delta"].(map[string]interface{}); ok {
-		blocked, rewrote = forEachDeltaKey(delta, exfilContentKeys, fn)
-		if blocked {
-			return true, rewrote
-		}
+	if b, r := forEachAnthropicDeltaKey(parsed, fn); b {
+		return true, r
+	} else {
+		rewrote = rewrote || r
 	}
 	// OpenAI chunks: every choice's delta is a model-text surface.
-	if choices, ok := parsed["choices"].([]interface{}); ok {
-		for _, rawChoice := range choices {
-			choice, ok := rawChoice.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			delta, ok := choice["delta"].(map[string]interface{})
-			if !ok {
-				continue
-			}
-			b, r := forEachDeltaKey(delta, exfilContentKeys, fn)
-			blocked = blocked || b
-			rewrote = rewrote || r
-			if b {
-				return true, rewrote
-			}
-		}
+	if b, r := forEachChoicesDeltaKey(parsed, fn); b {
+		return true, rewrote || r
+	} else {
+		rewrote = rewrote || r
 	}
 	// Anthropic content_block_start: the block may open with an initial
 	// text prefix (content_block.text / .thinking) — no delta object
 	// exists on that shape, so the branches above never see it.
-	if typ, _ := parsed["type"].(string); typ == "content_block_start" {
-		if cb, ok := parsed["content_block"].(map[string]interface{}); ok {
-			b, r := forEachDeltaKey(cb, exfilContentKeys, fn)
-			blocked = blocked || b
-			rewrote = rewrote || r
-			if b {
-				return true, rewrote
-			}
-		}
+	if b, r := forEachBlockStartTextKey(parsed, fn); b {
+		return true, rewrote || r
+	} else {
+		rewrote = rewrote || r
 	}
 	// Responses-format top-level string delta (function-call argument
 	// deltas are excluded — the assembler + tool-args guards own those).
-	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
-		out, action := fn("delta", text)
-		if action == ActionBlock {
-			return true, rewrote
-		}
-		if out != text {
-			parsed["delta"] = out
-			rewrote = true
-		}
+	if b, r := forEachResponsesStringDeltaKey(parsed, fn); b {
+		return true, rewrote || r
+	} else {
+		rewrote = rewrote || r
 	}
-	// Responses output_text.done carries the segment's COMPLETE text.
-	// The delta stream covered it piecemeal, but the done event's own
-	// text field is a distinct copy the client renders — scanning it is
-	// safe (watchers latch) and lets strip mode rewrite that copy too.
-	if typ, _ := parsed["type"].(string); typ == "response.output_text.done" {
-		if text, ok := parsed["text"].(string); ok && text != "" {
-			out, action := fn("text", text)
-			if action == ActionBlock {
-				return true, rewrote
-			}
-			if out != text {
-				parsed["text"] = out
-				rewrote = true
-			}
-		}
+	// Responses output_text.done carries the segment's COMPLETE text
+	// (a distinct copy the client renders — see the visitor).
+	if b, r := forEachResponsesDoneTextKey(parsed, fn); b {
+		return true, rewrote || r
+	} else {
+		rewrote = rewrote || r
 	}
 	return false, rewrote
+}
+
+// forEachAnthropicDeltaKey visits the top-level delta's model-text
+// fields (the Anthropic content_block_delta shape).
+func forEachAnthropicDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	delta, ok := parsed["delta"].(map[string]interface{})
+	if !ok {
+		return false, false
+	}
+	return forEachDeltaKey(delta, exfilContentKeys, fn)
+}
+
+// forEachChoicesDeltaKey visits every OpenAI choice's delta with the
+// visited field's key — every choice is a model-text surface (n>1
+// responses and aggregator hybrids stream choices[1..], NENYA-457).
+func forEachChoicesDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	choices, ok := parsed["choices"].([]interface{})
+	if !ok {
+		return false, false
+	}
+	for _, rawChoice := range choices {
+		choice, ok := rawChoice.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		b, r := forEachDeltaKey(delta, exfilContentKeys, fn)
+		if b {
+			return true, r
+		}
+		rewrote = rewrote || r
+	}
+	return false, rewrote
+}
+
+// forEachResponsesStringDeltaKey visits the Responses-format top-level
+// string delta (NENYA-346). Function-call argument deltas carry tool
+// arguments, not model text, and are never visited
+// (responsesArgsDelta — the assembler + tool-args guards own those).
+func forEachResponsesStringDeltaKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	text, ok := parsed["delta"].(string)
+	if !ok || text == "" || responsesArgsDelta(parsed) {
+		return false, false
+	}
+	out, action := fn("delta", text)
+	if action == ActionBlock {
+		return true, false
+	}
+	if out != text {
+		parsed["delta"] = out
+		return false, true
+	}
+	return false, false
+}
+
+// forEachBlockStartTextKey visits the initial text fields of an
+// Anthropic content_block_start event (no delta object exists on that
+// shape — NENYA-457).
+func forEachBlockStartTextKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	if typ, _ := parsed["type"].(string); typ != "content_block_start" {
+		return false, false
+	}
+	cb, ok := parsed["content_block"].(map[string]interface{})
+	if !ok {
+		return false, false
+	}
+	return forEachDeltaKey(cb, exfilContentKeys, fn)
+}
+
+// forEachResponsesDoneTextKey visits the complete text of a finished
+// Responses segment (response.output_text.done, NENYA-457): the delta
+// stream covered it piecemeal, but the done event's own text field is a
+// distinct copy the client renders — scanning it is safe (watchers
+// latch) and lets strip mode rewrite that copy too.
+func forEachResponsesDoneTextKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
+	if typ, _ := parsed["type"].(string); typ != "response.output_text.done" {
+		return false, false
+	}
+	text, ok := parsed["text"].(string)
+	if !ok || text == "" {
+		return false, false
+	}
+	out, action := fn("text", text)
+	if action == ActionBlock {
+		return true, false
+	}
+	if out != text {
+		parsed["text"] = out
+		return false, true
+	}
+	return false, false
 }
 
 // forEachDeltaKey applies fn (with the field's key) to every named

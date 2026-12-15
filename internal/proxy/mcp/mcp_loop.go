@@ -809,6 +809,27 @@ func scanNonMCPArgsCanary(h Host, in mcpIterInput, calls []mcpToolCall) bool {
 	return false
 }
 
+// finishNonMCPRound handles a round whose tool calls are all
+// client-side: their arguments are scanned before the replay (NENYA-457
+// gap 1 — the round carries no MCP dispatch, so nothing else watches
+// this egress channel), then the buffer replays. A block refusal
+// terminates the round with the exfil_detected payload and the call
+// never reaches the executing client.
+func finishNonMCPRound(h Host, in mcpIterInput, buf *BufferedSSE, nonMcpCalls []MCPToolCall) int {
+	if scanNonMCPArgsCanary(h, in, nonMcpCalls) {
+		return mcpIterReturn
+	}
+	in.GW.Logger.Debug("MCP loop: non-MCP tool calls only, replaying",
+		"non_mcp_calls", len(nonMcpCalls),
+		"raw_bytes_len", len(buf.RawBytes))
+	// Stream-through: the client tool call held until its round resolved
+	// and delivered complete (or — if the round spliced on an MCP call —
+	// withheld; the re-dispatch re-emits it), so nothing is left to
+	// replay.
+	finishWithBuffered(h, in, buf)
+	return mcpIterReturn
+}
+
 func mcpIteration(h Host, in mcpIterInput) int {
 	select {
 	case <-in.MCPLoopCtx.Done():
@@ -908,23 +929,7 @@ func mcpIteration(h Host, in mcpIterInput) int {
 	}
 
 	if len(mcpCalls) == 0 && len(nonMcpCalls) > 0 {
-		// NENYA-457 gap 1: the client tool call replays without any MCP
-		// dispatch, so its arguments are an otherwise-unwatched egress
-		// channel — scan them before the replay. A block refusal
-		// terminates the round with the exfil_detected payload; the call
-		// never reaches the executing client.
-		if scanNonMCPArgsCanary(h, in, nonMcpCalls) {
-			return mcpIterReturn
-		}
-		in.GW.Logger.Debug("MCP loop: non-MCP tool calls only, replaying",
-			"non_mcp_calls", len(nonMcpCalls),
-			"raw_bytes_len", len(buf.RawBytes))
-		// Stream-through: the client tool call held until its round resolved
-		// and delivered complete (or — if the round spliced on an MCP call —
-		// withheld; the re-dispatch re-emits it), so nothing is left to
-		// replay.
-		finishWithBuffered(h, in, buf)
-		return mcpIterReturn
+		return finishNonMCPRound(h, in, buf, nonMcpCalls)
 	}
 
 	*in.LastBuf = buf

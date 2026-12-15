@@ -457,17 +457,7 @@ func (r *SSETransformingReader) transformSSEData(line []byte) []byte {
 		return line
 	}
 	if IsDonePayload(origData) {
-		r.sawDone = true
-		// upstreamLine keeps the SSEObserver contract (Raw is the pre-filter
-		// upstream bytes) while the emitted frame is canonicalized.
-		upstreamLine := line
-		if string(line) != canonicalDoneFrame {
-			// Forward the canonical spelling: a client with a strict parser
-			// must see the sentinel (the tolerance premise is that strict
-			// parsers exist in the wild).
-			line = []byte(canonicalDoneFrame)
-		}
-		return r.finishStreamFrames(upstreamLine, line)
+		return r.transformDoneFrame(line)
 	}
 
 	data := origData
@@ -481,8 +471,8 @@ func (r *SSETransformingReader) transformSSEData(line []byte) []byte {
 	// filters' result then suppresses this line. The URL policy and the
 	// secret filter need rewriteable text surfaces and stay
 	// parsed-frame-only (documented limitation).
-	if parsed == nil && r.canaryWatcher != nil {
-		_, _, _ = r.canaryWatcher.FilterContent(string(data))
+	if parsed == nil {
+		r.scanRawLineCanary(data)
 	}
 
 	// Resumable terminals (NENYA-174) are remembered on the RAW surface:
@@ -873,6 +863,22 @@ func (r *SSETransformingReader) synthesizeTerminalFinish() ([]byte, bool) {
 
 func (r *SSETransformingReader) tryParseJSON(data []byte) map[string]interface{} {
 	return r.tryParseJSONLabeled(data, "malformed JSON in SSE data line")
+}
+
+// transformDoneFrame canonicalizes the [DONE] sentinel and finishes the
+// stream frames: the upstream line keeps the SSEObserver contract (Raw
+// is the pre-filter upstream bytes) while the emitted frame is
+// canonicalized.
+func (r *SSETransformingReader) transformDoneFrame(line []byte) []byte {
+	r.sawDone = true
+	upstreamLine := line
+	if string(line) != canonicalDoneFrame {
+		// Forward the canonical spelling: a client with a strict parser
+		// must see the sentinel (the tolerance premise is that strict
+		// parsers exist in the wild).
+		line = []byte(canonicalDoneFrame)
+	}
+	return r.finishStreamFrames(upstreamLine, line)
 }
 
 // tryParseJSONQuiet parses a bare (non-`data:`) JSON line, returning nil on

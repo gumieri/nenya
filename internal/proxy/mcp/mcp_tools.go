@@ -994,6 +994,18 @@ func PartitionMCPToolCalls(calls []mcpToolCall, toolIndex *mcp.ToolRegistry) (mc
 	return
 }
 
+// argsAckLatch resolves the request-scoped tool-args acknowledgment
+// latch: the MCP loop seeds ForwardOptions.ArgsAck once per request and
+// every batch and client-side call site shares it (NENYA-457 gap 7).
+// Nil (direct-test constructions) falls back to a per-batch latch.
+func argsAckLatch(in mcpExecOptions) *sync.Once {
+	if in.ArgsAck != nil {
+		return in.ArgsAck
+	}
+	local := sync.Once{}
+	return &local
+}
+
 // ExecuteMCPCallsWithUnavailable executes MCP tool calls concurrently using the registered MCP servers.
 // When the canary tripwire is armed, call arguments are scanned first:
 // a canary hit means the model reproduced gateway-injected context into
@@ -1018,14 +1030,9 @@ func ExecuteMCPCallsWithUnavailable(h Host, in mcpExecOptions) []*mcp.CallToolRe
 	// 7): the MCP loop seeds one sync.Once per request
 	// (ForwardOptions.ArgsAck) and every batch and client-side call site
 	// shares it, so a multi-round request whose every round carries cues
-	// records exactly once. in.ArgsAck nil (direct-test constructions)
-	// falls back to a per-batch latch. The goroutines race for the latch
-	// — sync.Once arbitrates.
-	argsAckOnce := in.ArgsAck
-	if argsAckOnce == nil {
-		local := sync.Once{}
-		argsAckOnce = &local
-	}
+	// records exactly once. The goroutines race for the latch —
+	// sync.Once arbitrates.
+	argsAckOnce := argsAckLatch(in)
 
 	for i, call := range calls {
 		wg.Add(1)
