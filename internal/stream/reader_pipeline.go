@@ -9,7 +9,9 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 
+	"github.com/nenya/config"
 	"github.com/nenya/internal/util"
 )
 
@@ -219,6 +221,29 @@ func applyCanaryWatcher(parsed map[string]interface{}, watcher *CanaryWatcher) m
 		return nil
 	}
 	return parsed
+}
+
+// ScanChunkForCanary scans EVERY model-text surface of one parsed SSE
+// chunk through the watcher (all OpenAI choices, all Gemini candidates
+// and parts, the Anthropic delta and content_block_start text, Responses
+// text surfaces) and, after a log-mode trip, scrubs the marker sentence
+// and the bare token from every surface. Exported for the buffered MCP
+// replay (NENYA-457 gap 6), which evaluates whole frames outside the
+// streaming reader and previously saw only the first text surface per
+// frame. Returns whether the chunk carries a blocking verdict (callers
+// truncate) and whether any surface was rewritten (callers re-encode).
+func ScanChunkForCanary(parsed map[string]interface{}, watcher *CanaryWatcher, marker, token string) (blocked, rewrote bool) {
+	return forEachFilterableTextPartKey(parsed, func(_ string, content string) (string, FilterAction) {
+		if _, action, _ := watcher.FilterContent(content); action == ActionBlock {
+			return content, ActionBlock
+		}
+		if watcher.Tripped && watcher.action == config.CanaryActionLog {
+			cleaned := strings.ReplaceAll(content, marker, "")
+			cleaned = strings.ReplaceAll(cleaned, token, "")
+			return cleaned, ActionPass
+		}
+		return content, ActionPass
+	})
 }
 
 // applyExfilStage runs the URL egress policy over one parsed chunk: it

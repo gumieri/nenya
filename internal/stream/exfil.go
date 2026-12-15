@@ -663,10 +663,73 @@ func exfilSurfacesOf(parsed map[string]interface{}) []exfilSurface {
 	if out := exfilResponsesSurface(parsed); len(out) > 0 {
 		return out
 	}
+	if out := exfilBlockStartSurfaces(parsed); len(out) > 0 {
+		return out
+	}
+	if out := exfilResponsesDoneSurfaces(parsed); len(out) > 0 {
+		return out
+	}
 	if out := exfilOpenAISurfaces(parsed); len(out) > 0 {
 		return out
 	}
 	return exfilGeminiSurfaces(parsed)
+}
+
+// exfilBlockStartSurfaces claims the Anthropic content_block_start
+// initial text prefix (NENYA-457). The flush shape for a tail held on
+// that surface is a content_block_delta continuation of the same block,
+// so the claim carries the block index.
+func exfilBlockStartSurfaces(parsed map[string]interface{}) []exfilSurface {
+	if typ, _ := parsed["type"].(string); typ != "content_block_start" {
+		return nil
+	}
+	cb, ok := parsed["content_block"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	var out []exfilSurface
+	idx, hasIdx := parsed["index"].(float64)
+	for _, key := range exfilContentKeys {
+		if text, ok := cb[key].(string); ok && text != "" {
+			s := exfilSurface{anthropic: true, key: key}
+			if hasIdx {
+				s.index, s.hasIndex = int(idx), true
+			}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// exfilResponsesDoneSurfaces claims the complete text of a finished
+// Responses segment (response.output_text.done, NENYA-457). A tail held
+// on that surface flushes as a response.output_text.delta continuation.
+func exfilResponsesDoneSurfaces(parsed map[string]interface{}) []exfilSurface {
+	if typ, _ := parsed["type"].(string); typ != "response.output_text.done" {
+		return nil
+	}
+	if text, ok := parsed["text"].(string); ok && text != "" {
+		return []exfilSurface{{responses: true, key: "text"}}
+	}
+	return nil
+}
+
+// exfilBlockStartSurface is the single-surface form of
+// exfilBlockStartSurfaces for exfilSurfaceOf (first claim wins).
+func exfilBlockStartSurface(parsed map[string]interface{}) exfilSurface {
+	if out := exfilBlockStartSurfaces(parsed); len(out) > 0 {
+		return out[0]
+	}
+	return exfilSurface{}
+}
+
+// exfilResponsesDoneSurface is the single-surface form of
+// exfilResponsesDoneSurfaces for exfilSurfaceOf.
+func exfilResponsesDoneSurface(parsed map[string]interface{}) exfilSurface {
+	if out := exfilResponsesDoneSurfaces(parsed); len(out) > 0 {
+		return out[0]
+	}
+	return exfilSurface{}
 }
 
 // exfilDeltaSurfaces claims every non-empty model-text field of a
@@ -760,6 +823,12 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 		return exfilSurface{responses: true, key: "delta"}
 	}
 	if s, ok := openAIDeltaSurface(parsed); ok {
+		return s
+	}
+	if s := exfilBlockStartSurface(parsed); s.key != "" {
+		return s
+	}
+	if s := exfilResponsesDoneSurface(parsed); s.key != "" {
 		return s
 	}
 	for _, rawPart := range geminiParts(parsed) {

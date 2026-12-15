@@ -1582,7 +1582,10 @@ func ApplyCanaryToBufferedSSE(h Host, gw *gateway.NenyaGateway, buf *BufferedSSE
 
 // canaryBufferedLine runs the canary watcher over one buffered SSE
 // line: block verdicts report truncation; log verdicts scrub the marker
-// sentence from frames after the trip.
+// sentence from frames after the trip. NENYA-457 gap 6: EVERY model-text
+// surface of the frame is scanned (all choices, all Gemini candidates
+// and parts, block-start and done-text shapes) — the old first-surface
+// extraction let an echo on a secondary surface stream through.
 func CanaryBufferedLine(h Host, watcher *stream.CanaryWatcher, canary pipeline.CanarResult, line string) (string, bool, bool) {
 	// Tolerant field recognition (NENYA-197): a no-space data line must be
 	// scanned, or the tripwire silently skips the payload it exists to catch.
@@ -1598,32 +1601,20 @@ func CanaryBufferedLine(h Host, watcher *stream.CanaryWatcher, canary pipeline.C
 	if parsed == nil {
 		return line + "\n", false, false
 	}
-	content := stream.ExtractExfilContent(parsed)
-	if content == "" {
-		return line + "\n", false, false
-	}
-	_, action, _ := watcher.FilterContent(content)
-	if action == stream.ActionBlock {
+	blocked, scrubbed := stream.ScanChunkForCanary(parsed, watcher, canary.Marker, canary.Token)
+	if blocked {
 		// The watcher emits the one-time detection warning (with agent
 		// context).
 		return "", true, true
 	}
-	if watcher.Tripped && canary.Action == config.CanaryActionLog {
-		// Log mode: scrub the marker sentence (falling back to the bare
-		// token) from frames carrying it. Marker is the exact wire form
-		// this request carried.
-		cleaned := strings.ReplaceAll(content, canary.Marker, "")
-		cleaned = strings.ReplaceAll(cleaned, canary.Token, "")
-		if cleaned != content {
-			_ = stream.SetExfilContent(parsed, cleaned)
-			reencoded, err := json.Marshal(parsed)
-			if err != nil {
-				// Log mode is fail-open: pass the original line through
-				// rather than dropping content.
-				return line + "\n", false, false
-			}
-			return "data: " + string(reencoded) + "\n", false, true
+	if scrubbed {
+		reencoded, err := json.Marshal(parsed)
+		if err != nil {
+			// Log mode is fail-open: pass the original line through
+			// rather than dropping content.
+			return line + "\n", false, false
 		}
+		return "data: " + string(reencoded) + "\n", false, true
 	}
 	return line + "\n", false, false
 }

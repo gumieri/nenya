@@ -354,11 +354,50 @@ func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, co
 // forEachFilterableTextPartKey). Responses-format deltas (NENYA-346)
 // carry the text as a TOP-LEVEL STRING delta
 // (response.output_text.delta and friends) and are visited too.
+// NENYA-457: every OpenAI choice is visited (n>1 responses and some
+// aggregators stream choices[1..] with their own text), the Anthropic
+// content_block_start initial text prefix is a text surface, and the
+// complete text of a finished Responses segment
+// (response.output_text.done) is visited so strip mode also rewrites
+// the copy of the text the done event carries.
 func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
-	if delta := sseDelta(parsed); delta != nil {
+	// Anthropic content_block_delta carries the delta at top level.
+	if delta, ok := parsed["delta"].(map[string]interface{}); ok {
 		blocked, rewrote = forEachDeltaKey(delta, exfilContentKeys, fn)
 		if blocked {
 			return true, rewrote
+		}
+	}
+	// OpenAI chunks: every choice's delta is a model-text surface.
+	if choices, ok := parsed["choices"].([]interface{}); ok {
+		for _, rawChoice := range choices {
+			choice, ok := rawChoice.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			delta, ok := choice["delta"].(map[string]interface{})
+			if !ok {
+				continue
+			}
+			b, r := forEachDeltaKey(delta, exfilContentKeys, fn)
+			blocked = blocked || b
+			rewrote = rewrote || r
+			if b {
+				return true, rewrote
+			}
+		}
+	}
+	// Anthropic content_block_start: the block may open with an initial
+	// text prefix (content_block.text / .thinking) — no delta object
+	// exists on that shape, so the branches above never see it.
+	if typ, _ := parsed["type"].(string); typ == "content_block_start" {
+		if cb, ok := parsed["content_block"].(map[string]interface{}); ok {
+			b, r := forEachDeltaKey(cb, exfilContentKeys, fn)
+			blocked = blocked || b
+			rewrote = rewrote || r
+			if b {
+				return true, rewrote
+			}
 		}
 	}
 	// Responses-format top-level string delta (function-call argument
@@ -371,6 +410,22 @@ func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content
 		if out != text {
 			parsed["delta"] = out
 			rewrote = true
+		}
+	}
+	// Responses output_text.done carries the segment's COMPLETE text.
+	// The delta stream covered it piecemeal, but the done event's own
+	// text field is a distinct copy the client renders — scanning it is
+	// safe (watchers latch) and lets strip mode rewrite that copy too.
+	if typ, _ := parsed["type"].(string); typ == "response.output_text.done" {
+		if text, ok := parsed["text"].(string); ok && text != "" {
+			out, action := fn("text", text)
+			if action == ActionBlock {
+				return true, rewrote
+			}
+			if out != text {
+				parsed["text"] = out
+				rewrote = true
+			}
 		}
 	}
 	return false, rewrote
@@ -397,24 +452,38 @@ func forEachDeltaKey(delta map[string]interface{}, keys []string, fn func(key, c
 
 // forEachGeminiTextPartKey visits every Gemini-native text part of a
 // chunk with the visited field's key (see
-// forEachFilterableTextPartKey).
+// forEachFilterableTextPartKey). NENYA-457: every CANDIDATE is visited —
+// geminiParts mirrors the first-choice rule for shape claims, but text
+// on candidates[1..] is a model-text surface n>1 responses deliver.
 func forEachGeminiTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
-	for _, rawPart := range geminiParts(parsed) {
-		part, ok := rawPart.(map[string]interface{})
+	candidates, _ := parsed["candidates"].([]interface{})
+	for _, rawCandidate := range candidates {
+		candidate, ok := rawCandidate.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		text, ok := part["text"].(string)
-		if !ok || text == "" {
+		content, ok := candidate["content"].(map[string]interface{})
+		if !ok {
 			continue
 		}
-		out, action := fn("text", text)
-		if action == ActionBlock {
-			return true, rewrote
-		}
-		if out != text {
-			part["text"] = out
-			rewrote = true
+		parts, _ := content["parts"].([]interface{})
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			text, ok := part["text"].(string)
+			if !ok || text == "" {
+				continue
+			}
+			out, action := fn("text", text)
+			if action == ActionBlock {
+				return true, rewrote
+			}
+			if out != text {
+				part["text"] = out
+				rewrote = true
+			}
 		}
 	}
 	return false, rewrote
