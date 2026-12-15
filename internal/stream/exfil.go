@@ -401,6 +401,13 @@ func (g *ExfilGuard) FilterContentOn(key, content string) (string, FilterAction,
 	// construct is counted on the one round that makes it complete).
 	var spans []windowSpan
 	var reason string
+	// Boundary note (NENYA-457 review): the canary watcher treats a delta
+	// of EXACTLY window runes as oversized (>=) — its classification runs
+	// over the full text either way, so the operator costs nothing —
+	// while the guard scans full text only on STRICT eviction (>): at
+	// exactly windowSize the window retains every fresh byte and the
+	// offset-mapped scan is already complete. Same eviction concept,
+	// different window geometries.
 	if runeLen(fresh) > g.windowSize {
 		spans, reason = g.scanWindow(fresh+" ", 0, len(fresh))
 	} else {
@@ -653,8 +660,18 @@ type exfilSurface struct {
 	gemini    bool   // candidates[].content.parts[].text (Gemini-native chunk)
 	responses bool   // Responses-format top-level string delta (NENYA-346)
 	key       string // the model-text field the content was read from
-	index     int    // Anthropic content-block index
+	index     int    // repeated-element index (Anthropic content block, OpenAI choice, Gemini candidate — NENYA-457)
 	hasIndex  bool
+}
+
+// repeatIndex returns the recorded repeated-element index, defaulting to
+// 0 when the stream never carried one (the synthesized flush frame then
+// targets the first element, the same default the wire shapes imply).
+func (s exfilSurface) repeatIndex() int {
+	if s.hasIndex {
+		return s.index
+	}
+	return 0
 }
 
 // exfilSurfacesOf enumerates EVERY model-text surface a chunk carries
@@ -776,49 +793,77 @@ func exfilResponsesSurface(parsed map[string]interface{}) []exfilSurface {
 	return nil
 }
 
-// exfilOpenAISurfaces claims every non-empty model-text field of the
-// first choice's delta (the OpenAI chunk surface).
+// exfilOpenAISurfaces claims every non-empty model-text field of EVERY
+// choice's delta (the OpenAI chunk surface) — the visitor scans
+// choices[1..] too (NENYA-457), so the flush bookkeeping must know the
+// shape text was held on, choice index included.
 func exfilOpenAISurfaces(parsed map[string]interface{}) []exfilSurface {
 	choices, ok := parsed["choices"].([]interface{})
-	if !ok || len(choices) == 0 {
-		return nil
-	}
-	choice, ok := choices[0].(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	delta, ok := choice["delta"].(map[string]interface{})
 	if !ok {
 		return nil
 	}
 	var out []exfilSurface
-	for _, key := range exfilContentKeys {
-		if text, ok := delta[key].(string); ok && text != "" {
-			out = append(out, exfilSurface{key: key})
+	for _, rawChoice := range choices {
+		choice, ok := rawChoice.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for _, key := range exfilContentKeys {
+			if text, ok := delta[key].(string); ok && text != "" {
+				s := exfilSurface{key: key}
+				if idx, has := choice["index"].(float64); has {
+					s.index, s.hasIndex = int(idx), true
+				}
+				out = append(out, s)
+			}
 		}
 	}
 	return out
 }
 
-// exfilGeminiSurfaces claims the Gemini-native text parts.
+// exfilGeminiSurfaces claims the Gemini-native text parts of EVERY
+// candidate (the visitor scans candidates[1..] too — NENYA-457), each
+// with its candidate index for the flush shape.
 func exfilGeminiSurfaces(parsed map[string]interface{}) []exfilSurface {
-	for _, rawPart := range geminiParts(parsed) {
-		part, ok := rawPart.(map[string]interface{})
+	candidates, _ := parsed["candidates"].([]interface{})
+	var out []exfilSurface
+	for _, rawCandidate := range candidates {
+		candidate, ok := rawCandidate.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		if text, ok := part["text"].(string); ok && text != "" {
-			return []exfilSurface{{gemini: true, key: "text"}}
+		content, ok := candidate["content"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		parts, _ := content["parts"].([]interface{})
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if text, ok := part["text"].(string); ok && text != "" {
+				s := exfilSurface{gemini: true, key: "text"}
+				if idx, has := candidate["index"].(float64); has {
+					s.index, s.hasIndex = int(idx), true
+				}
+				out = append(out, s)
+				break
+			}
 		}
 	}
-	return nil
+	return out
 }
 
-// exfilSurfaceOf inspects a parsed chunk for the surface
-// extractExfilContent reads from. A delta/choices surface is claimed only
-// when text was actually read from it (the same predicate
-// extractExfilContent applies), so a hybrid chunk — a textless delta next
-// to Gemini candidates — flushes in the shape its text came from.
+// exfilSurfaceOf inspects a parsed chunk for the surface the filter
+// visitors read from. A delta/choices surface is claimed only when text
+// was actually read from it (the same non-empty exfilContentKeys
+// predicate the visitors apply), so a hybrid chunk — a textless delta
+// next to Gemini candidates — flushes in the shape its text came from.
 func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 	if delta, ok := parsed["delta"].(map[string]interface{}); ok {
 		if key, has := exfilDeltaKey(delta); has {
@@ -844,43 +889,78 @@ func exfilSurfaceOf(parsed map[string]interface{}) exfilSurface {
 	if s := exfilResponsesDoneSurface(parsed); s.key != "" {
 		return s
 	}
-	for _, rawPart := range geminiParts(parsed) {
-		part, ok := rawPart.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if text, ok := part["text"].(string); ok && text != "" {
-			return exfilSurface{gemini: true, key: "text"}
-		}
+	if s, ok := geminiSurfaceOf(parsed); ok {
+		return s
 	}
 	return exfilSurface{}
 }
 
-// openAIDeltaSurface claims the OpenAI surface when the first choice's
-// delta carries model text.
+// geminiSurfaceOf claims the first Gemini-native text surface across ALL
+// candidates (the visitor scans candidates[1..] too, NENYA-457), with its
+// candidate index for the flush shape.
+func geminiSurfaceOf(parsed map[string]interface{}) (exfilSurface, bool) {
+	candidates, _ := parsed["candidates"].([]interface{})
+	for _, rawCandidate := range candidates {
+		candidate, ok := rawCandidate.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		content, ok := candidate["content"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		parts, _ := content["parts"].([]interface{})
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if text, ok := part["text"].(string); ok && text != "" {
+				s := exfilSurface{gemini: true, key: "text"}
+				if idx, has := candidate["index"].(float64); has {
+					s.index, s.hasIndex = int(idx), true
+				}
+				return s, true
+			}
+		}
+	}
+	return exfilSurface{}, false
+}
+
+// openAIDeltaSurface claims the OpenAI surface when ANY choice's delta
+// carries model text (first carrier wins, with its choice index — the
+// visitor scans choices[1..], NENYA-457).
 func openAIDeltaSurface(parsed map[string]interface{}) (exfilSurface, bool) {
 	choices, ok := parsed["choices"].([]interface{})
 	if !ok || len(choices) == 0 {
 		return exfilSurface{}, false
 	}
-	choice, ok := choices[0].(map[string]interface{})
-	if !ok {
-		return exfilSurface{}, false
+	for _, rawChoice := range choices {
+		choice, ok := rawChoice.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		key, has := exfilDeltaKey(delta)
+		if !has {
+			continue
+		}
+		s := exfilSurface{key: key}
+		if idx, hasIdx := choice["index"].(float64); hasIdx {
+			s.index, s.hasIndex = int(idx), true
+		}
+		return s, true
 	}
-	delta, ok := choice["delta"].(map[string]interface{})
-	if !ok {
-		return exfilSurface{}, false
-	}
-	key, has := exfilDeltaKey(delta)
-	if !has {
-		return exfilSurface{}, false
-	}
-	return exfilSurface{key: key}, true
+	return exfilSurface{}, false
 }
 
 // exfilDeltaKey returns the first model-text field carrying a non-empty
-// string — the exact predicate extractExfilContent applies to a delta —
-// so surface bookkeeping and extraction can never disagree.
+// string — the exact predicate the filter visitors apply to a delta via
+// exfilContentKeys — so surface bookkeeping and the visitors can never
+// disagree.
 func exfilDeltaKey(delta map[string]interface{}) (string, bool) {
 	for _, key := range exfilContentKeys {
 		if text, ok := delta[key].(string); ok && text != "" {
@@ -919,15 +999,16 @@ func buildExfilFlushChunk(s exfilSurface, text string) []byte {
 		payload["delta"] = map[string]interface{}{"type": "text_delta", "text": text}
 	case s.key == "reasoning_content":
 		payload["choices"] = []interface{}{map[string]interface{}{
-			"index": 0, "delta": map[string]interface{}{"reasoning_content": text}}}
+			"index": s.repeatIndex(), "delta": map[string]interface{}{"reasoning_content": text}}}
 	case s.gemini:
 		payload["candidates"] = []interface{}{map[string]interface{}{
+			"index": s.repeatIndex(),
 			"content": map[string]interface{}{
 				"role":  "model",
 				"parts": []interface{}{map[string]interface{}{"text": text}}}}}
 	default:
 		payload["choices"] = []interface{}{map[string]interface{}{
-			"index": 0, "delta": map[string]interface{}{"content": text}}}
+			"index": s.repeatIndex(), "delta": map[string]interface{}{"content": text}}}
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -986,48 +1067,10 @@ func (g *ExfilGuard) InspectFull(content string) (string, FilterAction, string) 
 // IsBlocked reports whether the guard terminated the stream.
 func (g *ExfilGuard) IsBlocked() bool { return g.blocked }
 
-// ExtractExfilContent pulls the model-text surface from a parsed SSE
-// chunk (either wire format). Exported for the buffered MCP replay path.
-func ExtractExfilContent(parsed map[string]interface{}) string {
-	return extractExfilContent(parsed)
-}
-
-// SetExfilContent writes rewritten text back to the extracted field.
-// Exported for the buffered MCP replay path.
-func SetExfilContent(parsed map[string]interface{}, newContent string) bool {
-	return setExfilContent(parsed, newContent)
-}
-
 // exfilContentKeys is the model-text field priority shared by
 // extraction and write-back, so the rewritten value always lands in the
 // exact field the original was read from.
 var exfilContentKeys = []string{"content", "text", "thinking", "reasoning_content"}
-
-// extractExfilContent pulls the model-text surface from a parsed SSE
-// chunk in BOTH wire formats: OpenAI (choices[0].delta.*) and Anthropic
-// (content_block_delta top-level delta). Returns "" when the chunk
-// carries no model text so non-content events (pings, tool_calls,
-// usage) skip evaluation. Gemini-native chunks are handled per part by
-// forEachFilterableTextPart (AUD-04) — every text part is scanned, not
-// just the first. Responses-format deltas (NENYA-346) carry the text as
-// a TOP-LEVEL STRING delta (response.output_text.delta and friends) and
-// are covered too.
-func extractExfilContent(parsed map[string]interface{}) string {
-	if parsed == nil {
-		return ""
-	}
-	if delta := sseDelta(parsed); delta != nil {
-		for _, key := range exfilContentKeys {
-			if text, ok := delta[key].(string); ok && text != "" {
-				return text
-			}
-		}
-	}
-	if text, ok := parsed["delta"].(string); ok && text != "" && !responsesArgsDelta(parsed) {
-		return text
-	}
-	return ""
-}
 
 // responsesArgsDelta reports whether the chunk is a Responses function-call
 // argument delta — its top-level string delta carries TOOL ARGUMENTS, which
@@ -1036,48 +1079,6 @@ func extractExfilContent(parsed map[string]interface{}) string {
 func responsesArgsDelta(parsed map[string]interface{}) bool {
 	typ, _ := parsed["type"].(string)
 	return typ == "response.function_call_arguments.delta"
-}
-
-// sseDelta locates the delta object in either wire format: Anthropic
-// content_block_delta carries it at top level, OpenAI chunks inside
-// choices[0].
-func sseDelta(parsed map[string]interface{}) map[string]interface{} {
-	if delta, ok := parsed["delta"].(map[string]interface{}); ok {
-		return delta
-	}
-	if choices, ok := parsed["choices"].([]interface{}); ok && len(choices) > 0 {
-		if choice, ok := choices[0].(map[string]interface{}); ok {
-			if delta, ok := choice["delta"].(map[string]interface{}); ok {
-				return delta
-			}
-		}
-	}
-	return nil
-}
-
-// setExfilContent writes rewritten text back to the field extracted by
-// extractExfilContent, mutating the chunk in place (no marshal; the
-// reader re-encodes). Returns false when no known field is present.
-// Gemini-native chunks are written back per part by
-// forEachFilterableTextPart (AUD-04).
-func setExfilContent(parsed map[string]interface{}, newContent string) bool {
-	if parsed == nil {
-		return false
-	}
-	if delta := sseDelta(parsed); delta != nil {
-		for _, key := range exfilContentKeys {
-			if text, ok := delta[key].(string); ok && text != "" {
-				delta[key] = newContent
-				return true
-			}
-		}
-	}
-	// Responses-format deltas (NENYA-346): the text is a top-level STRING.
-	if _, ok := parsed["delta"].(string); ok && !responsesArgsDelta(parsed) {
-		parsed["delta"] = newContent
-		return true
-	}
-	return false
 }
 
 // scanWindow finds violating URL constructs whose fresh bytes lie in
@@ -1498,28 +1499,38 @@ func NewCanaryWatcher(canary, action, channel string, metrics *infra.Metrics, lo
 func runeLen(s string) int { return len([]rune(s)) }
 
 // classifyOversized classifies a delta larger than the scan window
-// (NENYA-457 gap 5) by walking it in window-sized chunks with an overlap
-// of twice the token rune length, so a laced (separator-inflated) echo
-// straddling a chunk boundary is still matched while every classify pass
-// stays bounded. The caller prefixes the pre-append window, so a marker
-// straddling the previous window's tail and the oversized delta's head
-// is covered. matchKind is the first non-empty match classification.
-func (w *CanaryWatcher) classifyOversized(text string) (tripped bool, matchKind string, ackCue bool) {
-	overlap := 2 * runeLen(w.canary)
-	if overlap < 64 {
-		overlap = 64
-	}
-	step := exfilWindowRunes - overlap
-	if step <= 0 {
-		step = exfilWindowRunes / 2
-	}
-	runes := []rune(text)
-	for start := 0; start < len(runes); start += step {
-		end := start + exfilWindowRunes
-		if end > len(runes) {
-			end = len(runes)
+// (NENYA-457 gap 5) by walking it in window-sized chunks at a
+// half-window stride, so consecutive chunks overlap by half the window.
+// Guarantee (NENYA-457 review): any exact or separator-laced echo of up
+// to half the window — ~47× separator inflation of this token — is fully
+// contained in some chunk wherever it falls, boundary or not (an echo of
+// length L ≤ stride starting at byte p fits [floor(p/stride)·stride,
+// +window) with room to spare, and a tail-truncated final chunk still
+// contains everything up to len). Longer laced forms approach the
+// fits-one-snapshot cap that bounds the unchunked window path too. The
+// echo spelling (token + separators from stripCanarySeparators) is pure
+// ASCII, so the byte-offset chunking and rune accounting coincide on the
+// matched span regardless of the surrounding text's encoding. prevTail is
+// the pre-append window (prepended to the first chunk, so a marker
+// straddling the previous window's tail and the oversized delta's head is
+// covered). Chunks walk byte offsets aligned forward to rune boundaries —
+// no whole-delta rune slice and no per-chunk allocation beyond the first
+// chunk's concat.
+func (w *CanaryWatcher) classifyOversized(prevTail, content string) (tripped bool, matchKind string, ackCue bool) {
+	const (
+		chunkSize = exfilWindowRunes
+		step      = exfilWindowRunes / 2
+	)
+	first := true
+	for start := 0; start < len(content); start += step {
+		start = runeAlignedForward(content, start)
+		end := runeAlignedForward(content, start+chunkSize)
+		chunk := content[start:end]
+		if first {
+			chunk = prevTail + chunk
+			first = false
 		}
-		t, kind, cue := pipeline.CanaryClassify(w.canary, string(runes[start:end]))
+		t, kind, cue := pipeline.CanaryClassify(w.canary, chunk)
 		tripped = tripped || t
 		if kind != "" && matchKind == "" {
 			matchKind = kind
@@ -1530,6 +1541,18 @@ func (w *CanaryWatcher) classifyOversized(text string) (tripped bool, matchKind 
 		}
 	}
 	return tripped, matchKind, ackCue
+}
+
+// runeAlignedForward returns the byte offset of the first rune start at
+// or after i (clamped to len(s)), so chunk slices never split a rune.
+func runeAlignedForward(s string, i int) int {
+	if i >= len(s) {
+		return len(s)
+	}
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return i
 }
 
 // FilterContent scans one SSE delta for the canary. In log mode content
@@ -1573,7 +1596,7 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 	var matchKind string
 	var ackCue bool
 	if oversized {
-		tripped, matchKind, ackCue = w.classifyOversized(prevTail + content)
+		tripped, matchKind, ackCue = w.classifyOversized(prevTail, content)
 	} else {
 		tripped, matchKind, ackCue = pipeline.CanaryClassify(w.canary, windowStr)
 	}

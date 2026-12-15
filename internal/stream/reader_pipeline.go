@@ -216,7 +216,7 @@ func (r *SSETransformingReader) applyCanaryStage(parsed map[string]interface{}) 
 // past the tripwire. A block verdict flips the watcher; the shared
 // anyFilterBlocked gate suppresses the line.
 func (r *SSETransformingReader) scanRawLineCanary(data []byte) {
-	if r.canaryWatcher == nil {
+	if r.canaryWatcher == nil || r.canaryWatcher.IsBlocked() {
 		return
 	}
 	_, _, _ = r.canaryWatcher.FilterContent(string(data))
@@ -256,6 +256,28 @@ func ScanChunkForCanary(parsed map[string]interface{}, watcher *CanaryWatcher, m
 		}
 		return content, ActionPass
 	})
+}
+
+// ScanChunkForExfil runs the URL egress policy over EVERY model-text
+// surface of one parsed SSE chunk (the same surfaces ScanChunkForCanary
+// visits) for the buffered MCP replay, which previously saw only the
+// first text surface per frame (NENYA-457 review). The guard's shared
+// unnamed bucket is deliberate: the replay's held-tail flush drains the
+// unnamed bucket (FlushExfilHeldFrame), so a withheld tail survives to
+// the drain; text surfaces of one frame merging into one bucket is the
+// accepted trade-off against first-surface blindness (block verdicts
+// are unaffected). Returns whether the guard blocked (callers
+// truncate), whether any surface was rewritten (callers re-encode), and
+// whether the chunk carried any model text at all (callers keep it as
+// the flush-shape record only then).
+func ScanChunkForExfil(parsed map[string]interface{}, guard *ExfilGuard) (blocked, rewrote, hasText bool) {
+	hasText = false
+	blocked, rewrote = forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
+		hasText = true
+		rewritten, action, _ := guard.FilterContent(content)
+		return rewritten, action
+	})
+	return blocked, rewrote, hasText
 }
 
 // applyExfilStage runs the URL egress policy over one parsed chunk: it
@@ -611,10 +633,25 @@ func (r *SSETransformingReader) noteAndAssembleBareJSON(parsed map[string]interf
 	return !r.toolArgs.Blocked()
 }
 
+// canaryGateNonSSE runs the raw canary scan over a bare-JSON line and
+// reports whether a block verdict suppresses it (NENYA-457).
+func (r *SSETransformingReader) canaryGateNonSSE(line []byte) bool {
+	r.scanRawLineCanary(line)
+	return r.canaryWatcher != nil && r.canaryWatcher.IsBlocked()
+}
+
 // transformNonSSELine handles bare-JSON lines (the sseDataLine convention:
 // some upstreams emit raw JSON bodies under text/event-stream). The
 // private-event filter applies here too (NENYA-174).
 func (r *SSETransformingReader) transformNonSSELine(line []byte) []byte {
+	// NENYA-457: bare-JSON lines never pass the data:-framed filter
+	// pipeline — scan the RAW bytes for the canary (covers parsed and
+	// malformed lines alike; the token carries no JSON-escapable bytes).
+	// A block verdict suppresses this line; the Read loop's
+	// anyFilterBlocked check then terminates the stream.
+	if r.canaryGateNonSSE(line) {
+		return nil
+	}
 	// NENYA-344: bare-JSON lines carry the same tool-call argument shapes;
 	// the assembler observes them too (the egress guards themselves remain
 	// scoped to data:-framed lines — a pre-existing gap documented in the

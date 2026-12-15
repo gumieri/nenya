@@ -9,8 +9,8 @@ import (
 )
 
 // NENYA-457 gap 6: the buffered MCP replay scanned ONE surface per frame
-// (stream.ExtractExfilContent — the first non-empty key of choices[0] or a
-// top-level delta) and never Gemini text. These pins drive the same frames
+// (the first non-empty model-text key of choices[0] or a top-level delta)
+// and never Gemini text. These pins drive the same frames
 // as the streaming-path pins through ApplyCanaryToBufferedSSE: an echo on
 // any secondary surface must trip the watcher.
 

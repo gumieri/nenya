@@ -289,30 +289,6 @@ func ExtractDeltaContentFromMap(chunk map[string]interface{}) string {
 	return content
 }
 
-// geminiParts locates the parts array of a Gemini-native chunk
-// (candidates[0].content.parts). Returns nil for every other shape. The
-// first candidate is the one a client renders, mirroring the first-choice
-// rule for OpenAI-shaped payloads.
-func geminiParts(chunk map[string]interface{}) []interface{} {
-	if chunk == nil {
-		return nil
-	}
-	candidates, ok := chunk["candidates"].([]interface{})
-	if !ok || len(candidates) == 0 {
-		return nil
-	}
-	candidate, ok := candidates[0].(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	content, ok := candidate["content"].(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	parts, _ := content["parts"].([]interface{})
-	return parts
-}
-
 // forEachFilterableTextPart applies fn to EVERY model-text surface of a
 // parsed chunk — the OpenAI/Anthropic delta fields and every Gemini-native
 // text part (AUD-04) — writing each rewritten value back in place. Gemini
@@ -361,38 +337,38 @@ func forEachFilterableTextPartKey(parsed map[string]interface{}, fn func(key, co
 // (response.output_text.done) is visited so strip mode also rewrites
 // the copy of the text the done event carries.
 func forEachDeltaTextPartKey(parsed map[string]interface{}, fn func(key, content string) (string, FilterAction)) (blocked, rewrote bool) {
-	if b, r := forEachAnthropicDeltaKey(parsed, fn); b {
-		return true, r
-	} else {
-		rewrote = rewrote || r
+	b, r := forEachAnthropicDeltaKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	// OpenAI chunks: every choice's delta is a model-text surface.
-	if b, r := forEachChoicesDeltaKey(parsed, fn); b {
-		return true, rewrote || r
-	} else {
-		rewrote = rewrote || r
+	b, r = forEachChoicesDeltaKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	// Anthropic content_block_start: the block may open with an initial
 	// text prefix (content_block.text / .thinking) — no delta object
 	// exists on that shape, so the branches above never see it.
-	if b, r := forEachBlockStartTextKey(parsed, fn); b {
-		return true, rewrote || r
-	} else {
-		rewrote = rewrote || r
+	b, r = forEachBlockStartTextKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	// Responses-format top-level string delta (function-call argument
 	// deltas are excluded — the assembler + tool-args guards own those).
-	if b, r := forEachResponsesStringDeltaKey(parsed, fn); b {
-		return true, rewrote || r
-	} else {
-		rewrote = rewrote || r
+	b, r = forEachResponsesStringDeltaKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	// Responses output_text.done carries the segment's COMPLETE text
 	// (a distinct copy the client renders — see the visitor).
-	if b, r := forEachResponsesDoneTextKey(parsed, fn); b {
-		return true, rewrote || r
-	} else {
-		rewrote = rewrote || r
+	b, r = forEachResponsesDoneTextKey(parsed, fn)
+	rewrote = rewrote || r
+	if b {
+		return true, rewrote
 	}
 	return false, rewrote
 }

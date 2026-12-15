@@ -328,13 +328,19 @@ separator-laced/case-changed spellings (a bounded normalized matcher;
 NENYA-454): the output stream (every text surface of a frame — all
 choices and Gemini candidates, block-start and done-event text, and the
 raw bytes of unparseable `data:` payloads), buffered bodies (same
-per-surface coverage), and tool-call arguments (MCP dispatches AND the
-client-side calls the MCP loop replays to the executing client). A
+per-surface coverage, URL policy included), and tool-call arguments (MCP
+dispatches AND the client-side calls of a non-MCP-only round — the round
+the loop replays to the executing client; a mixed round drops its
+client-side calls before any replay, so there is nothing to watch). A
 detection means the model reproduced gateway-injected context into an
 egress channel — the signature of successful injection-driven
 exfiltration. A tripped stream is never cached: the cache lookup
 precedes injection, so a replay would serve the echo with no watcher
-armed (NENYA-457). The
+armed (NENYA-457). One accepted noise source:
+`nenya_canary_acknowledgments_total` also counts cues found in the raw
+bytes of unparseable payloads, where provider garbage can incidentally
+contain envelope vocabulary — the metric is tuning signal, never by
+itself an echo indication. The
 summarization retry path filters the marker from summarizer input and
 re-appends it verbatim, so the tripwire cannot be silently disarmed and
 summaries cannot self-trip it. Marker wordings are compared empirically, not

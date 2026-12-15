@@ -200,7 +200,10 @@ func wireText(t *testing.T, out string) string {
 		if parsed == nil {
 			continue
 		}
-		b.WriteString(extractExfilContent(parsed))
+		forEachFilterableTextPart(parsed, func(content string) (string, FilterAction) {
+			b.WriteString(content)
+			return content, ActionPass
+		})
 	}
 	return b.String()
 }

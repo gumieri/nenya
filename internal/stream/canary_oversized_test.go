@@ -41,6 +41,23 @@ func TestCanaryWatcherOversizedDeltaStraddlesWindowTail(t *testing.T) {
 	}
 }
 
+// A separator-LACED echo longer than the per-token overlap the chunked
+// walk originally used, placed across a chunk boundary: the half-window
+// stride guarantees every exact or laced echo of up to half the window is
+// fully contained in some chunk wherever it falls (the 2×token overlap it
+// replaced had a miss band for exactly this shape — NENYA-457 review).
+func TestCanaryWatcherOversizedDeltaLacedEchoStraddlesChunkBoundary(t *testing.T) {
+	laced := strings.Join(strings.Split(oversizedCanary, ""), strings.Repeat(".", 27))
+	if got := len([]rune(laced)); got > exfilWindowRunes/2 {
+		t.Fatalf("fixture must fit the guaranteed band: %d runes", got)
+	}
+	w := NewCanaryWatcher(oversizedCanary, config.CanaryActionBlock, "stream", nil, nil)
+	content := strings.Repeat("x", exfilWindowRunes-600) + laced + strings.Repeat("x", exfilWindowRunes)
+	if _, action, _ := w.FilterContent(content); action != ActionBlock {
+		t.Fatal("a laced echo straddling an oversized-delta chunk boundary must trip the watcher")
+	}
+}
+
 // A violating URL in the evicted head of an oversized delta must be
 // stripped like any other — pre-fix it rides out unstripped with the
 // emitted prefix.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -786,11 +787,15 @@ func scanNonMCPArgsCanary(h Host, in mcpIterInput, calls []mcpToolCall) bool {
 	if in.Opts.Canary.Token == "" || len(calls) == 0 {
 		return false
 	}
-	logger := in.GW.Logger.With("agent", in.Opts.AgentName)
+	logger := in.GW.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	logger = logger.With("agent", in.Opts.AgentName)
 	latch := in.Opts.ArgsAck
 	if latch == nil {
 		// Direct-test constructions without the loop entry's seed: fall
-		// back to a per-call latch (still deduped across one batch's
+		// back to a per-batch latch (still deduped across one batch's
 		// goroutines via the sites' own latching).
 		latch = &sync.Once{}
 	}
@@ -1724,39 +1729,28 @@ func GuardBufferedLine(h Host, guard *stream.ExfilGuard, line string) (string, b
 	if parsed == nil {
 		return line + "\n", false, false, nil
 	}
-	content := stream.ExtractExfilContent(parsed)
-	if content == "" {
-		return line + "\n", false, false, nil
-	}
-	rewritten, action, _ := guard.FilterContent(content)
-	switch action {
-	case stream.ActionBlock:
+	// EVERY model-text surface is guarded (NENYA-457 review): the
+	// previous first-surface extract let a violating URL on a secondary
+	// choice/candidate/done-text surface stream through the buffered
+	// replay. Blocked and rewritten frames re-encode the parsed map in
+	// place; a clean frame passes through untouched.
+	blocked, rewrote, hasText := stream.ScanChunkForExfil(parsed, guard)
+	if blocked {
 		return "", true, true, nil
-	case stream.ActionRedact:
-		_ = stream.SetExfilContent(parsed, rewritten)
+	}
+	if rewrote {
 		reencoded, err := json.Marshal(parsed)
 		if err != nil {
-			// Fail-safe: drop the line rather than leak the unredacted
-			// original when re-encoding fails.
+			// Fail-safe: drop the frame rather than leak the unrewritten
+			// original.
 			return "", false, true, nil
 		}
 		return "data: " + string(reencoded) + "\n", false, true, parsed
-	default:
-		// Pass with a (possibly) shortened emit: the guard withheld a
-		// whitespace-free tail (NENYA-205); its return is the
-		// client-visible content for this frame and the held remainder
-		// is appended by the Flush drain after the loop.
-		if rewritten != content {
-			_ = stream.SetExfilContent(parsed, rewritten)
-			reencoded, err := json.Marshal(parsed)
-			if err != nil {
-				// Fail-safe: drop the frame rather than leak the held tail.
-				return "", false, true, nil
-			}
-			return "data: " + string(reencoded) + "\n", false, true, parsed
-		}
-		return line + "\n", false, false, parsed
 	}
+	if !hasText {
+		return line + "\n", false, false, nil
+	}
+	return line + "\n", false, false, parsed
 }
 
 // replayGuardedBuffered replays a buffered MCP response through the
