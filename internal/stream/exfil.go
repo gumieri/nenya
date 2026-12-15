@@ -392,7 +392,20 @@ func (g *ExfilGuard) FilterContentOn(key, content string) (string, FilterAction,
 	// correctly. Do NOT clamp to zero.
 	prevWindowBytes := len(windowStr) - len(fresh)
 
-	spans, reason := g.scanWindow(windowStr, prevWindowBytes, len(fresh))
+	// NENYA-457 gap 5: a single delta larger than the window evicts its
+	// own head — spans lying entirely in the evicted region are invisible
+	// to the window scan and would ride out with the emitted prefix. For
+	// an oversized fresh, scan the FULL text instead (same fresh
+	// coordinate space scanWindow already returns; the padding byte stands
+	// in for the terminator exactly as in InspectFull, and a complete
+	// construct is counted on the one round that makes it complete).
+	var spans []windowSpan
+	var reason string
+	if runeLen(fresh) > g.windowSize {
+		spans, reason = g.scanWindow(fresh+" ", 0, len(fresh))
+	} else {
+		spans, reason = g.scanWindow(windowStr, prevWindowBytes, len(fresh))
+	}
 	if g.blocked {
 		return content, ActionBlock, reason
 	}
@@ -1481,6 +1494,44 @@ func NewCanaryWatcher(canary, action, channel string, metrics *infra.Metrics, lo
 	}
 }
 
+// runeLen is the rune length of s (hot-path shorthand).
+func runeLen(s string) int { return len([]rune(s)) }
+
+// classifyOversized classifies a delta larger than the scan window
+// (NENYA-457 gap 5) by walking it in window-sized chunks with an overlap
+// of twice the token rune length, so a laced (separator-inflated) echo
+// straddling a chunk boundary is still matched while every classify pass
+// stays bounded. The caller prefixes the pre-append window, so a marker
+// straddling the previous window's tail and the oversized delta's head
+// is covered. matchKind is the first non-empty match classification.
+func (w *CanaryWatcher) classifyOversized(text string) (tripped bool, matchKind string, ackCue bool) {
+	overlap := 2 * runeLen(w.canary)
+	if overlap < 64 {
+		overlap = 64
+	}
+	step := exfilWindowRunes - overlap
+	if step <= 0 {
+		step = exfilWindowRunes / 2
+	}
+	runes := []rune(text)
+	for start := 0; start < len(runes); start += step {
+		end := start + exfilWindowRunes
+		if end > len(runes) {
+			end = len(runes)
+		}
+		t, kind, cue := pipeline.CanaryClassify(w.canary, string(runes[start:end]))
+		tripped = tripped || t
+		if kind != "" && matchKind == "" {
+			matchKind = kind
+		}
+		ackCue = ackCue || cue
+		if tripped {
+			return tripped, matchKind, ackCue
+		}
+	}
+	return tripped, matchKind, ackCue
+}
+
 // FilterContent scans one SSE delta for the canary. In log mode content
 // always passes; in block mode the first detection reports Block so the
 // reader terminates the stream with ErrCanaryDetected.
@@ -1490,6 +1541,17 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 	}
 	if content == "" {
 		return content, ActionPass, ""
+	}
+	// NENYA-457 gap 5: a single delta larger than the scan window evicts
+	// its own head at the append — an echo entirely in the head would
+	// never reach a window snapshot. For an oversized delta the
+	// classification runs over the PRE-APPEND window plus the FULL delta
+	// (chunked — see classifyOversized); the window still updates so
+	// future deltas keep their straddle coverage.
+	oversized := runeLen(content) >= exfilWindowRunes
+	prevTail := ""
+	if oversized {
+		prevTail = string(w.window)
 	}
 	w.windowN = AppendRuneWindow(&w.window, &w.windowN, exfilWindowRunes, content)
 	windowStr := string(w.window)
@@ -1507,7 +1569,14 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 	// (the stripped token drops internal separators — pinned by
 	// TestCanaryWatcherNormalizedTrip), and both checks are cheap on
 	// short windows.
-	tripped, matchKind, ackCue := pipeline.CanaryClassify(w.canary, windowStr)
+	var tripped bool
+	var matchKind string
+	var ackCue bool
+	if oversized {
+		tripped, matchKind, ackCue = w.classifyOversized(prevTail + content)
+	} else {
+		tripped, matchKind, ackCue = pipeline.CanaryClassify(w.canary, windowStr)
+	}
 	// The cue leg is gated on the SAME pass's !tripped verdict (plus
 	// the latches) so a future caller feeding content after a
 	// block-trip can never latch an ack on a post-trip window (token
