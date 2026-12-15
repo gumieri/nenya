@@ -730,7 +730,8 @@ func exfilSurfacesOf(parsed map[string]interface{}) []exfilSurface {
 // exfilBlockStartSurfaces claims the Anthropic content_block_start
 // initial text prefix (NENYA-457). The flush shape for a tail held on
 // that surface is a content_block_delta continuation of the same block,
-// so the claim carries the block index.
+// so the claim carries the block index. Same pos=0 pairing as
+// exfilDeltaSurfaces (single-block events, wire-indexed).
 func exfilBlockStartSurfaces(parsed map[string]interface{}) []exfilSurface {
 	if typ, _ := parsed["type"].(string); typ != "content_block_start" {
 		return nil
@@ -789,7 +790,12 @@ func exfilResponsesDoneSurface(parsed map[string]interface{}) exfilSurface {
 }
 
 // exfilDeltaSurfaces claims every non-empty model-text field of a
-// top-level delta (the Anthropic-shaped converted surface).
+// top-level delta (the Anthropic-shaped converted surface). pos stays
+// 0 and the visitor hardcodes axisFn(fn, parsed, 0) — the paired
+// invariant is that Anthropic events are SINGLE-BLOCK and wire-indexed,
+// so the wire index always wins; a future multi-block-per-event shape
+// MUST thread the block position through both sides or the blocks
+// silently bucket-collapse (NENYA-457 round 3).
 func exfilDeltaSurfaces(parsed map[string]interface{}) []exfilSurface {
 	delta, ok := parsed["delta"].(map[string]interface{})
 	if !ok {

@@ -528,11 +528,15 @@ func exfilBucketKey(field string, idx int) string {
 // stream, so the visited key is qualified with the element's wire
 // index, falling back to the element's array position when the wire
 // omits it (pos — identical within a stream, so an intermittent wire
-// index cannot fragment a stream across buckets; NENYA-457 round 3).
-// Responses surfaces pass their output_index as pos. Allocation note
-// (NENYA-177): one closure per indexed element per chunk, guard path
-// only — acceptable; hoist to a per-chunk slice if a profile ever flags
-// it. Responses-format surfaces carry no array axis beyond output_index.
+// index cannot fragment a stream across buckets; a stream that is BOTH
+// index-less AND sparse in n>1 would place later-only choices at
+// position 0, colliding with choices[0]'s bucket — doubly out-of-spec,
+// the OpenAI wire mandates index for every choice, explicitly accepted;
+// NENYA-457 round 3). Responses qualify by output_index directly (no
+// array position — those visitors inline the qualification). Allocation
+// note (NENYA-177): one closure per indexed element per chunk, guard
+// path only — acceptable; hoist to a per-chunk slice if a profile ever
+// flags it.
 func axisFn(fn func(key, content string) (string, FilterAction), m map[string]interface{}, pos int) func(key, content string) (string, FilterAction) {
 	idx, has := wireElemIndex(m, "index")
 	if !has {
