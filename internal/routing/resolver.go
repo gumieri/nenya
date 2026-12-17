@@ -25,6 +25,15 @@ type UpstreamTarget struct {
 	// built list: present but not eligible for promotion to targets[0] by the
 	// sticky router. Sticky pin validation must exclude cooling targets.
 	Cooling bool
+	// PeakDemoted marks a target whose provider sets peak_routing and whose
+	// peak window contains the request instant (NENYA-466). It is pure
+	// ordering policy — unlike Cooling it carries no health charge and no
+	// bench semantics: the sticky router never promotes a demoted target,
+	// and a pinned-but-demoted target follows the lost-pin path (migrate
+	// and stay) — unless the provider+model is concurrently model-locked,
+	// which still holds the pin until the lock lifts. The flag is applied
+	// after the latency reorder and before sticky routing.
+	PeakDemoted bool
 	// ReasoningEffort is the default reasoning intensity (low, medium, high, xhigh, max)
 	// from agent config, used if the client didn't specify one.
 	ReasoningEffort string
@@ -48,6 +57,7 @@ func (t UpstreamTarget) LogValue() slog.Value {
 		slog.Int("max_output", t.MaxOutput),
 		slog.String("account", t.AccountName),
 		slog.Bool("cooling", t.Cooling),
+		slog.Bool("peak_demoted", t.PeakDemoted),
 		slog.String("reasoning_effort", t.ReasoningEffort),
 	)
 }
