@@ -766,6 +766,17 @@ type ProviderConfig struct {
 	// time-of-day rate cards (empty = never peak). Absent peak rates on a
 	// model are unaffected. See docs/COST_MODEL.md.
 	PeakWindows []PeakWindow `json:"peak_windows,omitempty"`
+	// PeakRouting selects whether routing avoids this provider during its
+	// peak_windows: "" keeps routing time-invariant (the windows then
+	// drive cost accounting only), "deprioritize" moves the provider's
+	// targets behind every other available target while "now" is inside a
+	// window (still served when nothing else can), and "off" skips the
+	// targets at dispatch time for the window's duration (dispatch
+	// wiring: NENYA-466 demotion, NENYA-467 off-guard; BYOK dispatches
+	// stand down in both modes like the other money guards). Requires
+	// peak_windows — a policy without effective windows (declared or
+	// inherited from the built-in) is rejected at load and reload.
+	PeakRouting string `json:"peak_routing,omitempty"`
 	// TimeoutSeconds is the total request deadline for this provider.
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// ResponseHeaderTimeoutSeconds is the transport-level time-to-first-byte
@@ -1030,6 +1041,12 @@ type Provider struct {
 	// PeakWindows mirror ProviderConfig.PeakWindows: the provider's peak
 	// pricing intervals in UTC (empty = never peak). See docs/COST_MODEL.md.
 	PeakWindows []PeakWindow
+	// PeakRouting mirrors ProviderConfig.PeakRouting: the peak-hour routing
+	// policy ("" keeps routing time-invariant; "deprioritize" demotes the
+	// provider's targets; "off" skips them at dispatch time). Design: the
+	// agent target builder demotes on it (NENYA-466) and the pre-dispatch
+	// guards skip on it (NENYA-467).
+	PeakRouting string
 	// MaxConcurrentRequests caps in-flight requests dispatched to this
 	// provider (0 = unlimited). See ProviderConfig.MaxConcurrentRequests.
 	MaxConcurrentRequests int

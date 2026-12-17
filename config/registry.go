@@ -32,6 +32,13 @@ var ProviderRegistry = map[string]ProviderEntry{
 		// still set explicit limits in their config.
 		RatelimitMaxRPM: PtrTo(0),
 		RatelimitMaxTPM: PtrTo(0),
+		// Peak quota hours: Mon–Fri 14:00–18:00 Singapore (UTC+8) =
+		// 06:00–10:00 UTC, on both the legacy per-prompt and the credits
+		// plans (verified against the z.ai peak-hours documentation,
+		// 2026-12). The window feeds time-of-day cost labels and the
+		// optional peak_routing policy; operators override it via
+		// peak_windows.
+		PeakWindows: []PeakWindow{{Start: "06:00", End: "10:00", WeekdaysOnly: true}},
 	},
 	"groq": {
 		URL:       "https://api.groq.com/openai/v1/chat/completions",

@@ -987,9 +987,13 @@ func mergeProviderRouting(merged *ProviderConfig, builtIn ProviderConfig) {
 	}
 	// Peak pricing windows inherit from the built-in when the user does
 	// not declare any, so overriding e.g. the URL never silently disables
-	// time-of-day cost modeling.
+	// time-of-day cost modeling. Empty is indistinguishable from unset:
+	// "peak_windows": [] cannot clear the built-in schedule (an explicit
+	// window list replaces it) — with peak_routing set, the only opt-out
+	// is unsetting the policy. The copy keeps user config from aliasing
+	// the shared ProviderRegistry global.
 	if len(merged.PeakWindows) == 0 {
-		merged.PeakWindows = builtIn.PeakWindows
+		merged.PeakWindows = append([]PeakWindow(nil), builtIn.PeakWindows...)
 	}
 }
 
