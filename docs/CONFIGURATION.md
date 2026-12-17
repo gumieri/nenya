@@ -1017,7 +1017,7 @@ For the current catalog, query the `/v1/models` endpoint or enable [dynamic disc
 
 `—` in the price columns means no pricing is configured for that model in the static registry.
 
-DeepSeek rows quote the standard (off-peak) rate; peak hours (01:00–04:00 and 06:00–10:00 UTC Mon–Fri) bill at exactly 2×, and cache-hit input bills at the model's `cached_input_cost_per_1m` ($0.003 for V4.1-Flash, $0.022 for V4-Pro). See [COST_MODEL.md](COST_MODEL.md). `deepseek-flash` is the canonical V4.1-Flash ID; `deepseek-v4-flash` and `deepseek-v4.1-flash` remain as legacy static-registry entries. Since 2026-09-14 every `deepseek-v4-pro` request is served by V4.1-Flash at Flash rates until V4.1-Pro launches, so the pro row (†) overstates current spend.
+DeepSeek rows quote the standard (off-peak) rate; peak hours (01:00–04:00 and 06:00–10:00 UTC Mon–Fri) bill at exactly 2×, and cache-hit input bills at the model's `cached_input_cost_per_1m` ($0.003 for V4.1-Flash, $0.022 for V4-Pro). See [COST_MODEL.md](COST_MODEL.md). The `glm-5.3` rows (‡) likewise bill cache reads at their `cached_input_cost_per_1m` ($0.26 for `glm-5.3`, $0.03 for `glm-5.3-flash`); the Input Price column quotes the cache-miss rate, and cache writes are free (z.ai rate card, verified 2026-12-17). `deepseek-flash` is the canonical V4.1-Flash ID; `deepseek-v4-flash` and `deepseek-v4.1-flash` remain as legacy static-registry entries. Since 2026-09-14 every `deepseek-v4-pro` request is served by V4.1-Flash at Flash rates until V4.1-Pro launches, so the pro row (†) overstates current spend.
 
 | Model ID                        | Provider        | Max Context (tokens) | Max Output (tokens) | Input Price | Output Price |
 | ------------------------------- | --------------- | -------------------: | ------------------: | ----------: | -----------: |
@@ -1031,8 +1031,8 @@ DeepSeek rows quote the standard (off-peak) rate; peak hours (01:00–04:00 and 
 | `deepseek-flash`                | deepseek        |            1,000,000 |             384,000 |     $0.15/M |      $0.60/M |
 | `glm-5.1`                       | zai             |              200,000 |             128,000 |     $1.40/M |      $4.40/M |
 | `glm-5.2`                       | zai             |            1,000,000 |             128,000 |     $1.40/M |      $4.40/M |
-| `glm-5.3`                       | zai-coding-plan |            1,000,000 |             128,000 |     $1.40/M |      $4.40/M |
-| `glm-5.3-flash`                 | zai-coding-plan |            1,000,000 |             128,000 |     $0.15/M |      $0.50/M |
+| `glm-5.3` ‡                     | zai-coding-plan |            1,000,000 |             128,000 |     $1.40/M |      $4.40/M |
+| `glm-5.3-flash` ‡               | zai-coding-plan |            1,000,000 |             128,000 |     $0.15/M |      $0.50/M |
 | `glm-5-turbo`                   | zai             |              200,000 |             128,000 |     $1.20/M |      $4.00/M |
 | `glm-5v-turbo`                  | zai             |              200,000 |             128,000 |     $1.20/M |      $4.00/M |
 | `glm-5`                         | zai             |              200,000 |             128,000 |     $1.00/M |      $3.20/M |

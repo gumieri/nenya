@@ -14,8 +14,8 @@ rate. Two common provider behaviors are therefore mispriced:
 
 - **Time-of-day pricing** — DeepSeek bills a peak rate during peak hours and a
   discounted rate off-peak.
-- **Cached-input discounts** — DeepSeek and Anthropic bill cache reads
-  (hits) below the standard input rate.
+- **Cached-input discounts** — DeepSeek, Anthropic, and z.ai (the GLM-5.3
+  rows) bill cache reads (hits) below the standard input rate.
 
 Stamping a peak rate into the flat fields overstates off-peak spend and can
 also make the `max_cost_per_request` guard skip targets that are actually

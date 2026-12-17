@@ -217,10 +217,17 @@ var ModelRegistry = map[string]ModelEntry{
 	"deepseek-v4.1-flash": {Provider: "deepseek", MaxContext: 1000000, MaxOutput: 384000, Pricing: PricingOverride{InputCostPer1M: 0.15, OutputCostPer1M: 0.6, PeakInputCostPer1M: 0.3, PeakOutputCostPer1M: 1.2, CachedInputCostPer1M: 0.003}},
 	"deepseek-flash":      {Provider: "deepseek", MaxContext: 1000000, MaxOutput: 384000, Pricing: PricingOverride{InputCostPer1M: 0.15, OutputCostPer1M: 0.6, PeakInputCostPer1M: 0.3, PeakOutputCostPer1M: 1.2, CachedInputCostPer1M: 0.003}},
 
-	"glm-5.1":             {Provider: "zai", MaxContext: 200000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.4, OutputCostPer1M: 4.4}},
-	"glm-5.2":             {Provider: "zai", MaxContext: 1000000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.4, OutputCostPer1M: 4.4}},
-	"glm-5.3":             {Provider: "zai-coding-plan", MaxContext: 1000000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000, Levels: []string{"low", "high", "max"}}, Pricing: PricingOverride{InputCostPer1M: 1.4, OutputCostPer1M: 4.4}},
-	"glm-5.3-flash":       {Provider: "zai-coding-plan", MaxContext: 1000000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000, Levels: []string{"low", "high", "max"}}, Pricing: PricingOverride{InputCostPer1M: 0.15, OutputCostPer1M: 0.5}},
+	"glm-5.1": {Provider: "zai", MaxContext: 200000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.4, OutputCostPer1M: 4.4}},
+	"glm-5.2": {Provider: "zai", MaxContext: 1000000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.4, OutputCostPer1M: 4.4}},
+	// GLM-5.3 cached-input rates (NENYA-469): without them, cached input
+	// bills at the miss rate — ≈5x real spend at a 97% hit ratio — silently
+	// overstating /statsz totals and nenya_cost_micro_usd_total. Verified
+	// against docs.z.ai pricing on 2026-12-17: glm-5.3-flash input $0.15/M,
+	// cached $0.03/M, output $0.50/M; glm-5.3 input $1.40/M, cached
+	// $0.26/M, output $4.40/M; cache writes free. These are API prices — on
+	// a Coding Plan subscription they proxy quota share, not a bill.
+	"glm-5.3":             {Provider: "zai-coding-plan", MaxContext: 1000000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000, Levels: []string{"low", "high", "max"}}, Pricing: PricingOverride{InputCostPer1M: 1.4, OutputCostPer1M: 4.4, CachedInputCostPer1M: 0.26}},
+	"glm-5.3-flash":       {Provider: "zai-coding-plan", MaxContext: 1000000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000, Levels: []string{"low", "high", "max"}}, Pricing: PricingOverride{InputCostPer1M: 0.15, OutputCostPer1M: 0.5, CachedInputCostPer1M: 0.03}},
 	"glm-5-turbo":         {Provider: "zai", MaxContext: 200000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.2, OutputCostPer1M: 4.0}},
 	"glm-5v-turbo":        {Provider: "zai", MaxContext: 200000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.2, OutputCostPer1M: 4.0}},
 	"glm-5":               {Provider: "zai", MaxContext: 200000, MaxOutput: 128000, Thinking: ModelThinkingConfig{Min: 1024, Max: 128000}, Pricing: PricingOverride{InputCostPer1M: 1.0, OutputCostPer1M: 3.2}},
