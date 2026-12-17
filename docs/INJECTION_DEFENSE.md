@@ -343,7 +343,15 @@ marker in their own reasoning are benign for the user's own agent, and
 under `block` an actionable trip would cut off benign streams. Visible
 text and tool arguments keep the configured action, and a delta echoing
 in both channels blocks (the visible surface is scanned first and its
-verdict is decisive). A
+verdict is decisive). A reasoning detection does not silence later
+visible-surface acknowledgments (NENYA-462): the reasoning latch freezes
+only the reasoning channel, so a visible `canary`/`internal-ref` mention
+after a reasoning echo still latches the acknowledgment counter, matching
+the buffered path — the agents whose reasoning quotes the marker are
+exactly the ones whose visible narrations the signal measures. That
+parity is visible-surface only, by intent: post-detection
+reasoning-surface cues stay stream-suppressed (the latch freezes that
+channel) while buffered bodies still count them. A
 detection means the model reproduced gateway-injected context into an
 egress channel — the signature of successful injection-driven
 exfiltration. A tripped stream is never cached: the cache lookup
