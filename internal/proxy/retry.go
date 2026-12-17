@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"net/http"
 	"strconv"
@@ -220,8 +221,14 @@ type retryLoop struct {
 	// (a real dispatch or a retryable local failure) rather than being skipped
 	// by a guard (NENYA-188).
 	providerBudgetSkipped bool
-	upstreamReached       bool
-	rateLimitedPairs      map[string]bool
+	// peakSkipped records that at least one target was skipped because its
+	// provider's peak_routing is "off" and the request instant fell inside
+	// a peak window (NENYA-467). Like providerBudgetSkipped it shapes the
+	// exhaustion response only when no upstream was reached — a real
+	// provider fault must never be masked by the clock.
+	peakSkipped      bool
+	upstreamReached  bool
+	rateLimitedPairs map[string]bool
 	// failoverLedger records per-target sweep outcomes for the response
 	// attribution headers and the structured exhaustion error (88839603):
 	// X-Nenya-Attempted-Failovers / X-Nenya-Failover-Reason carry the
@@ -482,6 +489,9 @@ func (rl *retryLoop) handleResumeAction(action upstreamAction) actionOutcome {
 	}
 	if action.SkipReason == "provider_budget" {
 		rl.providerBudgetSkipped = true
+	}
+	if action.SkipReason == "peak_window" {
+		rl.peakSkipped = true
 	}
 	return actionOutcome{retryable: action.Retryable}
 }
@@ -1483,12 +1493,7 @@ func (rl *retryLoop) handleUpstreamError(idx int, target routing.UpstreamTarget,
 func (rl *retryLoop) Exhausted() {
 	// Connection-scoped (NENYA-42): a canceled client is gone — no metric,
 	// no error-level log, no write attempt.
-	if rl.r != nil && rl.r.Context().Err() != nil {
-		model := ""
-		if len(rl.opts.Targets) > 0 {
-			model = rl.opts.Targets[0].Model
-		}
-		rl.ctxLogger.Info("client gone before exhaustion reporting", "model", model)
+	if rl.clientGoneBeforeReport() {
 		return
 	}
 	// Every target was skipped because its provider's daily budget is
@@ -1502,6 +1507,14 @@ func (rl *retryLoop) Exhausted() {
 		}
 		rl.gw.Metrics.IncAuthDenials(apiKeyName(rl.opts.APIKey), "provider_budget")
 		rl.writeBudgetDenial("provider_budget")
+		return
+	}
+	// Every target was skipped for its peak window (peak_routing "off",
+	// NENYA-467) and no upstream was reached: answer with the structured
+	// quota exhaustion and the machine-readable back-off. At a window
+	// boundary (no window contains "now" any more) the renderer writes
+	// nothing and the generic response below takes over.
+	if rl.peakSkipped && !rl.upstreamReached && rl.writePeakExhaustion() {
 		return
 	}
 	// An upstream 4xx verdict that consumed its retry budget is more useful
@@ -1546,6 +1559,92 @@ func (rl *retryLoop) Exhausted() {
 		failed, skipped := rl.failoverArrays()
 		writeGatewayErrorLedger(rl.w, http.StatusServiceUnavailable, errType, message, failed, skipped)
 	}
+}
+
+// clientGoneBeforeReport reports a canceled-client exhaustion as Info and
+// returns true when the client is gone (connection-scoped, NENYA-42): the
+// exhaustion then gets no metric, no error-level log, and no write attempt.
+func (rl *retryLoop) clientGoneBeforeReport() bool {
+	if rl.r == nil || rl.r.Context().Err() == nil {
+		return false
+	}
+	model := ""
+	if len(rl.opts.Targets) > 0 {
+		model = rl.opts.Targets[0].Model
+	}
+	rl.ctxLogger.Info("client gone before exhaustion reporting", "model", model)
+	return true
+}
+
+// writePeakExhaustion renders the all-peak-skipped exhaustion response
+// (NENYA-467) and reports whether it wrote anything. The caller must have
+// verified peakSkipped && !upstreamReached; when no window contains "now"
+// any more (window-boundary race) it writes nothing and returns false so
+// the caller falls back to the generic response.
+func (rl *retryLoop) writePeakExhaustion() bool {
+	retryAfter, recoverAt, ok := rl.peakBackoff()
+	if !ok {
+		return false
+	}
+	rl.ctxLogger.Warn("all upstream targets skipped: inside a peak routing window",
+		"total", len(rl.opts.Targets), "retry_after_seconds", retryAfter)
+	if rl.opts.AgentName != "" {
+		rl.gw.Metrics.RecordExhausted(rl.opts.AgentName)
+	}
+	message := "All upstream targets are inside a peak routing window"
+	if rl.stream {
+		rl.w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeGatewayStreamError(rl.w, http.StatusServiceUnavailable, ErrorTypeQuotaExhausted, message)
+		return true
+	}
+	writeStructuredErrorHint(rl.w, http.StatusServiceUnavailable, infra.ErrorKindQuotaExhausted, message, retryAfter, recoverAt)
+	return true
+}
+
+// peakBackoff computes the machine-readable horizon for an all-peak-skipped
+// sweep: the seconds (ceiling) until the EARLIEST window end across the
+// sweep's off-mode providers, and that end instant rounded up to the whole
+// second. ok is false when no
+// window contains "now" any more (window-boundary race) — the caller falls
+// back to the generic exhaustion response.
+func (rl *retryLoop) peakBackoff() (int, time.Time, bool) {
+	now := time.Now().UTC()
+	var best time.Time
+	found := false
+	seen := map[string]bool{}
+	for _, t := range rl.opts.Targets {
+		if seen[t.Provider] {
+			continue
+		}
+		seen[t.Provider] = true
+		prov := rl.gw.Providers[t.Provider]
+		if prov == nil || prov.PeakRouting != config.PeakRoutingOff {
+			continue
+		}
+		end, ok := prov.PeakWindowEnd(now)
+		if !ok {
+			continue
+		}
+		if !found || end.Before(best) {
+			best = end
+			found = true
+		}
+	}
+	if !found {
+		return 0, time.Time{}, false
+	}
+	// NENYA-398 contract: RecoverAt is the horizon as an RFC3339 instant
+	// rounded UP to the whole second (the hintCeil precedent) — never a
+	// past instant sitting next to a positive Retry-After.
+	horizon := best.Truncate(time.Second)
+	if horizon.Before(best) {
+		horizon = horizon.Add(time.Second)
+	}
+	secs := int(math.Ceil(time.Until(horizon).Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return secs, horizon, true
 }
 
 // forwardToUpstream processes chat completion requests with retry logic across all targets.
@@ -1908,6 +2007,14 @@ func (p *Proxy) checkPreDispatchGuards(gw *gateway.NenyaGateway, ctxLogger *slog
 			"bucket_left", rej.BucketLeft,
 			"token_count", rej.TokenCount)
 		return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "rate_limit"})
+	}
+
+	// Peak routing (NENYA-467): an "off" provider is dark inside its peak
+	// window. Before the cost guard so a refused target never pays for a
+	// catalog lookup, and before breakerGate so it never consumes a
+	// half-open probe slot (CB.Allow is not a pure predicate).
+	if skip := peakDispatchSkip(gw, ctxLogger, target, time.Now()); skip != nil {
+		return skip
 	}
 
 	// NENYA-208: a BYOK dispatch costs the gateway nothing — the caller's own

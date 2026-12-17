@@ -1286,16 +1286,26 @@ func costModelStats(gw *gateway.NenyaGateway) map[string]interface{} {
 		"peak_windows": map[string]interface{}{},
 		"models":       map[string]interface{}{},
 	}
+	// Each provider entry carries the windows plus the peak_routing policy
+	// and whether the stats instant is inside a window (NENYA-467).
+	// Providers that set a policy WITHOUT windows are listed too (empty
+	// window list), so the policy surface is observable in both output
+	// forms; providers with neither stay unlisted.
 	windows, _ := out["peak_windows"].(map[string]interface{})
+	now := time.Now().UTC()
 	for name, p := range gw.Providers {
-		if p == nil || len(p.PeakWindows) == 0 {
+		if p == nil || (len(p.PeakWindows) == 0 && p.PeakRouting == "") {
 			continue
 		}
 		ws := make([]map[string]interface{}, 0, len(p.PeakWindows))
 		for _, w := range p.PeakWindows {
 			ws = append(ws, map[string]interface{}{"start": w.Start, "end": w.End, "weekdays_only": w.WeekdaysOnly})
 		}
-		windows[name] = ws
+		windows[name] = map[string]interface{}{
+			"windows":      ws,
+			"peak_routing": p.PeakRouting,
+			"now_peak":     p.IsPeakAt(now),
+		}
 	}
 	if gw.ModelCatalog == nil {
 		return out

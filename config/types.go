@@ -728,6 +728,44 @@ func (p *Provider) IsPeakAt(t time.Time) bool {
 	return peakWindowsContain(p.PeakWindows, t)
 }
 
+// PeakWindowEnd reports the end instant (UTC) of a peak window containing
+// t, and whether one exists. Nil providers and providers without windows
+// never match; when several windows contain t the latest end wins so a
+// back-off covers the whole covered span. A wrap window whose end crosses
+// midnight reports the end on the correct side of it. The peak-exhaustion
+// response derives its Retry-After horizon from this (NENYA-467).
+func (p *Provider) PeakWindowEnd(t time.Time) (time.Time, bool) {
+	if p == nil || len(p.PeakWindows) == 0 {
+		return time.Time{}, false
+	}
+	u := t.UTC()
+	var best time.Time
+	found := false
+	for i := range p.PeakWindows {
+		w := &p.PeakWindows[i]
+		if !w.Contains(u) {
+			continue
+		}
+		endMin, ok := parseClockMinutes(w.End)
+		if !ok {
+			continue
+		}
+		day := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+		var end time.Time
+		if startMin, okStart := parseClockMinutes(w.Start); okStart && endMin <= startMin && u.Hour()*60+u.Minute() >= startMin {
+			// Wrap window, t on the start side: the end is tomorrow at End.
+			end = day.Add(time.Duration(endMin)*time.Minute + 24*time.Hour)
+		} else {
+			end = day.Add(time.Duration(endMin) * time.Minute)
+		}
+		if !found || end.After(best) {
+			best = end
+			found = true
+		}
+	}
+	return best, found
+}
+
 // peakWindowsContain reports whether t falls inside any of the windows.
 func peakWindowsContain(windows []PeakWindow, t time.Time) bool {
 	for i := range windows {

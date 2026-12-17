@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"log/slog"
 	"time"
 
+	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/util"
@@ -70,4 +72,35 @@ func appendUniqueProvider(names []string, name string) []string {
 		}
 	}
 	return append(names, name)
+}
+
+// peakDispatchSkip applies the dispatch-time guard for peak_routing="off"
+// (NENYA-467): while "now" is inside a peak window the provider's targets
+// are never dispatched — the sweep moves on to the next target. It runs in
+// checkPreDispatchGuards AFTER the rate limiter (gateway capacity still
+// applies) and BEFORE the max-cost guard, so a refused target never pays
+// for a cost catalog lookup; running before breakerGate also means it
+// never consumes a half-open probe slot (CB.Allow is not a pure
+// predicate). BYOK dispatches stand down like every other money guard.
+// "deprioritize" never dispatch-blocks: Phase 002 already ordered it last.
+func peakDispatchSkip(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, target routing.UpstreamTarget, now time.Time) *upstreamAction {
+	prov := gw.Providers[target.Provider]
+	if prov == nil || prov.PeakRouting != config.PeakRoutingOff || target.BYOK || len(prov.PeakWindows) == 0 {
+		return nil
+	}
+	if !prov.IsPeakAt(now) {
+		return nil
+	}
+	logAttrs := []any{"provider", target.Provider}
+	if end, ok := prov.PeakWindowEnd(now); ok {
+		logAttrs = append(logAttrs, "window_end", end.UTC().Format(time.RFC3339))
+	}
+	ctxLogger.Warn("target skipped: inside a peak routing window", logAttrs...)
+	gw.Metrics.RecordPeakRouting(target.Provider, "skipped")
+	// Retryable stays false on purpose: handleActionResult folds a truthy
+	// Retryable into upstreamReached (retry.go), which would make an
+	// all-peak-skipped sweep look upstream-reached and mask the dedicated
+	// exhaustion response. Skips advance the sweep by Kind alone, exactly
+	// like the rate-limit and budget guards.
+	return &upstreamAction{Kind: actionContinue, SkipReason: "peak_window"}
 }
