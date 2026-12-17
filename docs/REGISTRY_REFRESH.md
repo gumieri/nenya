@@ -47,7 +47,7 @@ Check each provider's public catalog; record the "verified YYYY-MM" date in a co
 | --- | --- | --- |
 | `gemini` | ai.google.dev → *Models* + *Pricing* pages | New `-preview`/`-latest` IDs, context/output limits, thinking ranges, price changes (Flash tier has shifted repeatedly) |
 | `anthropic` | docs.anthropic.com → *Models overview* + *Pricing* | New model IDs (alias form preferred: `claude-sonnet-4-5`), `MaxOutput` deltas, cache-write = 1.25× input, adaptive-thinking levels for the 1M-context line |
-| `zai` / `zai-coding-plan` | docs.z.ai → *Pricing* / *GLM models* | GLM catalog changes; Coding-Plan entries ride `zai-coding-plan` (plan-scoped concurrency, RPM/TPM built-ins disabled — see provider docs) |
+| `zai` / `zai-coding-plan` | docs.z.ai → *Pricing* / *GLM models* | GLM catalog changes; Coding-Plan entries ride `zai-coding-plan` (plan-scoped concurrency, RPM/TPM built-ins disabled — see provider docs); peak window still matches z.ai's declared schedule (built-in `06:00–10:00` UTC Mon–Fri = 14:00–18:00 Singapore) |
 | `deepseek` | api-docs.deepseek.com → *Pricing* | Off-peak/peak pairs, cached rates, canonical-vs-legacy ID status, the V4-Pro-served-by-Flash note (update the comment block if it changes) |
 | `groq` | groq.com → *Pricing* + console *Models* | Slashed names (`meta-llama/...`), context windows (Groq lists live limits per model), per-model prices |
 | `xai` | docs.x.ai → *Models* + *Pricing* | New Grok IDs, `-fast` variants' differing prices, reasoning levels (`none` allowed on 4.x line), 2M-context entries |
@@ -84,7 +84,7 @@ Check each provider's public catalog; record the "verified YYYY-MM" date in a co
 
 - [ ] Every edited entry's price re-verified against the live pricing page (not a cached/aggregator copy)
 - [ ] Canonical-vs-legacy ID status confirmed (legacy IDs still resolve upstream before you keep them)
-- [ ] Peak windows still match the provider's declared UTC schedule
+- [ ] Peak windows still match the provider's declared UTC schedule (DeepSeek `01:00–04:00` + `06:00–10:00` Mon–Fri; `zai-coding-plan` `06:00–10:00` UTC Mon–Fri = 14:00–18:00 UTC+8)
 - [ ] `CachedInputCostPer1M` only where the provider reports cache-hit tokens
 - [ ] `go build ./...` and the `config`/`discovery` test packages green
 - [ ] `nenya -validate` passes; `/v1/models` and `/statsz` `cost_model` render the new state
