@@ -2267,8 +2267,11 @@ type SecretsConfig struct {
 	// (issue d2e00e40): a name present in BOTH ProviderKeys and here is
 	// exchanged at the token endpoint — the provider_keys entry is the
 	// SUBJECT credential (never injected), the exchanged short-lived
-	// token is what the gateway injects. Refresh runs on a pre-rotation
-	// timer owned by the exchange registry, carried across reloads.
+	// token is what the gateway injects; an entry with an explicit
+	// Subject reference and no ProviderKeys entry is also valid. Refresh
+	// runs on a pre-rotation timer owned by that gateway generation's
+	// exchange registry — each reload builds a fresh registry that
+	// re-seeds and re-arms its own timers.
 	ProviderKeyExchange map[string]ProviderKeyExchangeConfig `json:"provider_key_exchange,omitempty"`
 	// ProviderKeyExchangeSubjects holds the RESOLVED explicit subject
 	// credentials for provider_key_exchange entries (issue d2e00e40).

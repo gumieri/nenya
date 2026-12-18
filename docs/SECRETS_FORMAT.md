@@ -373,6 +373,42 @@ For providers with multiple API keys or credentials, use the `accounts` field in
 
 At least one provider key must be present for the corresponding provider to work. If `accounts` is configured, it takes precedence over `provider_keys` for that provider.
 
+### Exchanged Credentials (RFC 8693 Token Exchange)
+
+A provider credential can be obtained by RFC-8693 token exchange instead of being used directly: an entry under `provider_key_exchange` is exchanged at the token endpoint and refreshed on a pre-rotation timer owned by that gateway generation's exchange registry (refresh continues across SIGHUP reloads — each gateway generation re-seeds and re-arms its own timer). Two shapes are valid: a name present in BOTH `provider_keys` and `provider_key_exchange` — the `provider_keys` entry is the SUBJECT credential, never injected upstream, and the exchanged short-lived token is what the gateway injects — or an exchange entry with an explicit `subject` reference and no `provider_keys` entry at all.
+
+```json
+{
+  "provider_keys": {
+    "internal-llm": "file:/etc/nenya/subject-credential"
+  },
+  "provider_key_exchange": {
+    "internal-llm": {
+      "token_endpoint": "https://sso.example.com/oauth2/token",
+      "subject": "env:INTERNAL_LLM_SUBJECT",
+      "scopes": "llm.invoke",
+      "audience": "llm-gateway",
+      "pre_rotation_seconds": 120
+    }
+  }
+}
+```
+
+Fields (`token_endpoint` required, https enforced; all others optional):
+
+| Field                   | Meaning                                                                                                                                                                  |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `token_endpoint`        | The RFC-8693 token endpoint (https enforced)                                                                                                                             |
+| `subject`               | Overrides the subject credential source (`env:`/`file:` reference under the same rules as provider keys); empty = the key's own `provider_keys` entry                      |
+| `grant_type`            | Defaults to `urn:ietf:params:oauth:grant-type:token-exchange`                                                                                                            |
+| `scopes`                | Space-separated scope list for the exchanged token                                                                                                                       |
+| `audience`              | The RFC-8693 audience/resource parameter                                                                                                                                 |
+| `requested_token_type`  | Omitted when unset (no default URN is sent — the token endpoint's own default applies)                                                                                   |
+| `subject_token_type`    | Assertion about the presented subject; defaults to the access-token URN, and validation restricts the value to the five RFC-8693 token-type URNs                         |
+| `pre_rotation_seconds`  | How long before expiry the refresh exchange fires (default 60, capped at 3600 by validation)                                                                             |
+
+Subject references resolve at load and re-resolve on every SIGHUP with the same fail-closed semantics as other secret references (missing/empty/timeout refuses the whole load); the resolved subject is never logged and never injected as a provider key. An exchanged key that also declares provider `accounts` is rejected at load — the exchange replaces the credential, it is not one account of many.
+
 ## Security Notes
 
 - Never commit secrets to version control

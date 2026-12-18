@@ -6,6 +6,14 @@ Nenya provides first-class proxy support for several OpenAI-compatible API endpo
 
 All endpoints require `Authorization: Bearer <client_token>`.
 
+### Response Headers (attribution)
+
+Chat responses carry attribution headers describing what the gateway did while serving the request:
+
+- `X-Nenya-Attempted-Failovers` — the dispatched-and-failed targets, in sweep order, comma-joined as `provider/model` (failover ledger, 88839603). Absent unless at least one dispatched target failed — a first-attempt success carries neither header (a same-target retry that succeeds after a failure still records the failed attempt); streaming responses carry the same attribution as buffered ones.
+- `X-Nenya-Failover-Reason` — the failure class of the last dispatched-and-failed target (e.g. `5xx`, `4xx`, `stream`), even when that failure did not lead to another target (exhaustion, same-target retry). Paired with the header above; when the sweep exhausts every target, the structured exhaustion error additionally names `targets_failed` distinctly from `targets_skipped`.
+- `X-Nenya-Dropped-Content` — comma-joined kinds of content a format translation could not represent (NENYA-176; e.g. `redacted_thinking`, `thinking_signature`, `document`, `image_url`, `response_format`). Kinds are sanitized and deduped, bounded to 8 distinct kinds per translation report (overflow collapses to `other`; a merged multi-translation header can carry more), and merged across all translations of the same request. Reports are annotations only — they never fail the request — and allowlisted kinds are counted under their own label in `nenya_unsendable_content_total{kind}`; unknown kinds collapse to the `other` metric label (the header still carries the sanitized kind).
+
 ## Endpoints
 
 ### Pipeline Preview (NENYA-364, admin-only)

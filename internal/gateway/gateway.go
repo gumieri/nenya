@@ -802,8 +802,9 @@ func classifyExchangeError(status int, body []byte) *exchangeError {
 
 // armRefresh schedules the pre-rotation re-exchange at expires_in −
 // pre_rotation (default 60s; floor 1s). The timer runs on the registry's
-// own long-lived context: reload carries the registry, only stopAll
-// cancels it (the #2723 trap).
+// own long-lived context: each gateway owns a FRESH registry (reload
+// re-seeds and re-arms timers for the new generation), only its own
+// stopAll cancels it (the #2723 trap).
 func (r *exchangeRegistry) armRefresh(name string, ec *exchangedCredential) {
 	pre := time.Duration(ec.cfg.PreRotationSeconds) * time.Second
 	if pre == 0 {
