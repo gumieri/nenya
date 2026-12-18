@@ -1,8 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +15,8 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/gateway"
+	"github.com/nenya/internal/infra"
+	"github.com/nenya/internal/pipeline"
 	"github.com/nenya/internal/testutil"
 )
 
@@ -396,4 +401,59 @@ func TestResponsesPipeline_KillSwitchPassthrough(t *testing.T) {
 	if out != rawBody {
 		t.Fatalf("kill-switch relay modified the body:\n got: %s\nwant: %s", out, rawBody)
 	}
+}
+
+// TestScanResponsesBufferedCanaryMarkerEcho pins the buffered NENYA-460
+// narration counter on the /v1/responses path: a body reproducing the
+// gateway's sanitize placeholder counts
+// nenya_injection_marker_echo_total{channel="buffered"} once, in JSON
+// and non-JSON shapes alike, and the body stays byte-identical (the
+// echo never mutates output, never blocks).
+func TestScanResponsesBufferedCanaryMarkerEcho(t *testing.T) {
+	placeholder := "[NENYA: INJECTION NEUTRALIZED]"
+	gw := &gateway.NenyaGateway{
+		Metrics: infra.NewMetrics(),
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	canary := pipeline.CanarResult{Token: pipeline.GenerateCanary(""), Action: config.CanaryActionLog}
+
+	t.Run("json body counted, byte-identical", func(t *testing.T) {
+		body := []byte(`{"choices":[{"message":{"content":"prefix ` + placeholder + ` suffix"}}]}`)
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("fixture must be valid JSON: %v", err)
+		}
+		blocked, rewrote, newBody := scanResponsesBufferedCanary(gw, httptest.NewRecorder(), canary, parsed, body, true, gw.Logger)
+		if blocked || rewrote {
+			t.Fatalf("blocked=%v rewrote=%v, want false/false", blocked, rewrote)
+		}
+		if !bytes.Equal(newBody, body) {
+			t.Fatalf("the echo must not mutate the body:\n got: %s\nwant: %s", newBody, body)
+		}
+		var buf bytes.Buffer
+		gw.Metrics.WritePrometheus(&buf)
+		out := buf.String()
+		if !strings.Contains(out, `nenya_injection_marker_echo_total{channel="buffered"} 1`) {
+			t.Fatalf("expected one buffered echo:\n%s", out)
+		}
+		if strings.Contains(out, `nenya_canary_acknowledgments_total{channel="buffered"} 1`) {
+			t.Fatalf("the placeholder is not canary vocabulary:\n%s", out)
+		}
+	})
+
+	t.Run("non-json body counted, byte-identical", func(t *testing.T) {
+		body := []byte("plain text with " + placeholder + " inside")
+		blocked, rewrote, newBody := scanResponsesBufferedCanary(gw, httptest.NewRecorder(), canary, nil, body, false, gw.Logger)
+		if blocked || rewrote {
+			t.Fatalf("blocked=%v rewrote=%v, want false/false", blocked, rewrote)
+		}
+		if !bytes.Equal(newBody, body) {
+			t.Fatalf("the echo must not mutate the body:\n got: %s\nwant: %s", newBody, body)
+		}
+		var buf bytes.Buffer
+		gw.Metrics.WritePrometheus(&buf)
+		if !strings.Contains(buf.String(), `nenya_injection_marker_echo_total{channel="buffered"} 2`) {
+			t.Fatalf("expected the second buffered echo:\n%s", buf.String())
+		}
+	})
 }

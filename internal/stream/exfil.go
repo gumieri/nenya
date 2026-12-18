@@ -1575,6 +1575,10 @@ type CanaryWatcher struct {
 	logged bool
 	// ackSeen latches the one-per-request acknowledgment counter.
 	ackSeen bool
+	// echoSeen latches the one-per-watcher sanitize-marker echo counter
+	// (NENYA-460) — an independent latch from ackSeen so one delta
+	// carrying both noise kinds counts both families once each.
+	echoSeen bool
 	// reasoningLogged latches the one-per-watcher reasoning-channel
 	// detection: counted (metric + log) but never actionable
 	// (NENYA-458). It freezes the reasoning window and silences
@@ -1628,7 +1632,7 @@ func runeLen(s string) int { return len([]rune(s)) }
 // covered). Chunks walk byte offsets aligned forward to rune boundaries —
 // no whole-delta rune slice and no per-chunk allocation beyond the first
 // chunk's concat.
-func (w *CanaryWatcher) classifyOversized(prevTail, content string) (tripped bool, matchKind string, ackCue bool) {
+func (w *CanaryWatcher) classifyOversized(prevTail, content string) (tripped bool, matchKind string, ackCue bool, markerEcho bool) {
 	const (
 		chunkSize = exfilWindowRunes
 		step      = exfilWindowRunes / 2
@@ -1648,11 +1652,14 @@ func (w *CanaryWatcher) classifyOversized(prevTail, content string) (tripped boo
 			matchKind = kind
 		}
 		ackCue = ackCue || cue
+		if !tripped {
+			markerEcho = markerEcho || pipeline.NarratesSanitizeMarker(chunk)
+		}
 		if tripped {
-			return tripped, matchKind, ackCue
+			return tripped, matchKind, ackCue, markerEcho
 		}
 	}
-	return tripped, matchKind, ackCue
+	return tripped, matchKind, ackCue, markerEcho
 }
 
 // runeAlignedForward returns the byte offset of the first rune start at
@@ -1706,7 +1713,7 @@ func (w *CanaryWatcher) FilterContentOn(key, content string) (string, FilterActi
 	if content == "" {
 		return content, ActionPass, ""
 	}
-	tripped, matchKind, ackCue := w.classifyDelta(content, reasoning)
+	tripped, matchKind, ackCue, markerEcho := w.classifyDelta(content, reasoning)
 	// The cue leg is gated on the watcher's trip latch (plus the ack
 	// latch) so a future caller feeding content after a block-trip can
 	// never latch an ack on a post-trip window (token scrolled out,
@@ -1719,18 +1726,17 @@ func (w *CanaryWatcher) FilterContentOn(key, content string) (string, FilterActi
 	// buffered path, which has no such gate (NENYA-458, NENYA-462).
 	// Latched once per watcher — per failover attempt, since a fresh
 	// watcher is built per attempt; the request-scoped latching lives
-	// at the tool-args sites (ForwardOptions.ArgsAck, NENYA-457 gap 7).
-	// A window holding any echo of the token (exact or laced) is a
+	// at the tool-args sites (ForwardOptions.ArgsAck, NENYA-457 gap 7;
+	// the sanitize-marker echo mirrors it via ForwardOptions.ArgsEcho,
+	// NENYA-460). A window holding any echo of the token (exact or
+	// laced) is a
 	// detection — the cue only fires on cue-vocabulary WITHOUT an echo.
 	// Accepted edge: a marker STRADDLING delta frames (envelope head in
 	// this window, token completing in the next) latches the ack before
 	// the detection — the request then counts as both 1 ack and 1 trip;
 	// the latches bound it at 1+1, and the inflation lands exactly where
 	// the sensor worked (noise signal, informational only).
-	if !w.ackSeen && !w.Tripped && ackCue {
-		w.ackSeen = true
-		w.metrics.RecordCanaryAcknowledgment(w.channel)
-	}
+	w.latchNoise(ackCue, markerEcho, reasoning)
 	// The w.Tripped leg is defense in depth: current callers stop
 	// scanning after a block or short-circuit log trips, so it is not
 	// reachable today; kept so future callers cannot double-report.
@@ -1744,9 +1750,11 @@ func (w *CanaryWatcher) FilterContentOn(key, content string) (string, FilterActi
 }
 
 // classifyDelta runs the ONE classification pass for one delta over its
-// channel's own window (NENYA-458), consuming its three returns for both
-// the trip decision and the acknowledgment cue (NENYA-177 discipline: no
-// second matcher run). The oversized path classifies over the PRE-APPEND
+// channel's own window (NENYA-458), consuming its returns for the trip
+// decision, the acknowledgment cue, and the sanitize-marker narration
+// (NENYA-460 — a separate case-sensitive Contains over the SAME window
+// text, never a second canary matcher run; NENYA-177 discipline). The
+// oversized path classifies over the PRE-APPEND
 // window plus the FULL delta in half-window-stride chunks (NENYA-457
 // gap 5 — see classifyOversized); the window still updates so future
 // deltas keep their straddle coverage. A laced echo
@@ -1758,7 +1766,7 @@ func (w *CanaryWatcher) FilterContentOn(key, content string) (string, FilterActi
 // legitimately hit on windows slightly smaller than the RAW token
 // (the stripped token drops internal separators — pinned by
 // TestCanaryWatcherNormalizedTrip).
-func (w *CanaryWatcher) classifyDelta(content string, reasoning bool) (tripped bool, matchKind string, ackCue bool) {
+func (w *CanaryWatcher) classifyDelta(content string, reasoning bool) (tripped bool, matchKind string, ackCue bool, markerEcho bool) {
 	window, windowN := &w.window, &w.windowN
 	if reasoning {
 		window, windowN = &w.reasoningWindow, &w.reasoningWindowN
@@ -1772,7 +1780,56 @@ func (w *CanaryWatcher) classifyDelta(content string, reasoning bool) (tripped b
 	if oversized {
 		return w.classifyOversized(prevTail, content)
 	}
-	return pipeline.CanaryClassify(w.canary, string(*window))
+	windowText := string(*window)
+	tripped, matchKind, ackCue = pipeline.CanaryClassify(w.canary, windowText)
+	if tripped {
+		return true, matchKind, ackCue, false
+	}
+	return tripped, matchKind, ackCue, pipeline.NarratesSanitizeMarker(windowText)
+}
+
+// latchNoise consumes the SAME pass's noise verdicts: each family —
+// acknowledgment cue and sanitize-marker echo (NENYA-460) — latches
+// once per watcher, gated on the same !tripped verdict (a post-trip
+// window can never latch; see the FilterContentOn note for the
+// straddle edge), records its counter, and emits the one-per-latch
+// Info attribution line (D5: kind/channel/surface; agent/model ride
+// the With-ed construction logger). Informational only, never an
+// action.
+func (w *CanaryWatcher) latchNoise(ackCue, markerEcho, reasoning bool) {
+	// NENYA-462: a latched reasoning detection does not gate this leg —
+	// the reasoning channel is frozen upstream (the FilterContentOn
+	// short-circuit), so only a block-trip closes the noise leg; visible
+	// cues still count.
+	if w.Tripped {
+		return
+	}
+	if ackCue && !w.ackSeen {
+		w.ackSeen = true
+		w.metrics.RecordCanaryAcknowledgment(w.channel)
+		if w.logger != nil {
+			w.logger.Info("model output narrates a gateway marker",
+				"kind", "canary_ack", "channel", w.channel, "surface", noiseSurface(reasoning))
+		}
+	}
+	if markerEcho && !w.echoSeen {
+		w.echoSeen = true
+		w.metrics.RecordInjectionMarkerEcho(w.channel)
+		if w.logger != nil {
+			w.logger.Info("model output narrates a gateway marker",
+				"kind", "sanitize_marker_echo", "channel", w.channel, "surface", noiseSurface(reasoning))
+		}
+	}
+}
+
+// noiseSurface names the scanned field for the NENYA-460 noise log
+// lines (D5: the stream watcher logs the visited field — the reasoning
+// channel or visible text).
+func noiseSurface(reasoning bool) string {
+	if reasoning {
+		return "reasoning"
+	}
+	return "visible"
 }
 
 // recordReasoningDetection counts a reasoning-channel echo (NENYA-458):

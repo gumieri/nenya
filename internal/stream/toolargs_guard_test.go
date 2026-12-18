@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nenya/config"
+	"github.com/nenya/internal/infra"
 )
 
 // guardTestLogger returns a JSON logger writing to buf for assertions.
@@ -137,6 +138,45 @@ func TestToolArgsGuardCanaryLog(t *testing.T) {
 	}
 	if assembler.Blocked() {
 		t.Fatalf("log mode must not block: %v", assembler.BlockedError())
+	}
+}
+
+// TestToolArgsObserverCountsMarkerEcho pins the NENYA-460 tool_args
+// narration counting through the guard observer (D3: it rides the
+// armed canary watcher): streamed tool-call arguments reproducing the
+// gateway's sanitize placeholder count
+// nenya_injection_marker_echo_total{channel="tool_args"} once, the
+// stream completes (log action), and nothing is blocked or rewritten.
+func TestToolArgsObserverCountsMarkerEcho(t *testing.T) {
+	placeholder := "[NENYA: INJECTION NEUTRALIZED]"
+	m := infra.NewMetrics()
+	lines := []string{
+		`data: ` + openAILine(openAIToolCall{0, "n", jsonQuote(`{"note":"` + placeholder + `"}`)}),
+		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	}
+	src := strings.NewReader(strings.Join(lines, "\n\n") + "\n\n")
+	reader := NewSSETransformingReader(src, nil, context.Background())
+	assembler := NewToolCallAssembler(DefaultToolArgsHoldBytes, DefaultToolArgsMaxBytes, DefaultToolArgsTotalBytes, 0)
+	canary := NewCanaryWatcher("NENYA-REQ-echo-pin-absent-from-args", config.CanaryActionLog, "tool_args", m, nil)
+	guards := NewToolArgsGuardObserver(assembler, nil, canary, nil)
+	assembler.SetObserver(guards)
+	reader.SetToolArgsAssembler(assembler)
+
+	out := drainReader(t, reader)
+	if !strings.Contains(out, "data: [DONE]") {
+		t.Fatalf("log-mode echo must complete the stream, output: %q", out)
+	}
+	if assembler.Blocked() {
+		t.Fatalf("log-mode echo must not block: %v", assembler.BlockedError())
+	}
+	if canary.Tripped {
+		t.Fatal("a placeholder echo must not trip the canary watcher")
+	}
+	var buf bytes.Buffer
+	m.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), `nenya_injection_marker_echo_total{channel="tool_args"} 1`) {
+		t.Fatalf("expected one tool_args echo:\n%s", buf.String())
 	}
 }
 

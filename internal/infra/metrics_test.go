@@ -542,3 +542,32 @@ func TestRecordCanaryAcknowledgment(t *testing.T) {
 		}
 	}
 }
+
+// TestRecordInjectionMarkerEcho pins the NENYA-460 narration counter:
+// nil-safe receiver, per-channel labels, and an empty channel ignored —
+// the informational sibling of the acknowledgment counter.
+func TestRecordInjectionMarkerEcho(t *testing.T) {
+	var nilMetrics *Metrics
+	nilMetrics.RecordInjectionMarkerEcho("stream") // must not panic
+
+	m := NewMetrics()
+	m.RecordInjectionMarkerEcho("") // ignored
+	m.RecordInjectionMarkerEcho("stream")
+	m.RecordInjectionMarkerEcho("stream")
+	m.RecordInjectionMarkerEcho("buffered")
+
+	var buf bytes.Buffer
+	m.WritePrometheus(&buf)
+	out := buf.String()
+	for _, want := range []string{
+		`nenya_injection_marker_echo_total{channel="stream"} 2`,
+		`nenya_injection_marker_echo_total{channel="buffered"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("prometheus output missing %q", want)
+		}
+	}
+	if strings.Contains(out, `nenya_injection_marker_echo_total{channel=""}`) {
+		t.Errorf("empty channel must be ignored:\n%s", out)
+	}
+}

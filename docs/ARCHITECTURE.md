@@ -717,7 +717,15 @@ marker). Both watch the `stream` and `buffered` channels and the tool-args
 surfaces — the MCP request scan and, since NENYA-345, the reassembled
 streamed response arguments. Both can terminate the response with a
 structured SSE error frame (`error_kind=exfil_blocked` / `exfil_detected`)
-or rewrite content in place (`strip` / log-mode scrubbing).
+or rewrite content in place (`strip` / log-mode scrubbing). The canary's
+noise side is informational: vocabulary-only acknowledgments
+(`nenya_canary_acknowledgments_total{channel}`) and verbatim reproductions
+of the injection-sanitization placeholder
+(`nenya_injection_marker_echo_total{channel}`, NENYA-460) are counted per
+channel — each latched once per watcher/request — and both noise signals
+emit one Info log per latch with kind/channel/agent/model/surface
+attribution (no content excerpt). The echo signal rides the armed canary
+watcher, so it is dark when the tripwire is disabled.
 Buffered (non-streaming) bodies run the same policies via a full-body
 inspection. Boundary (NENYA-349): the egress-side stream filter applies
 the secret patterns with its own loop + `MatchValidator` and does NOT
