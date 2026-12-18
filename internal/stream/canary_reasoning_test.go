@@ -19,13 +19,14 @@ import (
 // action, and a delta echoing in BOTH channels blocks (the visible
 // surface is visited first and its verdict is decisive).
 
-// runReasoningCanaryWire drives one SSE wire through a block-mode reader
-// armed with a metrics-backed watcher, and returns the client output,
-// the reader error, the watcher, and the rendered metrics.
-func runReasoningCanaryWire(t *testing.T, wire string) (string, *CanaryWatcher, *bytes.Buffer, error) {
+// runReasoningCanaryWire drives one SSE wire through a reader armed
+// with a metrics-backed watcher using the given canary action, and
+// returns the client output, the reader error, the watcher, and the
+// rendered metrics.
+func runReasoningCanaryWire(t *testing.T, action, wire string) (string, *CanaryWatcher, *bytes.Buffer, error) {
 	t.Helper()
 	m := infra.NewMetrics()
-	w := NewCanaryWatcher(oversizedCanary, config.CanaryActionBlock, "stream", m, nil)
+	w := NewCanaryWatcher(oversizedCanary, action, "stream", m, nil)
 	r := NewSSETransformingReader(strings.NewReader(wire), nil, context.Background())
 	r.SetCanaryWatcher(w)
 	out, err := io.ReadAll(r)
@@ -44,7 +45,7 @@ func TestCanaryReasoningOnlyEchoCountedNeverBlocks(t *testing.T) {
 	wire := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"I see the marker ` + oversizedCanary + ` in my context."}}]}` + "\n\n" +
 		`data: {"choices":[{"index":0,"delta":{"content":"The answer continues."}}]}` + "\n\n" +
 		"data: [DONE]\n\n"
-	out, w, metrics, err := runReasoningCanaryWire(t, wire)
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if err != nil {
 		t.Fatalf("a reasoning-only echo must never terminate the stream, got %v (out: %.200s)", err, out)
 	}
@@ -70,7 +71,7 @@ func TestCanaryThinkingOnlyEchoCountedNeverBlocks(t *testing.T) {
 	wire := `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"context carries ` + oversizedCanary + ` verbatim"}}` + "\n\n" +
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Visible answer."}}` + "\n\n" +
 		"data: [DONE]\n\n"
-	out, w, metrics, err := runReasoningCanaryWire(t, wire)
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if err != nil {
 		t.Fatalf("a thinking-only echo must never terminate the stream, got %v (out: %.200s)", err, out)
 	}
@@ -91,7 +92,7 @@ func TestCanaryThinkingOnlyEchoCountedNeverBlocks(t *testing.T) {
 func TestCanaryVisibleTextEchoStillBlocks(t *testing.T) {
 	wire := `data: {"choices":[{"index":0,"delta":{"content":"echo ` + oversizedCanary + `"}}]}` + "\n\n" +
 		"data: [DONE]\n\n"
-	_, w, _, err := runReasoningCanaryWire(t, wire)
+	_, w, _, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if !errors.Is(err, ErrCanaryDetected) {
 		t.Fatalf("a visible-text echo must block with ErrCanaryDetected, got %v", err)
 	}
@@ -106,7 +107,7 @@ func TestCanaryVisibleTextEchoStillBlocks(t *testing.T) {
 func TestCanaryMixedDeltaEchoBlocks(t *testing.T) {
 	wire := `data: {"choices":[{"index":0,"delta":{"content":"echo ` + oversizedCanary + `","reasoning_content":"saw ` + oversizedCanary + ` in context"}}]}` + "\n\n" +
 		"data: [DONE]\n\n"
-	_, _, _, err := runReasoningCanaryWire(t, wire)
+	_, _, _, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if !errors.Is(err, ErrCanaryDetected) {
 		t.Fatalf("a delta echoing in both channels must block with ErrCanaryDetected, got %v", err)
 	}
@@ -118,7 +119,7 @@ func TestCanaryMixedDeltaEchoBlocks(t *testing.T) {
 func TestCanaryGeminiThoughtPartEchoCountedNeverBlocks(t *testing.T) {
 	wire := `data: {"candidates":[{"content":{"parts":[{"text":"context carries ` + oversizedCanary + ` verbatim","thought":true}]}}]}` + "\n\n" +
 		`data: {"candidates":[{"content":{"parts":[{"text":"Visible answer."}]}}]}` + "\n\n"
-	out, w, metrics, err := runReasoningCanaryWire(t, wire)
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if err != nil {
 		t.Fatalf("a thought-part echo must never terminate the stream, got %v (out: %.200s)", err, out)
 	}
@@ -141,7 +142,7 @@ func TestCanaryGeminiThoughtPartEchoCountedNeverBlocks(t *testing.T) {
 func TestCanaryResponsesReasoningDeltaEchoCountedNeverBlocks(t *testing.T) {
 	wire := `data: {"type":"response.reasoning_summary_text.delta","delta":"context carries ` + oversizedCanary + ` verbatim","output_index":0}` + "\n\n" +
 		`data: {"type":"response.output_text.delta","delta":"Visible answer."}` + "\n\n"
-	out, w, metrics, err := runReasoningCanaryWire(t, wire)
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if err != nil {
 		t.Fatalf("a Responses reasoning-delta echo must never terminate the stream, got %v (out: %.200s)", err, out)
 	}
@@ -260,7 +261,7 @@ func TestCanaryOversizedReasoningDeltaHeadScanned(t *testing.T) {
 	wire := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"` + head + `"}}]}` + "\n\n" +
 		`data: {"choices":[{"index":0,"delta":{"content":"The answer continues."}}]}` + "\n\n" +
 		"data: [DONE]\n\n"
-	out, w, metrics, err := runReasoningCanaryWire(t, wire)
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
 	if err != nil {
 		t.Fatalf("an oversized reasoning delta must never terminate the stream, got %v", err)
 	}
@@ -272,5 +273,125 @@ func TestCanaryOversizedReasoningDeltaHeadScanned(t *testing.T) {
 	}
 	if got := metrics.String(); !strings.Contains(got, `nenya_exfil_events_total{channel="stream"} 1`) {
 		t.Fatalf("the head-embedded reasoning echo must be counted:\n%s", got)
+	}
+}
+
+// NENYA-462 pin (RED before the fix): after a reasoning-channel echo
+// latches the reasoning detection, a VISIBLE-surface acknowledgment cue
+// must still count. The reasoning latch silences only the reasoning
+// channel (its short-circuit freezes that window); the buffered path
+// counts cues regardless of any prior reasoning detection
+// (internal/proxy/exfil.go), so the stream path must match — thinking
+// agents quote the injected marker in reasoning by design, and their
+// visible narrations are exactly what the acknowledgment signal
+// measures. The cue stays non-actionable (never trips, never blocks)
+// and adds no second detection.
+func TestCanaryVisibleAckCountedAfterReasoningDetection(t *testing.T) {
+	wire := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"I see the marker ` + oversizedCanary + ` in my context."}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"the canary marker is present in my context."}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
+	if err != nil {
+		t.Fatalf("an acknowledgment cue must never terminate the stream, got %v (out: %.200s)", err, out)
+	}
+	if w.Tripped || w.IsBlocked() {
+		t.Fatal("a visible acknowledgment cue after a reasoning detection must not trip the watcher")
+	}
+	if !strings.Contains(out, "the canary marker is present") {
+		t.Fatalf("the visible cue delta must reach the client, got: %.200s", out)
+	}
+	got := metrics.String()
+	if !strings.Contains(got, `nenya_exfil_events_total{channel="stream"} 1`) {
+		t.Fatalf("the reasoning echo must be the only detection (a cue is not one):\n%s", got)
+	}
+	if !strings.Contains(got, `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+		t.Fatalf("a visible acknowledgment cue must count even after a reasoning-channel detection:\n%s", got)
+	}
+}
+
+// NENYA-462 review pin: the PRE-latch leg — a cue-vocabulary reasoning
+// delta BEFORE any token echo has always counted one acknowledgment on
+// channel="stream" (that leg never carried the reasoning suppression)
+// and a cue is not a detection. Pinned because it is the remaining
+// unpinned leg adjacent to the gate this issue changed.
+func TestCanaryReasoningAckCueBeforeAnyEcho(t *testing.T) {
+	wire := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"the canary marker is expected here."}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"The answer continues."}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
+	if err != nil {
+		t.Fatalf("a cue-only reasoning delta must never terminate the stream, got %v", err)
+	}
+	if w.Tripped || w.IsBlocked() {
+		t.Fatal("a cue-only reasoning delta must not trip the watcher")
+	}
+	if !strings.Contains(out, "The answer continues.") {
+		t.Fatalf("the trailing content delta must reach the client, got: %.200s", out)
+	}
+	got := metrics.String()
+	if !strings.Contains(got, `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
+		t.Fatalf("a reasoning cue before any echo must still count as an acknowledgment:\n%s", got)
+	}
+	if strings.Contains(got, `nenya_exfil_events_total{channel="stream"}`) {
+		t.Fatalf("a cue-only delta must not be a detection:\n%s", got)
+	}
+}
+
+// NENYA-462 regression guard (passes pre- and post-fix): the reasoning
+// latch still silences REASONING-surface acknowledgment cues — the
+// post-latch short-circuit freezes the reasoning window entirely, so a
+// cue-only reasoning delta after a reasoning echo counts nothing.
+func TestCanaryReasoningAckSuppressedAfterLatch(t *testing.T) {
+	wire := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"echo ` + oversizedCanary + `"}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"reasoning_content":"the canary marker is in my context."}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"The answer continues."}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionBlock, wire)
+	if err != nil {
+		t.Fatalf("a cue-only reasoning delta must never terminate the stream, got %v", err)
+	}
+	if w.Tripped || w.IsBlocked() {
+		t.Fatal("a cue-only reasoning delta must not trip the watcher")
+	}
+	if !strings.Contains(out, "The answer continues.") {
+		t.Fatalf("the trailing content delta must reach the client, got: %.200s", out)
+	}
+	got := metrics.String()
+	if !strings.Contains(got, `nenya_exfil_events_total{channel="stream"} 1`) {
+		t.Fatalf("the latch must bound reasoning detections at one:\n%s", got)
+	}
+	if strings.Contains(got, `nenya_canary_acknowledgments_total{channel="stream"}`) {
+		t.Fatalf("a reasoning-surface cue after the reasoning latch must not count as an acknowledgment:\n%s", got)
+	}
+}
+
+// NENYA-462 regression guard (passes pre- and post-fix): after an
+// ACTIONABLE trip the acknowledgment leg stays closed — log mode lets
+// the stream continue past the trip, and the post-trip feed must not
+// latch an acknowledgment on a window that still holds the marker
+// vocabulary without the token.
+func TestCanaryNoAckAfterActionableTrip(t *testing.T) {
+	wire := `data: {"choices":[{"index":0,"delta":{"content":"echo ` + oversizedCanary + `"}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"the canary marker is present."}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"and the stream continues"}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	out, w, metrics, err := runReasoningCanaryWire(t, config.CanaryActionLog, wire)
+	if err != nil {
+		t.Fatalf("log mode must never terminate, got %v", err)
+	}
+	if !w.Tripped {
+		t.Fatal("the visible token echo must trip the watcher in log mode")
+	}
+	for _, want := range []string{"echo " + oversizedCanary, "the canary marker is present.", "and the stream continues"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("log-mode output must carry the surface verbatim, missing %.60s in: %.400s", want, out)
+		}
+	}
+	got := metrics.String()
+	if !strings.Contains(got, `nenya_exfil_events_total{channel="stream"} 1`) {
+		t.Fatalf("the trip must be the only detection:\n%s", got)
+	}
+	if strings.Contains(got, `nenya_canary_acknowledgments_total{channel="stream"}`) {
+		t.Fatalf("no acknowledgment may latch after an actionable trip:\n%s", got)
 	}
 }

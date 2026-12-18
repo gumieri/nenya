@@ -1577,7 +1577,9 @@ type CanaryWatcher struct {
 	ackSeen bool
 	// reasoningLogged latches the one-per-watcher reasoning-channel
 	// detection: counted (metric + log) but never actionable
-	// (NENYA-458).
+	// (NENYA-458). It freezes the reasoning window and silences
+	// reasoning-surface acknowledgment cues only — a visible-surface
+	// cue still counts after it, matching the buffered path (NENYA-462).
 	reasoningLogged bool
 }
 
@@ -1680,13 +1682,16 @@ func (w *CanaryWatcher) FilterContent(content string) (string, FilterAction, str
 // visited model-text surface ("content#0", "reasoning_content#1",
 // "thinking#0", ... — the exfilBucketKey grammar the text walk hands
 // every guard). The surface decides the CHANNEL: a delta whose field is
-// the reasoning channel (reasoning_content / thinking / reasoning —
+// the reasoning channel (reasoning_content / thinking — the Responses
+// reasoning and Gemini thought surfaces arrive re-keyed to these;
 // canarySurfaceIsReasoning) is scanned against the reasoning window and
 // an echo there is COUNTED (metric + one Warn log with
 // surface="reasoning") but never actionable — Tripped stays false, the
 // verdict is Pass, and the stream continues (NENYA-458). The reasoning
 // window is separate from the actionable one, so a reasoning echo can
 // never trip a later verdict on visible text that shares neither byte.
+// The reasoning latch does not silence visible-surface acknowledgment
+// cues (NENYA-462) — only the reasoning channel itself freezes.
 func (w *CanaryWatcher) FilterContentOn(key, content string) (string, FilterAction, string) {
 	reasoning := canarySurfaceIsReasoning(key)
 	if w.canary == "" || (w.Tripped && w.action == config.CanaryActionLog) {
@@ -1702,22 +1707,27 @@ func (w *CanaryWatcher) FilterContentOn(key, content string) (string, FilterActi
 		return content, ActionPass, ""
 	}
 	tripped, matchKind, ackCue := w.classifyDelta(content, reasoning)
-	// The cue leg is gated on the SAME pass's !tripped verdict (plus
-	// the latches) so a future caller feeding content after a
-	// block-trip can never latch an ack on a post-trip window (token
-	// scrolled out, vocabulary remains) — the reasoning latch closes the
-	// same window on the reasoning side (NENYA-458). Latched once per
-	// watcher — per failover attempt, since a fresh watcher is built per
-	// attempt; the request-scoped latching lives at the tool-args sites
-	// (ForwardOptions.ArgsAck, NENYA-457 gap 7). A
-	// window holding any echo of the token (exact or laced) is a
+	// The cue leg is gated on the watcher's trip latch (plus the ack
+	// latch) so a future caller feeding content after a block-trip can
+	// never latch an ack on a post-trip window (token scrolled out,
+	// vocabulary remains). A latched REASONING detection does NOT close
+	// this leg: its short-circuit above already freezes the reasoning
+	// channel (no post-latch reasoning scan, hence no reasoning-side
+	// cue), while a visible-surface cue still counts — thinking agents
+	// quote the marker in reasoning by design, and silencing their
+	// visible acknowledgments would undercount them against the
+	// buffered path, which has no such gate (NENYA-458, NENYA-462).
+	// Latched once per watcher — per failover attempt, since a fresh
+	// watcher is built per attempt; the request-scoped latching lives
+	// at the tool-args sites (ForwardOptions.ArgsAck, NENYA-457 gap 7).
+	// A window holding any echo of the token (exact or laced) is a
 	// detection — the cue only fires on cue-vocabulary WITHOUT an echo.
 	// Accepted edge: a marker STRADDLING delta frames (envelope head in
 	// this window, token completing in the next) latches the ack before
 	// the detection — the request then counts as both 1 ack and 1 trip;
 	// the latches bound it at 1+1, and the inflation lands exactly where
 	// the sensor worked (noise signal, informational only).
-	if !w.ackSeen && !w.Tripped && !w.reasoningLogged && ackCue {
+	if !w.ackSeen && !w.Tripped && ackCue {
 		w.ackSeen = true
 		w.metrics.RecordCanaryAcknowledgment(w.channel)
 	}
