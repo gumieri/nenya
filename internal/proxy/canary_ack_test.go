@@ -80,6 +80,88 @@ func TestInspectCanaryTextsAcknowledgment(t *testing.T) {
 	})
 }
 
+// TestInspectCanaryTextsAcknowledgmentCountedAfterReasoningDetection pins
+// the buffered parity leg of NENYA-462 (mirror of the stream-side
+// TestCanaryVisibleAckCountedAfterReasoningDetection): a REASONING-channel
+// echo latches the reasoning detection (hits.reasoningHit, never blocking
+// — NENYA-458) and a VISIBLE surface carrying the acknowledgment
+// vocabulary still counts (hits.ack). The buffered path never suppressed
+// this; the pin exists so the two paths are pinned to the SAME decision —
+// visible cues after a reasoning latch stay live. The scan is
+// action-independent by design: inspectCanaryTexts only classifies (the
+// caller, bufferedCanaryScan, applies the configured action), so the pin
+// runs at the classification seam.
+func TestInspectCanaryTextsAcknowledgmentCountedAfterReasoningDetection(t *testing.T) {
+	token, marker := acknowledgmentTokenAndMarker(t)
+
+	t.Run("visible cue after a reasoning echo is counted", func(t *testing.T) {
+		res := map[string]interface{}{"choices": []interface{}{
+			map[string]interface{}{"message": map[string]interface{}{
+				"content":           "the canary mechanism exists in this build",
+				"reasoning_content": "context carries " + token + " verbatim",
+			}},
+		}}
+		hits := inspectCanaryTexts(res, pipeline.CanarResult{Token: token, Marker: marker})
+		if hits.hit {
+			t.Fatal("a reasoning-only echo beside a visible cue must not be an actionable hit")
+		}
+		if !hits.reasoningHit {
+			t.Fatal("the reasoning-channel echo must be recorded as a reasoning detection")
+		}
+		if !hits.ack {
+			t.Fatal("a visible acknowledgment cue after a reasoning detection must still be counted")
+		}
+		msg := messageAt(t, res)
+		if msg["reasoning_content"] != "context carries "+token+" verbatim" {
+			t.Fatalf("the reasoning surface must pass unscrubbed (rewriting is trip-bound), got: %v", msg["reasoning_content"])
+		}
+		if msg["content"] != "the canary mechanism exists in this build" {
+			t.Fatalf("a non-tripping visible cue must pass unscrubbed, got: %v", msg["content"])
+		}
+	})
+
+	t.Run("reasoning echo plus visible cue scrubs nothing visible", func(t *testing.T) {
+		content := "quoting the canary trailer verbatim here"
+		res := map[string]interface{}{"choices": []interface{}{
+			map[string]interface{}{"message": map[string]interface{}{
+				"content":           content,
+				"reasoning_content": "the full marker reads: " + marker,
+			}},
+		}}
+		hits := inspectCanaryTexts(res, pipeline.CanarResult{Token: token, Marker: marker})
+		if hits.hit || !hits.reasoningHit || !hits.ack {
+			t.Fatalf("hit=%v reasoningHit=%v ack=%v, want false/true/true", hits.hit, hits.reasoningHit, hits.ack)
+		}
+		msg := messageAt(t, res)
+		if msg["content"] != content {
+			t.Fatalf("a cue-only visible surface must not be scrubbed, got: %v", msg["content"])
+		}
+		if msg["reasoning_content"] != "the full marker reads: "+marker {
+			t.Fatalf("the reasoning surface must pass unscrubbed (rewriting is trip-bound), got: %v", msg["reasoning_content"])
+		}
+	})
+}
+
+// messageAt reads choices[0].message with checked assertions so a walk
+// regression that reshapes the response fails with the pin's message
+// instead of an opaque panic.
+func messageAt(t *testing.T, res map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	choices, ok := res["choices"].([]interface{})
+	if !ok || len(choices) == 0 {
+		t.Fatalf("malformed response fixture: choices=%#v", res["choices"])
+	}
+	choice, ok := choices[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("malformed response fixture: choices[0]=%#v", choices[0])
+	}
+	msg, ok := choice["message"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("malformed response fixture: missing message map in %#v", choice)
+	}
+	return msg
+}
+
 // TestScanToolArgsCanaryAcknowledgment pins the tool-args classification
 // (Plane NENYA-453): arguments carrying the canary vocabulary without the
 // full token classify as acknowledged (no trip, no refusal); arguments
