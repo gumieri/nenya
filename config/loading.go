@@ -1010,6 +1010,7 @@ func ResolveProviders(cfg *Config, secrets *SecretsConfig) map[string]*Provider 
 			nonChatRE:                    compiledNonChat,
 			hiddenRE:                     compiledHidden,
 			PeakWindows:                  pc.PeakWindows,
+			PeakRouting:                  pc.PeakRouting,
 			MaxConcurrentRequests:        pc.MaxConcurrentRequests,
 			ModelConcurrency:             pc.ModelConcurrency,
 			ModelAliases:                 pc.ModelAliases,

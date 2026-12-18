@@ -728,6 +728,44 @@ func (p *Provider) IsPeakAt(t time.Time) bool {
 	return peakWindowsContain(p.PeakWindows, t)
 }
 
+// PeakWindowEnd reports the end instant (UTC) of a peak window containing
+// t, and whether one exists. Nil providers and providers without windows
+// never match; when several windows contain t the latest end wins so a
+// back-off covers the whole covered span. A wrap window whose end crosses
+// midnight reports the end on the correct side of it. The peak-exhaustion
+// response derives its Retry-After horizon from this (NENYA-467).
+func (p *Provider) PeakWindowEnd(t time.Time) (time.Time, bool) {
+	if p == nil || len(p.PeakWindows) == 0 {
+		return time.Time{}, false
+	}
+	u := t.UTC()
+	var best time.Time
+	found := false
+	for i := range p.PeakWindows {
+		w := &p.PeakWindows[i]
+		if !w.Contains(u) {
+			continue
+		}
+		endMin, ok := parseClockMinutes(w.End)
+		if !ok {
+			continue
+		}
+		day := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+		var end time.Time
+		if startMin, okStart := parseClockMinutes(w.Start); okStart && endMin <= startMin && u.Hour()*60+u.Minute() >= startMin {
+			// Wrap window, t on the start side: the end is tomorrow at End.
+			end = day.Add(time.Duration(endMin)*time.Minute + 24*time.Hour)
+		} else {
+			end = day.Add(time.Duration(endMin) * time.Minute)
+		}
+		if !found || end.After(best) {
+			best = end
+			found = true
+		}
+	}
+	return best, found
+}
+
 // peakWindowsContain reports whether t falls inside any of the windows.
 func peakWindowsContain(windows []PeakWindow, t time.Time) bool {
 	for i := range windows {
@@ -766,6 +804,17 @@ type ProviderConfig struct {
 	// time-of-day rate cards (empty = never peak). Absent peak rates on a
 	// model are unaffected. See docs/COST_MODEL.md.
 	PeakWindows []PeakWindow `json:"peak_windows,omitempty"`
+	// PeakRouting selects whether routing avoids this provider during its
+	// peak_windows: "" keeps routing time-invariant (the windows then
+	// drive cost accounting only), "deprioritize" moves the provider's
+	// targets behind every other available target while "now" is inside a
+	// window (still served when nothing else can), and "off" skips the
+	// targets at dispatch time for the window's duration (dispatch
+	// wiring: NENYA-466 demotion, NENYA-467 off-guard; BYOK dispatches
+	// stand down in both modes like the other money guards). Requires
+	// peak_windows — a policy without effective windows (declared or
+	// inherited from the built-in) is rejected at load and reload.
+	PeakRouting string `json:"peak_routing,omitempty"`
 	// TimeoutSeconds is the total request deadline for this provider.
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// ResponseHeaderTimeoutSeconds is the transport-level time-to-first-byte
@@ -1030,6 +1079,12 @@ type Provider struct {
 	// PeakWindows mirror ProviderConfig.PeakWindows: the provider's peak
 	// pricing intervals in UTC (empty = never peak). See docs/COST_MODEL.md.
 	PeakWindows []PeakWindow
+	// PeakRouting mirrors ProviderConfig.PeakRouting: the peak-hour routing
+	// policy ("" keeps routing time-invariant; "deprioritize" demotes the
+	// provider's targets; "off" skips them at dispatch time). Design: the
+	// agent target builder demotes on it (NENYA-466) and the pre-dispatch
+	// guards skip on it (NENYA-467).
+	PeakRouting string
 	// MaxConcurrentRequests caps in-flight requests dispatched to this
 	// provider (0 = unlimited). See ProviderConfig.MaxConcurrentRequests.
 	MaxConcurrentRequests int

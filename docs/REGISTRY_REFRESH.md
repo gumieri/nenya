@@ -32,7 +32,7 @@ Each `ModelEntry` carries:
 1. **Canonical IDs only.** The key is what the provider's API accepts today. Keep legacy IDs registered with the same card when the provider still resolves them (precedent: `deepseek-flash` canonical, `deepseek-v4-flash`/`deepseek-v4.1-flash` legacy, `deepseek-v4-flash-vision-exp` retired → removed). Never invent IDs.
 2. **Prices are USD per 1M tokens**, matching the provider pricing page's "per million" figure. If a page quotes per-1K, multiply by 1000... no — divide the per-1K price by 1000 to get per-1M.
 3. **DeepSeek peak convention:** the official card doubles off-peak in the declared UTC windows (01:00–04:00, 06:00–10:00 Mon–Fri). Record `Peak*CostPer1M` explicitly; do not rely on any implicit multiplier.
-4. **Cached-input rate is stored off-peak and is window-independent in the current cost model** — a peak-hour cache hit under-bills by half the cached rate (documented in `COST_MODEL.md`). Only DeepSeek has the discount modeled in the static registry; adding `CachedInputCostPer1M` for another provider makes its discount appear in `/statsz` cost — verify the provider actually reports cache-hit tokens before adding it.
+4. **Cached-input rate is stored off-peak and is window-independent in the current cost model** — a peak-hour cache hit under-bills by half the cached rate (documented in `COST_MODEL.md`). DeepSeek and the GLM-5.3 rows have the discount modeled in the static registry (z.ai reports cache-hit tokens via `prompt_cache_hit_tokens`); adding `CachedInputCostPer1M` for another provider makes its discount appear in `/statsz` cost — verify the provider actually reports cache-hit tokens before adding it.
 5. **Anthropic cache-write** is input × 1.25 (`CacheWriteCostPer1M`).
 6. **Opaque IDs are opaque** (NENYA-146): keys containing `/`, `:`, `.` (e.g. `meta-llama/llama-4-maverick-17b-128e-instruct`) are matched exactly and never case-normalized. Copy them byte-for-byte from the provider catalog.
 7. **Thinking configs:** `Levels` must use the reasoning-effort spellings the provider accepts; `ZeroAllowed` only when the provider accepts a zero budget or an "off" level; `DynamicAllowed` only when the provider accepts omitting the budget. When in doubt, omit the field — an absent `Thinking` disables reasoning-parameter injection rather than sending a wrong one.
@@ -47,7 +47,7 @@ Check each provider's public catalog; record the "verified YYYY-MM" date in a co
 | --- | --- | --- |
 | `gemini` | ai.google.dev → *Models* + *Pricing* pages | New `-preview`/`-latest` IDs, context/output limits, thinking ranges, price changes (Flash tier has shifted repeatedly) |
 | `anthropic` | docs.anthropic.com → *Models overview* + *Pricing* | New model IDs (alias form preferred: `claude-sonnet-4-5`), `MaxOutput` deltas, cache-write = 1.25× input, adaptive-thinking levels for the 1M-context line |
-| `zai` / `zai-coding-plan` | docs.z.ai → *Pricing* / *GLM models* | GLM catalog changes; Coding-Plan entries ride `zai-coding-plan` (plan-scoped concurrency, RPM/TPM built-ins disabled — see provider docs) |
+| `zai` / `zai-coding-plan` | docs.z.ai → *Pricing* / *GLM models* | GLM catalog changes; Coding-Plan entries ride `zai-coding-plan` (plan-scoped concurrency, RPM/TPM built-ins disabled — see provider docs); peak window still matches z.ai's declared schedule (built-in `06:00–10:00` UTC Mon–Fri = 14:00–18:00 Singapore) |
 | `deepseek` | api-docs.deepseek.com → *Pricing* | Off-peak/peak pairs, cached rates, canonical-vs-legacy ID status, the V4-Pro-served-by-Flash note (update the comment block if it changes) |
 | `groq` | groq.com → *Pricing* + console *Models* | Slashed names (`meta-llama/...`), context windows (Groq lists live limits per model), per-model prices |
 | `xai` | docs.x.ai → *Models* + *Pricing* | New Grok IDs, `-fast` variants' differing prices, reasoning levels (`none` allowed on 4.x line), 2M-context entries |
@@ -84,7 +84,7 @@ Check each provider's public catalog; record the "verified YYYY-MM" date in a co
 
 - [ ] Every edited entry's price re-verified against the live pricing page (not a cached/aggregator copy)
 - [ ] Canonical-vs-legacy ID status confirmed (legacy IDs still resolve upstream before you keep them)
-- [ ] Peak windows still match the provider's declared UTC schedule
+- [ ] Peak windows still match the provider's declared UTC schedule (DeepSeek `01:00–04:00` + `06:00–10:00` Mon–Fri; `zai-coding-plan` `06:00–10:00` UTC Mon–Fri = 14:00–18:00 UTC+8)
 - [ ] `CachedInputCostPer1M` only where the provider reports cache-hit tokens
 - [ ] `go build ./...` and the `config`/`discovery` test packages green
 - [ ] `nenya -validate` passes; `/v1/models` and `/statsz` `cost_model` render the new state

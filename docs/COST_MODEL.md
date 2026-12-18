@@ -14,8 +14,8 @@ rate. Two common provider behaviors are therefore mispriced:
 
 - **Time-of-day pricing** — DeepSeek bills a peak rate during peak hours and a
   discounted rate off-peak.
-- **Cached-input discounts** — DeepSeek and Anthropic bill cache reads
-  (hits) below the standard input rate.
+- **Cached-input discounts** — DeepSeek, Anthropic, and z.ai (the GLM-5.3
+  rows) bill cache reads (hits) below the standard input rate.
 
 Stamping a peak rate into the flat fields overstates off-peak spend and can
 also make the `max_cost_per_request` guard skip targets that are actually
@@ -181,9 +181,16 @@ buffered recorder use, so both paths agree on what a dimension means:
 - **Peak-only entries are not billed today.** Billing gates on
   `HasStandardRate`; a model declaring only peak rates records no cost until a
   standard baseline is added (Phase 008 ships baseline + peak together).
-- **Routing is time-invariant.** The cost-weight signal uses the **standard
-  baseline** so routing does not oscillate with the clock; peak is exposed
-  for display only.
+- **Routing is time-invariant unless `peak_routing` is set.** The cost-weight
+  signal uses the **standard baseline** so routing does not oscillate with the
+  clock; peak is exposed for display only. `providers.<name>.peak_routing`
+  (`"deprioritize"` / `"off"`) adds a clock-ordered demotion/skip on the chat
+  dispatch paths — see [CONFIGURATION.md](CONFIGURATION.md#peak-hour-routing-peak_routing).
+  A built-in window without peak rates (e.g. `zai-coding-plan`) still labels
+  cost `window=peak` inside the window, billed at the standard rates; and a
+  built-in window cannot be cleared — an empty `peak_windows` list inherits
+  the built-in, so the only opt-out from a provider's schedule is unsetting
+  the policy.
 - **The guard is conservative.** `max_cost_per_request` estimates on the
   **peak** rate (worst case, `Peak: true` with no clock) so it can never
   under-estimate a request's ceiling; peak-less entries fall back to the

@@ -897,8 +897,13 @@ Where it is used:
 - **Guard** (`internal/proxy/retry.go`): `max_cost_per_request` estimates at
   the peak rate (worst case, non-configurable).
 - **Routing** (`internal/routing/targets.go`): the cost-weight signal uses the
-  standard baseline so routing is time-invariant; peak/cached are display-only
-  averages in `/v1/models`.
+  standard baseline so routing is time-invariant unless the operator sets
+  `providers.<name>.peak_routing` (`"deprioritize"`/`"off"`; chat dispatch
+  paths only — the guard sits ahead of the retry loop in
+  `internal/proxy/peak.go`); peak/cached are display-only averages in
+  `/v1/models`. A built-in window without peak rates (zai-coding-plan) still
+  labels cost `window=peak` at standard rates inside the window, and built-in
+  windows cannot be cleared (empty `peak_windows` inherits the built-in).
 - **Discovery** (`internal/discovery/merge.go`): static registry pricing
   surfaces as catalog pricing on every merge path; an attached external feed
   (OpenRouter) overrides the baseline but never wipes static peak/cached.

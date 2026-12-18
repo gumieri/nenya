@@ -363,6 +363,12 @@ func (p *Proxy) resolveAgentRouting(ctx context.Context, req *chatRequest, gw *g
 		targets = reorderTargetsByLatency(req, gw, targets)
 	}
 
+	// Peak-hour demotion (NENYA-466): after the latency reorder so the
+	// sorter cannot undo the partition, before sticky routing so the
+	// sticky router sees the final order and never promotes a demoted
+	// target. BYOK requests stand down inside the helper.
+	targets = applyPeakDemotion(targets, gw, time.Now(), req.BYOKRequested)
+
 	targets = applyStickyRouting(req, gw, agent, targets, sticky, strategy == discovery.AgentStrategySticky)
 
 	gw.Logger.Info("agent routing",
@@ -516,6 +522,8 @@ func applyStickyRouting(req *chatRequest, gw *gateway.NenyaGateway, agent config
 // prefix to preserve, so the old migration is strictly better). The bench
 // must be transient: a target the build flagged Cooling (breaker open), or
 // one dropped by a model lock (the builder queries the same CoolKey).
+// A peak-demoted pinned target is NOT a bench: demotion is ordering policy
+// (NENYA-466), so the pin migrates and stays.
 // Exhaustion-filtered and removed targets are absent without any bench state
 // and still promote.
 func pinHoldThroughBench(req *chatRequest, gw *gateway.NenyaGateway, agent config.AgentConfig, pin routing.SessionState, targets []routing.UpstreamTarget) bool {
@@ -534,6 +542,16 @@ func pinHoldThroughBench(req *chatRequest, gw *gateway.NenyaGateway, agent confi
 	}
 	for _, t := range targets {
 		if t.Provider == pin.Provider && t.Model == pin.Model {
+			if t.PeakDemoted {
+				// Present but peak-demoted: an ORDERING policy, not a
+				// transient bench (NENYA-466) — the pin follows the
+				// lost-pin path (migrate to the fallback and stay).
+				// Demotion keys on the provider policy, so every sibling
+				// instance of the same provider demotes with it: no
+				// sibling Cooling hold is reachable in this scan. The
+				// only remaining hold is the model-lock check below.
+				continue
+			}
 			// Present but benched: the build appends breaker-open targets
 			// flagged Cooling after the active ones.
 			return true
@@ -584,11 +602,20 @@ func promoteOnFrontDrift(gw *gateway.NenyaGateway, req *chatRequest, key string,
 }
 
 // promoteToFirstActive handles the pinned provider/model being lost (cooling,
-// filtered out, or removed): the pin is promoted to the first active target
-// so the session's credential affinity follows wherever the traffic went.
+// filtered out, peak-demoted, or removed): the pin is promoted to the first
+// active target so the session's credential affinity follows wherever the
+// traffic went.
 func promoteToFirstActive(gw *gateway.NenyaGateway, req *chatRequest, key string, pin routing.SessionState, targets []routing.UpstreamTarget, ttl time.Duration) {
 	pinTarget, ok := firstActiveTarget(targets)
 	if !ok || !sessionStickyKeysEnabled(gw, pinTarget.Provider) {
+		return
+	}
+	// A resolution-failed SAME-provider landing must not wipe the pin's
+	// account: the session may return to the pinned account once
+	// resolution recovers (the promoteOnFrontDrift rule, scoped to the
+	// pin's provider — a cross-provider landing never used that account,
+	// so migration there proceeds as before).
+	if pinTarget.AccountName == "" && pinTarget.Provider == pin.Provider {
 		return
 	}
 	if gw.AgentState.SessionRouter.PromoteIfChanged(key, pinTarget.Provider, pinTarget.Model, pinTarget.AccountName, ttl) {
@@ -916,7 +943,11 @@ func messageText(content any) string {
 }
 
 // firstActiveTarget returns the first target not in cooling state, or the
-// first target if none are flagged.
+// first target if none are flagged. PeakDemoted is deliberately NOT
+// skipped here (unlike indexOfActiveTarget): an agent whose every target
+// is peak-demoted — a sole peak provider — must stay pinnable, and the
+// demoted head is the only choice. A "consistency" skip would strand
+// new-session and migrated pins (NENYA-466).
 func firstActiveTarget(targets []routing.UpstreamTarget) (routing.UpstreamTarget, bool) {
 	for _, t := range targets {
 		if !t.Cooling {
@@ -929,13 +960,15 @@ func firstActiveTarget(targets []routing.UpstreamTarget) (routing.UpstreamTarget
 	return routing.UpstreamTarget{}, false
 }
 
-// indexOfActiveTarget returns the index of the first ACTIVE (non-cooling)
-// target matching the given provider and model, or -1 if not found.
-// Cooling pins are never promoted back to targets[0] to avoid re-firing a
-// rate-limited provider mid-cooldown.
+// indexOfActiveTarget returns the index of the first ACTIVE (non-cooling,
+// non-peak-demoted) target matching the given provider and model, or -1 if
+// not found. Cooling pins are never promoted back to targets[0] to avoid
+// re-firing a rate-limited provider mid-cooldown; peak-demoted targets are
+// likewise never promoted — demotion is ordering policy and promotion
+// would undo it (NENYA-466).
 func indexOfActiveTarget(targets []routing.UpstreamTarget, provider, model string) int {
 	for i, t := range targets {
-		if t.Cooling {
+		if t.Cooling || t.PeakDemoted {
 			continue
 		}
 		if t.Provider == provider && t.Model == model {
@@ -1176,6 +1209,9 @@ func (p *Proxy) resolveModelRouting(ctx context.Context, req *chatRequest, gw *g
 
 	targets := buildProviderTargets(ctx, matches, gw, gw)
 	targets = filterExhaustedTargets(targets, gw.BillingTracker, gw.Providers, gw.Logger, req.BYOKRequested)
+	// Peak-hour demotion (NENYA-466): this route has no latency reorder and
+	// no sticky router, so demotion simply partitions the filtered list.
+	targets = applyPeakDemotion(targets, gw, time.Now(), req.BYOKRequested)
 	if len(targets) == 0 {
 		gw.Logger.Error("no valid providers after filtering", "model", req.ModelName)
 		return nil, "", 0, 0, &httpError{

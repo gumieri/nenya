@@ -187,6 +187,18 @@ The Coding Plan (and the Z.AI platform generally) enforces rate limits as a **pe
 
 Resolution order: `model_concurrency[model]` → `max_concurrent_requests` → `governance.max_concurrent_requests` → unlimited. Queued requests wait (bounded by the client context) and the slot is held for the entire stream lifetime. When a `1302` still slips through (e.g. misconfigured limit), Nenya classifies it as `concurrency_limited`: no provider cooldown, no circuit-breaker failure, short ~200ms retry. Values in the example are illustrative — copy real values from your plan's rate-limits page.
 
+**Peak hours and `peak_routing`:**
+`zai-coding-plan` ships a built-in peak window — Mon–Fri 14:00–18:00 Singapore time (UTC+8), i.e. 06:00–10:00 UTC (verified against the z.ai peak-hours documentation, 2026-12). During those hours the Legacy Plan V2 quota burns at 3×, and credit plans bill 1× instead of 0.5×. Nenya uses the window for time-of-day cost labels (`window=peak`, billed at the standard rates — the Coding Plan publishes no peak rates) and, optionally, for routing:
+
+```json
+"zai-coding-plan": {
+  "peak_routing": "deprioritize"
+}
+```
+
+- `"deprioritize"` orders the provider's targets behind every other target while the request instant is inside the window (a session pinned to a demoted target migrates and stays migrated); `"off"` skips the provider's targets entirely at dispatch — when every target ends up skipped, the request fails `503` with `error_kind=quota_exhausted` and a `Retry-After` header naming the seconds until the earliest window end. BYOK requests ignore the policy (the caller funds its own traffic).
+- Change the window with `peak_windows` (UTC, half-open `[start, end)`, `weekdays_only`); an empty list inherits the built-in — declare an explicit list to replace it, or unset `peak_routing` to opt out entirely. See [CONFIGURATION.md](CONFIGURATION.md#peak-hour-routing-peak_routing) for the full surface.
+
 **Rate limits (RPM/TPM):**
 The two variants face different Z.AI enforcement models, so their built-in defaults differ:
 

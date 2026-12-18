@@ -38,12 +38,20 @@ func ValidateConfiguration(ctx context.Context, cfg *Config, secrets *SecretsCon
 // ValidateConfigurationNoPing validates the configuration without
 // performing health checks on providers or the bouncer engine. Useful for
 // offline validation or tests that mock network calls.
+//
+// Precondition: ApplyDefaults must have run on cfg (config.Load always
+// does) — validation depends on built-in inheritance, e.g. peak_routing's
+// required windows come from the built-in provider schedule.
 func ValidateConfigurationNoPing(ctx context.Context, cfg *Config, secrets *SecretsConfig, logger *slog.Logger) error {
 	return ValidateConfigurationWithPing(ctx, cfg, secrets, logger, false)
 }
 
 // ValidateConfigurationWithPing is the internal implementation of
 // configuration validation, optionally enabling provider health checks.
+//
+// Precondition: ApplyDefaults must have run on cfg (config.Load always
+// does) — validation depends on built-in inheritance, e.g. peak_routing's
+// required windows come from the built-in provider schedule.
 func ValidateConfigurationWithPing(ctx context.Context, cfg *Config, secrets *SecretsConfig, logger *slog.Logger, pingProviders bool) error {
 	logger.Info("starting configuration validation")
 
@@ -1762,7 +1770,9 @@ func validateProviderModelAliases(providers map[string]ProviderConfig) []string 
 }
 
 // validateKeyLimits checks per-key rate-limit/budget fields and per-provider
-// budget fields (NENYA-20).
+// budget fields (NENYA-20), plus the peak pricing window shapes and the
+// peak_routing policy vocabulary (closed set; a policy requires effective
+// windows — declared or built-in-inherited).
 func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 	var errs []string
 	if secrets != nil {
@@ -1778,6 +1788,17 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 			if err := w.Validate(); err != nil {
 				errs = append(errs, fmt.Sprintf("providers[%q].peak_windows: %v", name, err))
 			}
+		}
+		if !ValidPeakRouting(p.PeakRouting) {
+			errs = append(errs, fmt.Sprintf("providers[%q].peak_routing must be %q, %q or empty, got %q", name, PeakRoutingDeprioritize, PeakRoutingOff, p.PeakRouting))
+		}
+		// A policy without effective windows can never trigger: that is a
+		// misconfiguration, not a default — refuse the load. The built-in
+		// window inheritance in applyBuiltInProviders has already run by
+		// the time validation executes, so zai-coding-plan passes here
+		// without explicit windows.
+		if p.PeakRouting != "" && len(p.PeakWindows) == 0 {
+			errs = append(errs, fmt.Sprintf("providers[%q].peak_routing %q requires peak_windows (none declared and none inherited)", name, p.PeakRouting))
 		}
 	}
 	return errs

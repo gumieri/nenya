@@ -7,6 +7,34 @@ import (
 	"time"
 )
 
+// Peak-hour routing policy values for ProviderConfig.PeakRouting and
+// Provider.PeakRouting. The empty default keeps routing time-invariant —
+// the peak_windows then drive cost accounting only.
+const (
+	// PeakRoutingDeprioritize moves the provider's targets behind every
+	// other available target while the request instant is inside a
+	// peak_window: the provider stays reachable as a last resort.
+	PeakRoutingDeprioritize = "deprioritize"
+
+	// PeakRoutingOff skips the provider's targets entirely at dispatch
+	// time while "now" is inside a peak_window (dispatch guard: NENYA-467;
+	// BYOK dispatches stand down like every other money guard).
+	PeakRoutingOff = "off"
+)
+
+// ValidPeakRouting reports whether v is an accepted peak_routing policy
+// value (the empty string is the default and always valid). Load and
+// reload reject anything else, so a typo can never leave the policy
+// silently inert.
+func ValidPeakRouting(v string) bool {
+	switch v {
+	case "", PeakRoutingDeprioritize, PeakRoutingOff:
+		return true
+	default:
+		return false
+	}
+}
+
 // PeakWindow declares one peak pricing interval in UTC (see
 // docs/COST_MODEL.md). Start/End are "HH:MM" 24-hour times; the interval is
 // half-open [Start, End) and Start > End wraps midnight. WeekdaysOnly
@@ -300,6 +328,8 @@ type ProviderEntry struct {
 	// providers with time-of-day rate cards. See
 	// ProviderConfig.PeakWindows. The slice aliases the package-level
 	// ProviderRegistry global — treat it as shared-immutable.
+	// ToProviderConfig copies it, so derived ProviderConfigs own their
+	// slice and can never mutate the registry through it.
 	PeakWindows []PeakWindow `json:"peak_windows,omitempty"`
 }
 
@@ -313,6 +343,9 @@ func (e ProviderEntry) ToProviderConfig() ProviderConfig {
 		RatelimitMaxTPM:   e.RatelimitMaxTPM,
 		NonChatModels:     e.NonChatModels,
 		IdempotencyHeader: e.IdempotencyHeader,
-		PeakWindows:       e.PeakWindows,
+		// Copy: PeakWindows on the entry aliases the ProviderRegistry
+		// global, and applyBuiltInProviders assigns whole entries into
+		// user config — the derived config must own its slice.
+		PeakWindows: append([]PeakWindow(nil), e.PeakWindows...),
 	}
 }

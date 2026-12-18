@@ -165,6 +165,7 @@ type Metrics struct {
 	decisions sync.Map
 
 	rlRejected         sync.Map
+	peakRouting        sync.Map
 	cooldowns          sync.Map
 	exhausted          sync.Map
 	streamBlocked      sync.Map
@@ -1382,6 +1383,26 @@ func (m *Metrics) RecordRateLimitRejected(host string) {
 	e.value.Add(1)
 }
 
+// RecordPeakRouting counts a dispatch-time peak-routing guard outcome
+// (NENYA-467): action "skipped" marks an off-mode target skipped because
+// the request instant fell inside its provider's peak window.
+func (m *Metrics) RecordPeakRouting(provider, action string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.peakRouting, map[string]string{"provider": provider, "action": action})
+	e.value.Add(1)
+}
+
+// writeGuardCounters emits the pre-dispatch guard counters: the rate
+// limiter and the peak-routing guard (NENYA-467).
+func (m *Metrics) writeGuardCounters(w io.Writer) {
+	m.writeCounterMap(w, "nenya_ratelimit_rejected_total",
+		"Total requests rejected by rate limiter.", &m.rlRejected)
+	m.writeCounterMap(w, "nenya_peak_routing_total",
+		"Dispatch-time skips by the peak-routing guard (NENYA-467).", &m.peakRouting)
+}
+
 // RecordConcurrencyWait observes the time a request spent waiting for a
 // per-model concurrency slot.
 func (m *Metrics) RecordConcurrencyWait(provider, model string, d time.Duration) {
@@ -2556,8 +2577,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	m.writePrivacyWaveCounters(w)
 	m.writeCanaryCounters(w)
 	m.writePipelineMetrics(w)
-	m.writeCounterMap(w, "nenya_ratelimit_rejected_total",
-		"Total requests rejected by rate limiter.", &m.rlRejected)
+	m.writeGuardCounters(w)
 	m.writeCounterMap(w, "nenya_concurrency_rejected_total",
 		"Total requests canceled while waiting for a concurrency slot.", &m.concurrencyRejected)
 	m.writeCounterMap(w, "nenya_concurrency_limited_total",
