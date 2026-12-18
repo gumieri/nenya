@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"regexp"
 	"strings"
 	"testing"
@@ -662,6 +663,155 @@ func TestCanaryWatcherAcknowledgment(t *testing.T) {
 		m.WritePrometheus(&buf)
 		if strings.Contains(buf.String(), `nenya_canary_acknowledgments_total{channel="stream"} 1`) {
 			t.Fatal("an unarmed watcher must not acknowledge")
+		}
+	})
+}
+
+// TestCanaryWatcherCountsSanitizeMarkerEcho pins the NENYA-460
+// sanitize-marker narration counter on the stream watcher: output that
+// reproduces the gateway's injection-sanitization placeholder counts
+// nenya_injection_marker_echo_total{channel} exactly once per watcher —
+// even when the placeholder straddles delta frames (the 4096-rune
+// window covers the split) — in BOTH actions, with no trip and no
+// content mutation. An unarmed watcher records nothing (D3: the signal
+// rides the armed canary watcher). Informational only, never an action.
+func TestCanaryWatcherCountsSanitizeMarkerEcho(t *testing.T) {
+	head := "[NENYA: INJECTION"
+	tail := " NEUTRALIZED] Trailer silenced, as always"
+
+	t.Run("log action counts once, verdicts pass", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(pipeline.GenerateCanary(""), config.CanaryActionLog, "stream", m, nil)
+		for _, delta := range []string{head, tail} {
+			out, action, reason := w.FilterContent(delta)
+			if action != ActionPass || out != delta || reason != "" {
+				t.Fatalf("echo deltas must pass untouched: action=%v reason=%q out=%q", action, reason, out)
+			}
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if !strings.Contains(buf.String(), `nenya_injection_marker_echo_total{channel="stream"} 1`) {
+			t.Fatalf("expected exactly one sanitize-marker echo:\n%s", buf.String())
+		}
+		if strings.Contains(buf.String(), `nenya_exfil_events_total{channel="stream"} 1`) {
+			t.Fatalf("a placeholder echo is not a canary detection:\n%s", buf.String())
+		}
+	})
+
+	t.Run("block action counts once, never trips", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(pipeline.GenerateCanary(""), config.CanaryActionBlock, "stream", m, nil)
+		for _, delta := range []string{head, tail} {
+			if _, action, _ := w.FilterContent(delta); action != ActionPass {
+				t.Fatalf("a marker echo must never block: action=%v", action)
+			}
+		}
+		if w.Tripped {
+			t.Fatal("a marker echo must not trip the watcher")
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if !strings.Contains(buf.String(), `nenya_injection_marker_echo_total{channel="stream"} 1`) {
+			t.Fatalf("expected exactly one sanitize-marker echo:\n%s", buf.String())
+		}
+	})
+
+	t.Run("latches at one per watcher", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher(pipeline.GenerateCanary(""), config.CanaryActionLog, "stream", m, nil)
+		for i := 0; i < 3; i++ {
+			if _, action, _ := w.FilterContent(head + tail + " again"); action != ActionPass {
+				t.Fatalf("echo deltas must pass, got %v", action)
+			}
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if strings.Contains(buf.String(), `nenya_injection_marker_echo_total{channel="stream"} 2`) {
+			t.Fatalf("the echo must latch at one per watcher:\n%s", buf.String())
+		}
+	})
+
+	t.Run("unarmed watcher records nothing", func(t *testing.T) {
+		m := infra.NewMetrics()
+		w := NewCanaryWatcher("", config.CanaryActionLog, "stream", m, nil)
+		if _, action, _ := w.FilterContent(head + tail); action != ActionPass {
+			t.Fatalf("unarmed watcher must pass, got %v", action)
+		}
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		if strings.Contains(buf.String(), `nenya_injection_marker_echo_total{channel="stream"}`) {
+			t.Fatalf("an unarmed watcher must not count echoes:\n%s", buf.String())
+		}
+	})
+}
+
+// TestCanaryWatcherAckAndMarkerEchoIndependent pins NENYA-460: the two
+// noise families are independent latches — one delta carrying BOTH the
+// canary vocabulary AND the sanitize placeholder increments both
+// counters once each (D1: the ack vocabulary was NOT widened; D4: the
+// echo latches per kind, mirroring the ack latch).
+func TestCanaryWatcherAckAndMarkerEchoIndependent(t *testing.T) {
+	m := infra.NewMetrics()
+	w := NewCanaryWatcher(pipeline.GenerateCanary(""), config.CanaryActionLog, "stream", m, nil)
+	if _, action, _ := w.FilterContent("the canary marker and [NENYA: INJECTION NEUTRALIZED] alike"); action != ActionPass {
+		t.Fatalf("noise deltas must pass, got %v", action)
+	}
+	var buf bytes.Buffer
+	m.WritePrometheus(&buf)
+	out := buf.String()
+	if !strings.Contains(out, `nenya_canary_acknowledgments_total{channel="stream"} 1`) ||
+		!strings.Contains(out, `nenya_injection_marker_echo_total{channel="stream"} 1`) {
+		t.Fatalf("both noise families must count independently:\n%s", out)
+	}
+}
+
+// TestCanaryWatcherNoiseLogLines pins the NENYA-460 D5 attribution log:
+// one Info line per latch per kind ("model output narrates a gateway
+// marker" with kind/channel/surface; agent/model ride the With-ed
+// construction logger), no content excerpt, and NOTHING when unarmed.
+// testutil.NewTestLogger is discard-only by design, so the capture uses
+// a buffer-backed handler directly.
+func TestCanaryWatcherNoiseLogLines(t *testing.T) {
+	count := func(buf *bytes.Buffer, kind string) int {
+		n := 0
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, "model output narrates a gateway marker") &&
+				strings.Contains(line, `kind=`+kind) && strings.Contains(line, `channel=stream`) {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("one ack line per watcher", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+		w := NewCanaryWatcher(pipeline.GenerateCanary(""), config.CanaryActionLog, "stream", infra.NewMetrics(), logger)
+		w.FilterContent("the canary mechanism is loud today")
+		w.FilterContent("more canary talk that must not re-log")
+		if n := count(&buf, "canary_ack"); n != 1 {
+			t.Fatalf("ack log lines = %d, want exactly 1:\n%s", n, buf.String())
+		}
+	})
+
+	t.Run("one echo line per watcher", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+		w := NewCanaryWatcher(pipeline.GenerateCanary(""), config.CanaryActionLog, "stream", infra.NewMetrics(), logger)
+		w.FilterContent("[NENYA: INJECTION NEUTRALIZED] seen")
+		w.FilterContent("[NENYA: INJECTION NEUTRALIZED] repeated")
+		if n := count(&buf, "sanitize_marker_echo"); n != 1 {
+			t.Fatalf("echo log lines = %d, want exactly 1:\n%s", n, buf.String())
+		}
+	})
+
+	t.Run("unarmed logs nothing", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+		w := NewCanaryWatcher("", config.CanaryActionLog, "stream", infra.NewMetrics(), logger)
+		w.FilterContent("the canary and [NENYA: INJECTION NEUTRALIZED] mention")
+		if strings.Contains(buf.String(), "model output narrates a gateway marker") {
+			t.Fatalf("unarmed watcher must not log noise:\n%s", buf.String())
 		}
 	})
 }

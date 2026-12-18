@@ -157,10 +157,14 @@ type Metrics struct {
 	// (vocabulary mention without the full token) by egress channel —
 	// the heuristic noise signal for marker-wording tuning (NENYA-453).
 	canaryAcknowledgments sync.Map
-	panics                atomic.Uint64
-	windowApplied         sync.Map
-	interceptions         sync.Map
-	tokensSaved           sync.Map
+	// injectionMarkerEcho counts model outputs reproducing the gateway
+	// injection-sanitization placeholder, by egress channel — the
+	// narration signal feeding the attribution log (NENYA-460).
+	injectionMarkerEcho sync.Map
+	panics              atomic.Uint64
+	windowApplied       sync.Map
+	interceptions       sync.Map
+	tokensSaved         sync.Map
 	// decisions counts System One decision requests by model and provider.
 	decisions sync.Map
 
@@ -802,6 +806,12 @@ func (m *Metrics) writeCanaryAcknowledgments(w io.Writer) {
 		"Model-output acknowledgment cues (canary-vocabulary mention without the full token) while the canary is armed, by egress channel. Heuristic noise signal for marker-wording tuning - informational only, never an action (NENYA-453).", &m.canaryAcknowledgments)
 }
 
+// writeInjectionMarkerEchoes emits the sanitize-marker narration counter.
+func (m *Metrics) writeInjectionMarkerEchoes(w io.Writer) {
+	m.writeCounterMap(w, "nenya_injection_marker_echo_total",
+		"Model outputs reproducing the gateway injection-sanitization placeholder, by egress channel. Narration signal feeding the attribution log - informational only, never an action (NENYA-460).", &m.injectionMarkerEcho)
+}
+
 // writeCanaryCounters emits the canary tripwire counter pair: detections
 // (the sensitivity signal) and acknowledgments (the noise signal).
 func (m *Metrics) writeCanaryCounters(w io.Writer) {
@@ -829,6 +839,19 @@ func (m *Metrics) RecordCanaryAcknowledgment(channel string) {
 		return
 	}
 	e := getOrCreateEntry(&m.canaryAcknowledgments, map[string]string{"channel": channel})
+	e.value.Add(1)
+}
+
+// RecordInjectionMarkerEcho records one model-output reproduction of
+// the gateway injection-sanitization placeholder on the given egress
+// channel. Callers latch per watcher/request; the counter is a
+// narration signal feeding the attribution log — informational only,
+// never an action (NENYA-460). Nil-safe; an empty channel is ignored.
+func (m *Metrics) RecordInjectionMarkerEcho(channel string) {
+	if m == nil || channel == "" {
+		return
+	}
+	e := getOrCreateEntry(&m.injectionMarkerEcho, map[string]string{"channel": channel})
 	e.value.Add(1)
 }
 
@@ -2534,11 +2557,8 @@ func (m *Metrics) writePipelineMetrics(w io.Writer) {
 		"Total System One decision requests by model and provider.", &m.decisions)
 }
 
-func (m *Metrics) WritePrometheus(w io.Writer) {
-	if m == nil {
-		return
-	}
-
+// writeBillingCounters emits the billing and budget-limit counters.
+func (m *Metrics) writeBillingCounters(w io.Writer) {
 	m.writeCounterMap(w, "nenya_billing_spend_cents_total", "Total spend by provider and account in cents. Cumulative since process start; ResetSpend does not rewind this series.", &m.billingSpend)
 	m.writeCounterMap(w, "nenya_billing_exhausted", "Total times billing accounts were marked exhausted.", &m.billingExhausted)
 	m.writeGaugeMap(w, "nenya_billing_utilization_ratio",
@@ -2551,6 +2571,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Total requests rejected due to max_cost_per_request.", &m.billingCostLimitRejected)
 	m.writeCounterMap(w, "nenya_billing_budget_limit_rejected_total",
 		"Total requests rejected due to agent budget_limit_usd.", &m.billingBudgetLimitRejected)
+}
+
+func (m *Metrics) WritePrometheus(w io.Writer) {
+	if m == nil {
+		return
+	}
+
+	m.writeBillingCounters(w)
 	m.writeSessionMetrics(w)
 
 	m.writeBuildMetrics(w)
@@ -2576,6 +2604,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	m.writeInvisibleText(w)
 	m.writePrivacyWaveCounters(w)
 	m.writeCanaryCounters(w)
+	m.writeInjectionMarkerEchoes(w)
 	m.writePipelineMetrics(w)
 	m.writeGuardCounters(w)
 	m.writeCounterMap(w, "nenya_concurrency_rejected_total",

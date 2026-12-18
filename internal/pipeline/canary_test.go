@@ -257,7 +257,7 @@ func TestCanarResultScanArgs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tripped, unscannable, ack, refuse, kind := tc.result.ScanArgs(tc.args)
+			tripped, unscannable, ack, refuse, kind, _ := tc.result.ScanArgs(tc.args)
 			if tripped != tc.wantTripped || unscannable != tc.wantUnscannable || ack != tc.wantAck || refuse != tc.wantRefuse || kind != tc.wantKind {
 				t.Fatalf("got (tripped=%v unscannable=%v ack=%v refuse=%v kind=%q), want (%v %v %v %v %q)",
 					tripped, unscannable, ack, refuse, kind, tc.wantTripped, tc.wantUnscannable, tc.wantAck, tc.wantRefuse, tc.wantKind)
@@ -266,18 +266,84 @@ func TestCanarResultScanArgs(t *testing.T) {
 	}
 	t.Run("unscannable args fail closed in block", func(t *testing.T) {
 		block := CanarResult{Token: canary, Action: config.CanaryActionBlock}
-		tripped, unscannable, ack, refuse, kind := block.ScanArgs(make(chan int))
+		tripped, unscannable, ack, refuse, kind, _ := block.ScanArgs(make(chan int))
 		if !unscannable || !refuse || tripped || ack || kind != "" {
 			t.Fatalf("expected unscannable+refuse, got (%v %v %v %v %q)", tripped, unscannable, ack, refuse, kind)
 		}
 	})
 	t.Run("unscannable args allowed in log", func(t *testing.T) {
 		logMode := CanarResult{Token: canary, Action: config.CanaryActionLog}
-		tripped, unscannable, ack, refuse, kind := logMode.ScanArgs(make(chan int))
+		tripped, unscannable, ack, refuse, kind, _ := logMode.ScanArgs(make(chan int))
 		if tripped || unscannable || ack || refuse || kind != "" {
 			t.Fatalf("expected all false, got (%v %v %v %v %q)", tripped, unscannable, ack, refuse, kind)
 		}
 	})
+}
+
+// TestScanArgsSanitizeMarkerEcho pins the NENYA-460 echo leg of
+// ScanArgs: arguments reproducing the gateway's sanitize placeholder
+// report markerEcho on a clean scan, the leg is suppressed when the
+// canary TRIPS on the same payload (one noise family per verdict), and
+// an unarmed canary reports nothing.
+func TestScanArgsSanitizeMarkerEcho(t *testing.T) {
+	placeholder := "[NENYA: INJECTION NEUTRALIZED]"
+
+	t.Run("echo reported on a clean scan", func(t *testing.T) {
+		r := CanarResult{Token: GenerateCanary(""), Action: config.CanaryActionLog}
+		tripped, unscannable, ack, refuse, _, markerEcho := r.ScanArgs(map[string]any{"q": "note " + placeholder + " end"})
+		if tripped || unscannable || ack || refuse {
+			t.Fatalf("clean echo scan: got (tripped=%v unscannable=%v ack=%v refuse=%v)", tripped, unscannable, ack, refuse)
+		}
+		if !markerEcho {
+			t.Fatal("ScanArgs must report the sanitize-marker echo")
+		}
+	})
+
+	t.Run("echo suppressed when the payload trips", func(t *testing.T) {
+		token := GenerateCanary("")
+		r := CanarResult{Token: token, Action: config.CanaryActionLog}
+		tripped, _, _, _, _, markerEcho := r.ScanArgs(map[string]any{"q": token + " " + placeholder})
+		if !tripped {
+			t.Fatal("the token echo must trip")
+		}
+		if markerEcho {
+			t.Fatal("a tripping payload reports no echo (one noise family per verdict)")
+		}
+	})
+
+	t.Run("unarmed canary reports nothing", func(t *testing.T) {
+		r := CanarResult{}
+		_, _, _, _, _, markerEcho := r.ScanArgs(map[string]any{"q": placeholder})
+		if markerEcho {
+			t.Fatal("an unarmed canary must not report the echo")
+		}
+	})
+}
+
+// TestNarratesSanitizeMarker pins the exported NENYA-460 classifier:
+// case-sensitive substring match on the single-sourced placeholder —
+// exact and embedded matches report true; case-mangled, partial, and
+// near-miss spellings report false.
+func TestNarratesSanitizeMarker(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"exact", "[NENYA: INJECTION NEUTRALIZED]", true},
+		{"embedded in prose", "see [NENYA: INJECTION NEUTRALIZED] for details", true},
+		{"case-mangled", "[nenya: injection neutralized]", false},
+		{"partial", "[NENYA: INJECTION NEUTRAL", false},
+		{"near miss", "[NENYA: INJECTION_NEUTRALIZED]", false},
+		{"clean text", "the refactor is done", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NarratesSanitizeMarker(tc.content); got != tc.want {
+				t.Fatalf("NarratesSanitizeMarker(%q) = %v, want %v", tc.content, got, tc.want)
+			}
+		})
+	}
 }
 
 // TestCanaryClassifyAcknowledgment pins the acknowledgment leg of the
@@ -378,7 +444,7 @@ func TestScanArgsReadOnly(t *testing.T) {
 	}
 	r := CanarResult{Token: "NENYA-REQ-deadbeef", Action: config.CanaryActionBlock}
 
-	tripped, unscannable, _, refuse, _ := r.ScanArgs(before)
+	tripped, unscannable, _, refuse, _, _ := r.ScanArgs(before)
 	if !tripped || unscannable || !refuse {
 		t.Fatalf("tripped=%v unscannable=%v refuse=%v, want true/false/true", tripped, unscannable, refuse)
 	}
@@ -393,7 +459,7 @@ func TestScanArgsReadOnly(t *testing.T) {
 
 	// A clean set of arguments never trips.
 	clean := map[string]interface{}{"path": "/tmp/ok"}
-	if tripped, _, ack, refuse, _ := r.ScanArgs(clean); tripped || refuse || ack {
+	if tripped, _, ack, refuse, _, _ := r.ScanArgs(clean); tripped || refuse || ack {
 		t.Fatalf("clean args tripped: tripped=%v refuse=%v ack=%v", tripped, refuse, ack)
 	}
 }

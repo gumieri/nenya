@@ -82,7 +82,12 @@ base64/hex blobs that decode to imperative text. Matches are neutralized with
 `[NENYA: INJECTION NEUTRALIZED]` by default; `strict` rejects the request with
 `403 error_kind=injection_detected` and leaves the payload pristine for
 forensics. `extra_patterns`/`ignore_patterns` tune the detector per
-deployment; per-agent `enabled`/`strict` overrides are supported.
+deployment; per-agent `enabled`/`strict` overrides are supported. Model
+output that reproduces the sanitize marker verbatim is counted on the
+response side — `nenya_injection_marker_echo_total{channel}` (NENYA-460)
+at the canary scan sites, an informational narration signal with
+per-request attribution logging; it is never an action and never an
+egress-screen input.
 
 *Harness scaffold exemption (NENYA-186).* A `system`/`user` message whose
 whole plain-string content is one or more well-formed harness envelopes
@@ -506,6 +511,9 @@ over-trust is worse than one you understand.
 - **Injection detection is surface-local.** A payload split across adjacent
   content-array parts is not reassembled. The sanitize marker is a spoofable
   literal — detection counters, not the marker, are the source of truth.
+  The marker's echo in model output is separately counted
+  (`nenya_injection_marker_echo_total{channel}`, NENYA-460) — also
+  informational, and equally spoofable.
   ZWNJ/ZWJ (U+200C/U+200D) are exempt from hidden-text detection because they
   are legitimate typography.
   _Closed by the NENYA-147 variant audit:_ before matching, the surface is

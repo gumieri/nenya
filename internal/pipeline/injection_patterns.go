@@ -32,11 +32,29 @@ type patternSource struct {
 	source   string
 }
 
-// sanitizeMarker replaces neutralized injection spans in message content.
+// SanitizeMarker replaces neutralized injection spans in message content
+// (exported for the egress-side narration scan, NENYA-460 — scan sites
+// must never re-type the literal).
 // Accepted limitation: a client can pre-plant this literal to spoof
 // neutralization in downstream logs; the metric counters remain the source
 // of truth for detection activity.
-const sanitizeMarker = "[NENYA: INJECTION NEUTRALIZED]"
+const SanitizeMarker = "[NENYA: INJECTION NEUTRALIZED]"
+
+// sanitizeMarker is the in-package spelling of SanitizeMarker kept for
+// the interceptor rewrite sites (single-sourced; never re-typed).
+const sanitizeMarker = SanitizeMarker
+
+// NarratesSanitizeMarker reports whether content reproduces the
+// gateway's injection-sanitization placeholder verbatim — the
+// case-sensitive informational narration signal counted by
+// nenya_injection_marker_echo_total at the canary scan sites
+// (NENYA-460). Plain substring scan: no regex, no allocation. It is
+// NEVER an action and NEVER an egress-screen input; a client can
+// pre-plant the literal (see SanitizeMarker), so the counter is
+// narration evidence only.
+func NarratesSanitizeMarker(content string) bool {
+	return strings.Contains(content, SanitizeMarker)
+}
 
 // invisibleChars matches invisible formatting characters used to smuggle
 // instructions past human review: zero-width space (U+200B), LRM/RLM

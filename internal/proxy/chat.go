@@ -1735,6 +1735,15 @@ func (p *Proxy) bufferedCanaryScan(gw *gateway.NenyaGateway, w http.ResponseWrit
 	hits := inspectCanaryTexts(responseMap, canary)
 	if hits.ack {
 		gw.Metrics.RecordCanaryAcknowledgment("buffered")
+		gw.Logger.Info("model output narrates a gateway marker",
+			"kind", "canary_ack", "channel", "buffered",
+			"agent", agentName, "model", target.Model, "surface", hits.ackSurface)
+	}
+	if hits.markerEcho {
+		gw.Metrics.RecordInjectionMarkerEcho("buffered")
+		gw.Logger.Info("model output narrates a gateway marker",
+			"kind", "sanitize_marker_echo", "channel", "buffered",
+			"agent", agentName, "model", target.Model, "surface", hits.echoSurface)
 	}
 	// NENYA-458: a reasoning-only echo is a counted detection that
 	// never blocks — metric + log with surface="reasoning", response

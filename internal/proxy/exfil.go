@@ -57,6 +57,16 @@ type canaryScanHits struct {
 	// canary vocabulary without any echo of the token) — the heuristic
 	// noise signal (NENYA-453); the caller records it once per request.
 	ack bool
+	// ackSurface is the first surface name that carried the cue; feeds
+	// the NENYA-460 attribution log ("" when none).
+	ackSurface string
+	// markerEcho reports that a surface reproduced the gateway's
+	// sanitize placeholder verbatim — the NENYA-460 narration signal,
+	// counted regardless of the canary verdict on that surface.
+	markerEcho bool
+	// echoSurface is the first surface name that carried the
+	// placeholder; feeds the same attribution log ("" when none).
+	echoSurface string
 }
 
 // pseudonymRestoreGuardFor builds the TEXT-path egress guard for a request
@@ -98,9 +108,24 @@ func inspectCanaryTexts(responseMap map[string]interface{}, canary pipeline.Cana
 		// first, cue vocabulary only on a miss — ordered inside
 		// pipeline.CanaryClassify, no second matcher run.
 		tripped, kind, ackCue := pipeline.CanaryClassify(canary.Token, text)
+		// NENYA-460: the sanitize-placeholder narration is a separate
+		// case-sensitive Contains over the SAME surface text (no second
+		// canary matcher run), counted regardless of the canary verdict;
+		// armed canary only (D3 — the signal rides the armed watcher;
+		// callers gate on Token != "" and this leg re-checks so a direct
+		// unarmed call stays inert).
+		if canary.Token != "" && pipeline.NarratesSanitizeMarker(text) {
+			hits.markerEcho = true
+			if hits.echoSurface == "" {
+				hits.echoSurface = surface
+			}
+		}
 		if !tripped {
 			if ackCue {
 				hits.ack = true
+				if hits.ackSurface == "" {
+					hits.ackSurface = surface
+				}
 			}
 			return text
 		}

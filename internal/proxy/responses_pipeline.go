@@ -446,18 +446,39 @@ func scanResponsesBufferedCanary(gw *gateway.NenyaGateway, w http.ResponseWriter
 	ack := false
 	matchKind := ""
 	reasoningHit := false
+	markerEcho := false
+	ackSurface := ""
+	echoSurface := ""
 	if isJSON {
 		hits := inspectCanaryTexts(parsed, canary)
 		hit, ack, matchKind = hits.hit, hits.ack, hits.matchKind
 		reasoningHit = hits.reasoningHit
+		markerEcho, ackSurface, echoSurface = hits.markerEcho, hits.ackSurface, hits.echoSurface
 	} else {
 		// ONE classification pass over the body (NENYA-177): the cue
 		// leg is computed only on a miss inside CanaryClassify, so a
 		// tripped body never pays the vocabulary scan.
 		hit, matchKind, ack = pipeline.CanaryClassify(canary.Token, string(body))
+		// NENYA-460: the placeholder narration rides the same body read
+		// (case-sensitive Contains, no second canary matcher run); the
+		// raw non-JSON body is one surface.
+		markerEcho = pipeline.NarratesSanitizeMarker(string(body))
+		if markerEcho {
+			echoSurface = "raw_body"
+		}
+		if ack {
+			ackSurface = "raw_body"
+		}
 	}
 	if ack {
 		gw.Metrics.RecordCanaryAcknowledgment("buffered")
+		logger.Info("model output narrates a gateway marker",
+			"kind", "canary_ack", "channel", "buffered", "surface", ackSurface)
+	}
+	if markerEcho {
+		gw.Metrics.RecordInjectionMarkerEcho("buffered")
+		logger.Info("model output narrates a gateway marker",
+			"kind", "sanitize_marker_echo", "channel", "buffered", "surface", echoSurface)
 	}
 	// NENYA-458: a reasoning-only echo is a counted detection that
 	// never blocks — metric + log with surface="reasoning"; the response

@@ -1006,6 +1006,65 @@ func argsAckLatch(in mcpExecOptions) *sync.Once {
 	return &local
 }
 
+// argsEchoLatch resolves the request-scoped tool-args sanitize-marker
+// echo latch (NENYA-460), mirroring argsAckLatch: the MCP loop seeds
+// ForwardOptions.ArgsEcho once per request. Nil (direct-test
+// constructions) falls back to a per-batch latch.
+func argsEchoLatch(in mcpExecOptions) *sync.Once {
+	if in.ArgsEcho != nil {
+		return in.ArgsEcho
+	}
+	local := sync.Once{}
+	return &local
+}
+
+// toolArgsScanEnv carries the per-call context for the tool-args canary
+// verdict helper (§11 parameter grouping): the host, gateway, per-call
+// logger, request-scoped noise latches, and agent identity.
+type toolArgsScanEnv struct {
+	h         Host
+	gw        *gateway.NenyaGateway
+	logger    *slog.Logger
+	ackOnce   *sync.Once
+	echoOnce  *sync.Once
+	agentName string
+}
+
+// applyVerdict consumes the tool-args canary scan verdict (NENYA-453,
+// NENYA-460): latches the two noise counters — the acknowledgment cue
+// and the sanitize-marker echo, each with its one-per-latch Info
+// attribution line — and, on refuse (block action), writes the
+// egress-blocked result and records the failed call. Returns the trip
+// verdict and whether the call was refused.
+func (e toolArgsScanEnv) applyVerdict(canary pipeline.CanarResult, c mcpToolCall, results []*mcp.CallToolResult, idx int, start time.Time) (tripped, refused bool) {
+	tripped, ack, refuse, markerEcho := e.h.ScanToolArgsCanary(canary, c.Arguments, e.gw.Metrics, e.logger, c.Name)
+	if ack {
+		e.ackOnce.Do(func() {
+			e.gw.Metrics.RecordCanaryAcknowledgment("tool_args")
+			e.logger.Info("model output narrates a gateway marker",
+				"kind", "canary_ack", "channel", "tool_args",
+				"agent", e.agentName, "tool", c.Name, "surface", "arguments")
+		})
+	}
+	if markerEcho {
+		e.echoOnce.Do(func() {
+			e.gw.Metrics.RecordInjectionMarkerEcho("tool_args")
+			e.logger.Info("model output narrates a gateway marker",
+				"kind", "sanitize_marker_echo", "channel", "tool_args",
+				"agent", e.agentName, "tool", c.Name, "surface", "arguments")
+		})
+	}
+	if refuse {
+		results[idx] = &mcp.CallToolResult{
+			Content: []mcp.ContentBlock{{Type: "text", Text: "[blocked by egress policy: canary detected in tool arguments]"}},
+			IsError: true,
+		}
+		e.gw.Metrics.RecordMCPToolCall("unknown", c.Name, e.agentName, time.Since(start), errMCPCanaryBlock)
+		return tripped, true
+	}
+	return tripped, false
+}
+
 // ExecuteMCPCallsWithUnavailable executes MCP tool calls concurrently using the registered MCP servers.
 // When the canary tripwire is armed, call arguments are scanned first:
 // a canary hit means the model reproduced gateway-injected context into
@@ -1033,6 +1092,9 @@ func ExecuteMCPCallsWithUnavailable(h Host, in mcpExecOptions) []*mcp.CallToolRe
 	// records exactly once. The goroutines race for the latch —
 	// sync.Once arbitrates.
 	argsAckOnce := argsAckLatch(in)
+	// NENYA-460: the sanitize-marker echo latches per request via its
+	// own Once (independent from the acknowledgment latch).
+	argsEchoOnce := argsEchoLatch(in)
 
 	for i, call := range calls {
 		wg.Add(1)
@@ -1058,16 +1120,11 @@ func ExecuteMCPCallsWithUnavailable(h Host, in mcpExecOptions) []*mcp.CallToolRe
 			// closed); log action records and allows. The scan runs even
 			// for a non-injected tool (below): the arguments are still an
 			// egress channel worth recording.
-			tripped, ack, refuse := h.ScanToolArgsCanary(canary, c.Arguments, gw.Metrics, ctxLogger, c.Name)
-			if ack {
-				argsAckOnce.Do(func() { gw.Metrics.RecordCanaryAcknowledgment("tool_args") })
-			}
-			if refuse {
-				results[idx] = &mcp.CallToolResult{
-					Content: []mcp.ContentBlock{{Type: "text", Text: "[blocked by egress policy: canary detected in tool arguments]"}},
-					IsError: true,
-				}
-				gw.Metrics.RecordMCPToolCall("unknown", c.Name, agentName, time.Since(start), errMCPCanaryBlock)
+			tripped, refused := toolArgsScanEnv{
+				h: h, gw: gw, logger: ctxLogger,
+				ackOnce: argsAckOnce, echoOnce: argsEchoOnce, agentName: agentName,
+			}.applyVerdict(canary, c, results, idx, start)
+			if refused {
 				return
 			}
 
