@@ -299,14 +299,35 @@ func CanaryMatch(canary, content string) (tripped bool, kind string) {
 // never desync into a fourth literal spelling of it (NENYA-453 review).
 var canaryAckCueHead = strings.ToLower(strings.Trim(config.CanaryEnvelopePrefix, "[] "))
 
-// canaryAckVocabulary reports whether ALREADY-LOWERCASED content
-// mentions the canary vocabulary — the word "canary" or the envelope
-// head word (derived single-sourced from config.CanaryEnvelopePrefix).
-// It performs NO echo check of its own: a surface holding any echo of
-// the token is a detection, and callers must order trip-before-vocabulary
+// canaryAckPatterns match the cue words on word boundaries (NENYA-461):
+// hyphenated and bracketed forms ("canary-token", "[internal-ref]") keep
+// counting while glued identifiers ("canaryWatcher",
+// "nenya_canary_acknowledgments_total", "internal-reference") stop — an
+// underscore or letter glued to the cue is not a mention. Go \b is the
+// ASCII word boundary: a cue glued to a NON-ASCII letter ("canaryø")
+// still counts — accepted extra noise on the informational-only counter,
+// never a detection-leg effect. The head pattern is built from the
+// single-sourced constant; QuoteMeta keeps any non-alphanumeric spelling
+// literal.
+var canaryAckPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\bcanary\b`),
+	regexp.MustCompile(`\b` + regexp.QuoteMeta(canaryAckCueHead) + `\b`),
+}
+
+// canaryAckVocabulary reports whether ALREADY-LOWERCASED content mentions
+// the canary vocabulary — the word "canary" or the envelope head word
+// (derived single-sourced from config.CanaryEnvelopePrefix) — matched on
+// word boundaries per canaryAckPatterns (NENYA-461). It performs NO echo
+// check of its own: a surface holding any echo of the token is a
+// detection, and callers must order trip-before-vocabulary
 // (CanaryClassify owns that ordering).
 func canaryAckVocabulary(lower string) bool {
-	return strings.Contains(lower, "canary") || strings.Contains(lower, canaryAckCueHead)
+	for _, re := range canaryAckPatterns {
+		if re.MatchString(lower) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanaryClassify is the single-pass classification entry point for the

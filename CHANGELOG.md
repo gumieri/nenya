@@ -11,6 +11,10 @@ All notable changes to this project will be documented in this file.
 - **Peak-window dispatch guard (NENYA-467)**: `"off"` skips a provider's targets entirely at dispatch; when every target is peak-skipped the request ends `503` `error_kind=quota_exhausted` with `Retry-After` (ceiling seconds to the earliest window end, window-boundary race falls back to the generic response); skips never charge cooldown or the circuit breaker; new `nenya_peak_routing_total{provider, action}` metric and a `peak_routing`/`now_peak` per-provider entry under `/statsz` `cost_model.peak_windows`
 - **GLM-5.3 cached-input pricing (NENYA-469)**: `CachedInputCostPer1M` 0.26 / 0.03 for `glm-5.3` / `glm-5.3-flash` — cached input previously billed at the miss rate, overstating `/statsz` totals and `nenya_cost_micro_usd_total` ~4.5× at a 97% hit ratio (z.ai rate card, verified 2026-12-17)
 
+### Changed
+
+- **Canary acknowledgment cue precision (NENYA-461)**: the acknowledgment-vocabulary scan behind `nenya_canary_acknowledgments_total` matches the cue words on word boundaries — glued identifiers (`canaryWatcher`, `internal-reference`, metric-label spellings) no longer register as noise, while prose and hyphenated/bracketed mentions still do. Counter discontinuity at deploy is expected (heuristic tuning signal).
+
 ## [0.22.1] - 2026-12-14
 
 ### Added
