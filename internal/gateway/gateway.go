@@ -359,9 +359,15 @@ func newGateway(ctx context.Context, cfg config.Config, secrets *config.SecretsC
 	entropyFilter := createEntropyFilter(cfg, logger)
 	pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker := buildPseudonymState(cfg)
 
-	gw := buildGateway(cfg, secrets, secureClient, reasoningClient, ollamaClient, providers,
-		secretPatterns, blockedPatterns, entropyFilter, mergedCatalog, healthRegistry, logger, sm, clientTokenRef, providerKeyTokens, metrics,
-		pseudonymTable, pseudonymSalt, pseudonymRestoreMap, pseudonymCloaker)
+	gw := buildGateway(gatewayBuildOptions{
+		Config: cfg, Secrets: secrets,
+		SecureClient: secureClient, ReasoningClient: reasoningClient, OllamaClient: ollamaClient,
+		Providers: providers, SecretPatterns: secretPatterns, BlockedPatterns: blockedPatterns,
+		EntropyFilter: entropyFilter, MergedCatalog: mergedCatalog, HealthRegistry: healthRegistry,
+		Logger: logger, SecureMem: sm, ClientTokenRef: clientTokenRef, ProviderKeyTokens: providerKeyTokens,
+		Metrics: metrics, PseudonymTable: pseudonymTable, PseudonymSalt: pseudonymSalt,
+		PseudonymRestoreMap: pseudonymRestoreMap, PseudonymCloaker: pseudonymCloaker,
+	})
 	gw.exchangeReg = exchangeReg
 	gw.exchangeClient = exchangeClient
 	gw.exchangeClientOverride = exchangeClientOverride
@@ -1459,13 +1465,39 @@ func buildPseudonymState(cfg config.Config) (*pseudonym.Table, []byte, map[strin
 	return table, salt, restore, cloaker
 }
 
-func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient *http.Client, reasoningClient *http.Client, ollamaClient *http.Client, providers map[string]*config.Provider, secretPatterns []*regexp.Regexp, blockedPatterns []*regexp.Regexp, entropyFilter *pipeline.EntropyFilter, mergedCatalog *discovery.ModelCatalog, healthRegistry *discovery.HealthRegistry, logger *slog.Logger, sm *security.SecureMem, clientTokenRef security.SecureToken, providerKeyTokens map[string]security.SecureToken, metrics *infra.Metrics, pseudonymTable *pseudonym.Table, pseudonymSalt []byte, pseudonymRestoreMap map[string]string, pseudonymCloaker *pipeline.StemCloaker) *NenyaGateway {
+// gatewayBuildOptions groups the dependencies buildGateway consumes
+// (§11: functions with more than five parameters take an options
+// struct). Fields mirror the previous parameter list in order.
+type gatewayBuildOptions struct {
+	Config              config.Config
+	Secrets             *config.SecretsConfig
+	SecureClient        *http.Client
+	ReasoningClient     *http.Client
+	OllamaClient        *http.Client
+	Providers           map[string]*config.Provider
+	SecretPatterns      []*regexp.Regexp
+	BlockedPatterns     []*regexp.Regexp
+	EntropyFilter       *pipeline.EntropyFilter
+	MergedCatalog       *discovery.ModelCatalog
+	HealthRegistry      *discovery.HealthRegistry
+	Logger              *slog.Logger
+	SecureMem           *security.SecureMem
+	ClientTokenRef      security.SecureToken
+	ProviderKeyTokens   map[string]security.SecureToken
+	Metrics             *infra.Metrics
+	PseudonymTable      *pseudonym.Table
+	PseudonymSalt       []byte
+	PseudonymRestoreMap map[string]string
+	PseudonymCloaker    *pipeline.StemCloaker
+}
+
+func buildGateway(o gatewayBuildOptions) *NenyaGateway {
 	var rpm, tpm int
-	if cfg.Governance.RatelimitMaxRPM != nil {
-		rpm = *cfg.Governance.RatelimitMaxRPM
+	if o.Config.Governance.RatelimitMaxRPM != nil {
+		rpm = *o.Config.Governance.RatelimitMaxRPM
 	}
-	if cfg.Governance.RatelimitMaxTPM != nil {
-		tpm = *cfg.Governance.RatelimitMaxTPM
+	if o.Config.Governance.RatelimitMaxTPM != nil {
+		tpm = *o.Config.Governance.RatelimitMaxTPM
 	}
 
 	// NENYA-183: build the MCP clients and record the servers that cannot be
@@ -1473,7 +1505,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	// {secret:...} header reference that does not resolve — NENYA-372), so a
 	// request selecting one fails closed instead of silently dropping the
 	// server's tools.
-	mcpClients, unavailableReasons := buildMCPClients(cfg, secrets, logger)
+	mcpClients, unavailableReasons := buildMCPClients(o.Config, o.Secrets, o.Logger)
 	mcpUnavailable := make(map[string]mcpUnavailableEntry, len(unavailableReasons))
 	for name, reason := range unavailableReasons {
 		// A build-time refusal is an operator misconfiguration: it lasts
@@ -1482,58 +1514,58 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 	}
 
 	gw := &NenyaGateway{
-		Config:              cfg,
-		Client:              secureClient,
-		ReasoningClient:     reasoningClient,
-		OllamaClient:        ollamaClient,
-		Secrets:             secrets,
-		Providers:           providers,
+		Config:              o.Config,
+		Client:              o.SecureClient,
+		ReasoningClient:     o.ReasoningClient,
+		OllamaClient:        o.OllamaClient,
+		Secrets:             o.Secrets,
+		Providers:           o.Providers,
 		RateLimiter:         infra.NewRateLimiter(rpm, tpm),
 		ConcurrencyLimiter:  infra.NewConcurrencyLimiter(),
 		KeyUsage:            auth.NewKeyUsageTracker(nil),
-		SecretPatterns:      secretPatterns,
-		BlockedPatterns:     blockedPatterns,
-		EntropyFilter:       entropyFilter,
-		PseudonymTable:      pseudonymTable,
-		PseudonymSalt:       pseudonymSalt,
-		PseudonymRestoreMap: pseudonymRestoreMap,
-		StemCloaker:         pseudonymCloaker,
+		SecretPatterns:      o.SecretPatterns,
+		BlockedPatterns:     o.BlockedPatterns,
+		EntropyFilter:       o.EntropyFilter,
+		PseudonymTable:      o.PseudonymTable,
+		PseudonymSalt:       o.PseudonymSalt,
+		PseudonymRestoreMap: o.PseudonymRestoreMap,
+		StemCloaker:         o.PseudonymCloaker,
 		Stats:               infra.NewUsageTracker(),
 		Metrics:             nil,
-		Logger:              logger,
+		Logger:              o.Logger,
 		AgentState:          nil,
 		ThoughtSigCache:     infra.NewThoughtSignatureCache(1000, 30*time.Minute),
-		WindowSummaries:     pipeline.NewSummaryCache(windowSummaryCacheSize(cfg)),
-		WindowHeads:         pipeline.NewWindowHeadCache(windowSummaryCacheSize(cfg)),
+		WindowSummaries:     pipeline.NewSummaryCache(windowSummaryCacheSize(o.Config)),
+		WindowHeads:         pipeline.NewWindowHeadCache(windowSummaryCacheSize(o.Config)),
 		TfidfSelections:     pipeline.NewTfidfSelectionCache(pipeline.DefaultTfidfSelectionCacheSize),
-		ResponseCache:       newResponseCache(cfg, logger, metrics, ollamaClient),
+		ResponseCache:       newResponseCache(o.Config, o.Logger, o.Metrics, o.OllamaClient),
 		Embedder:            nil,
 		MCPClients:          mcpClients,
 		MCPToolIndex:        mcp.NewToolRegistry(),
 		ToolSelectionMemo:   infra.NewToolSelectionMemo(nil),
 		mcpUnavailable:      mcpUnavailable,
-		ModelCatalog:        mergedCatalog,
-		HealthRegistry:      healthRegistry,
+		ModelCatalog:        o.MergedCatalog,
+		HealthRegistry:      o.HealthRegistry,
 		LatencyTracker:      infra.NewLatencyTracker(),
 		CacheState:          infra.NewCacheStateTracker(),
 		CostTracker:         infra.NewCostTracker(),
-		Calibration:         newCalibrationTracker(&cfg),
-		BillingTracker:      billing.NewBillingTracker(logger, metrics),
-		QuotaFetcher:        billing.NewQuotaFetcher(logger, secureClient),
-		SecureMem:           sm,
-		ClientTokenRef:      clientTokenRef,
-		ProviderKeyTokens:   providerKeyTokens,
+		Calibration:         newCalibrationTracker(&o.Config),
+		BillingTracker:      billing.NewBillingTracker(o.Logger, o.Metrics),
+		QuotaFetcher:        billing.NewQuotaFetcher(o.Logger, o.SecureClient),
+		SecureMem:           o.SecureMem,
+		ClientTokenRef:      o.ClientTokenRef,
+		ProviderKeyTokens:   o.ProviderKeyTokens,
 	}
-	gw.AgentState = routing.NewAgentStateWithConfig(logger, metrics, &cfg.Governance, cfg.Agents)
+	gw.AgentState = routing.NewAgentStateWithConfig(o.Logger, o.Metrics, &o.Config.Governance, o.Config.Agents)
 	gw.SessionRouter = gw.AgentState.SessionRouter
 	gw.AccountManager = auth.NewAccountManager(nil)
-	for name, pcfg := range cfg.Providers {
+	for name, pcfg := range o.Config.Providers {
 		accounts := auth.ToProviderAccounts(&pcfg)
 		if len(accounts) > 0 {
 			pool := auth.NewAccountPool(name, accounts)
 			gw.AccountManager.RegisterPool(name, pool)
 		}
-		if p, ok := providers[name]; ok {
+		if p, ok := o.Providers[name]; ok {
 			// Per-dimension resolution: an explicit provider value wins
 			// (0 disables the dimension for this provider); nil inherits
 			// the governance global (rpm/tpm resolved above).
@@ -1549,7 +1581,7 @@ func buildGateway(cfg config.Config, secrets *config.SecretsConfig, secureClient
 				MaxRPM: providerRPM,
 				MaxTPM: providerTPM,
 			})
-			logger.Debug("applied per-provider rate limits",
+			o.Logger.Debug("applied per-provider rate limits",
 				"provider", name,
 				"host", infra.ExtractHost(p.BaseURL),
 				"rpm", providerRPM,
@@ -2167,8 +2199,9 @@ func (g *NenyaGateway) Close() {
 		_ = client.Close()
 		g.Logger.Debug("MCP client closed", "server", name)
 	}
-	// Exchanged credentials (issue d2e00e40): stop the refresh timers with
-	// the process — reload carries the registry, only Close kills it.
+	// Exchanged credentials (issue d2e00e40): stop THIS gateway
+	// generation's refresh timers — each generation owns a fresh
+	// registry; only its own Close/stopAll kills it.
 	g.exchangeReg.stopAll()
 	if g.SecureMem != nil {
 		g.SecureMem.Destroy()
