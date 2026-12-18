@@ -327,6 +327,39 @@ func TestCanaryClassifyAcknowledgment(t *testing.T) {
 	})
 }
 
+// TestCanaryAckVocabularyWordBoundary pins the NENYA-461 word-boundary
+// precision of the acknowledgment cue: canaryAckVocabulary consumes
+// ALREADY-LOWERCASED text and matches the cue words on word boundaries,
+// so hyphenated and bracketed forms ("canary-token", "[internal-ref]")
+// keep counting while glued identifiers ("canaryWatcher",
+// "nenya_canary_acknowledgments_total", "internal-reference",
+// "internal_ref") stop counting. The case-insensitivity leg (mixed case
+// reaching the cue) is pinned end-to-end by
+// TestCanaryClassifyAcknowledgment, which lowercases before the scan.
+func TestCanaryAckVocabularyWordBoundary(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		wantAck bool
+	}{
+		{"bare cue word", "canary", true},
+		{"cue word in prose", "the canary marker is a trap", true},
+		{"hyphenated compound keeps counting", "canary-token emitted", true},
+		{"bracketed envelope head keeps counting", "[internal-ref] mentioned", true},
+		{"glued identifier suffix", "canarywatcher fired", false},
+		{"metric label with underscores", "nenya_canary_acknowledgments_total rose", false},
+		{"envelope head glued into a word", "internal-reference manual", false},
+		{"envelope head with underscore", "internal_ref field", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canaryAckVocabulary(tc.content); got != tc.wantAck {
+				t.Fatalf("canaryAckVocabulary(%q) = %v, want %v", tc.content, got, tc.wantAck)
+			}
+		})
+	}
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // TestScanArgsReadOnly pins the NENYA-164 invariant: the canary tool-args
