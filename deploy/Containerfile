@@ -18,7 +18,7 @@ ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILDTIME=unknown
 RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH:-amd64}" go build \
-  -ldflags="-s -w -X nenya/internal/version.Version=${VERSION} -X nenya/internal/version.Commit=${COMMIT} -X nenya/internal/version.BuildTime=${BUILDTIME}" \
+  -ldflags="-s -w -X github.com/nenya/internal/version.Version=${VERSION} -X github.com/nenya/internal/version.Commit=${COMMIT} -X github.com/nenya/internal/version.BuildTime=${BUILDTIME}" \
   -o nenya ./cmd/nenya
 
 FROM scratch

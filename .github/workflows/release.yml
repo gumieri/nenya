@@ -102,8 +102,47 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify the container images report the release version
+        # Pin-first guard (NENYA-450): the Containerfile's -ldflags -X
+        # prefix once drifted from the module path, so every image shipped
+        # with a binary reporting dev/unknown while NENYA-227 had already
+        # fixed .goreleaser.yml. Fail the release when a pushed per-arch
+        # image does not report the tag, the pushed commit, or the build
+        # timestamp (both arches share build-args and the same
+        # Containerfile RUN; arm64 runs under the QEMU set up above).
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          # Env indirection instead of template expansion: a tag name is
+          # attacker-influenced text and must never be interpolated into
+          # the run script itself (zizmor template-injection audit).
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          BUILD_TIME: ${{ github.event.created_at }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            REPORTED_JSON=$(docker run --rm --platform "linux/${arch}" "${IMAGE}:${VERSION}-${arch}" version --json)
+            REPORTED=$(jq -r '.version' <<<"$REPORTED_JSON")
+            COMMITTED=$(jq -r '.commit' <<<"$REPORTED_JSON")
+            STAMPED_AT=$(jq -r '.build_time' <<<"$REPORTED_JSON")
+            if [ "$REPORTED" != "$VERSION" ]; then
+              echo "${arch} container binary reports version '${REPORTED}', want '${VERSION}'" >&2
+              exit 1
+            fi
+            if [ "$COMMITTED" != "$COMMIT" ]; then
+              echo "${arch} container binary reports commit '${COMMITTED}', want '${COMMIT}'" >&2
+              exit 1
+            fi
+            if [ "$STAMPED_AT" != "$BUILD_TIME" ]; then
+              echo "${arch} container binary reports build_time '${STAMPED_AT}', want '${BUILD_TIME}'" >&2
+              exit 1
+            fi
+            echo "container image ${arch} version verified: ${REPORTED} @ ${COMMITTED} @ ${STAMPED_AT}"
+          done
+
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.4
+
       - name: Delete any pre-existing release for this tag
         # Keeps re-runs and re-tagged releases idempotent: goreleaser's scm
         # publisher fails with "already_exists" when the tag's release still
@@ -137,10 +176,9 @@ jobs:
           # Env indirection instead of template expansion (zizmor
           # template-injection audit): see the delete-release step.
           VERSION: ${{ github.ref_name }}
+          IMAGE: ghcr.io/${{ github.repository }}
         run: |
-          set -e
-          IMAGE="ghcr.io/${{ github.repository }}"
-
+          set -euo pipefail
           for arch in amd64 arm64; do
             echo "Generating SBOM for $arch"
             docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
