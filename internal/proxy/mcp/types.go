@@ -165,6 +165,11 @@ type ForwardOptions struct {
 	// latch. Nil (direct-test constructions) falls back to a per-call
 	// latch at the scan sites.
 	ArgsAck *sync.Once
+	// ArgsEcho latches the tool-args sanitize-marker echo counter per
+	// REQUEST (NENYA-460) — an independent latch from ArgsAck so one
+	// request can count both noise families. Seeded and threaded
+	// exactly like ArgsAck.
+	ArgsEcho *sync.Once
 
 	// IdentityMarkers (aff26600): the session-identity strings disclosed
 	// in prompt content, cataloged once per request; the response-path
@@ -571,6 +576,10 @@ type MCPExecOptions struct {
 	// 7): the MCP loop threads it from ForwardOptions.ArgsAck. Nil falls
 	// back to a per-batch latch (direct-test constructions).
 	ArgsAck *sync.Once
+	// ArgsEcho is the request-scoped sanitize-marker echo latch
+	// (NENYA-460): threaded from ForwardOptions.ArgsEcho. Nil falls
+	// back to a per-batch latch (direct-test constructions).
+	ArgsEcho *sync.Once
 }
 
 // MCPGuardDispatch groups the identity and payload of a non-registry

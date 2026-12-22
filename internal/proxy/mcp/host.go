@@ -63,7 +63,7 @@ type Host interface {
 	// ResolveTransformer picks the response transformer for a target.
 	ResolveTransformer(gw *gateway.NenyaGateway, target routing.UpstreamTarget, sourceFormat string, sigCache infra.ThoughtSignatureKV) stream.ResponseTransformer
 	// ScanToolArgsCanary applies the canary tripwire to outbound tool arguments.
-	ScanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse bool)
+	ScanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse, markerEcho bool)
 	// ScopedThoughtSigCache returns the caller-namespaced signature view.
 	ScopedThoughtSigCache(gw *gateway.NenyaGateway, apiKey *config.ApiKey) infra.ThoughtSignatureKV
 	// SpotlightSettingsFor resolves the spotlight settings for an agent.

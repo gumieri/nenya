@@ -158,7 +158,7 @@ func (a proxyHost) ResolveTransformer(gw *gateway.NenyaGateway, target routing.U
 	return a.p.resolveTransformer(gw, target, sourceFormat, sigCache)
 }
 
-func (a proxyHost) ScanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse bool) {
+func (a proxyHost) ScanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse, markerEcho bool) {
 	return scanToolArgsCanary(canary, args, metrics, logger, tool)
 }
 

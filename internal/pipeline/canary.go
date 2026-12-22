@@ -204,37 +204,43 @@ func InjectCanary(cfg *config.CanaryConfig, logger *slog.Logger, payload map[str
 // acknowledgment cue (the heuristic noise signal — vocabulary mention
 // without any echo of the token; classified from the SAME serialized
 // snapshot), the match kind for the detection log ("exact"|"normalized",
-// empty on no detection — NENYA-454), and whether the call must be
+// empty on no detection — NENYA-454), whether the call must be
 // refused (block action only; unscannable arguments fail closed in
-// block mode).
+// block mode), and whether the arguments narrate the gateway's
+// sanitize placeholder (markerEcho — the NENYA-460 narration signal,
+// reported only when the scan does not trip).
 //
 // Read-only invariant (NENYA-164): the scan marshals the arguments to a
 // private buffer and never mutates them — a canary hit refuses the CALL,
 // it never rewrites the argument stream. There is no partial-JSON
 // re-emission path to get wrong because no rewrite exists.
-func (r CanarResult) ScanArgs(args interface{}) (tripped, unscannable, acknowledged, refuse bool, matchKind string) {
+func (r CanarResult) ScanArgs(args interface{}) (tripped, unscannable, acknowledged, refuse bool, matchKind string, markerEcho bool) {
 	if r.Token == "" {
-		return false, false, false, false, ""
+		return false, false, false, false, "", false
 	}
 	encoded, err := json.Marshal(args)
 	if err != nil {
 		if r.Action == config.CanaryActionBlock {
 			// Unscannable arguments fail closed in block mode.
-			return false, true, false, true, ""
+			return false, true, false, true, "", false
 		}
-		return false, false, false, false, ""
+		return false, false, false, false, "", false
 	}
 	// ONE classification pass over the SAME serialized snapshot serves
 	// both verdicts — trip first, then the cue vocabulary, ordered
 	// inside CanaryClassify (no second matcher run, NENYA-177).
 	tripped, matchKind, ackCue := CanaryClassify(r.Token, string(encoded))
 	if tripped {
-		return true, false, false, r.Action == config.CanaryActionBlock, matchKind
+		return true, false, false, r.Action == config.CanaryActionBlock, matchKind, false
 	}
+	// NENYA-460: the sanitize-placeholder narration is a separate
+	// case-sensitive Contains over the SAME serialized snapshot (no
+	// re-marshal, no second canary matcher run).
+	markerEcho = NarratesSanitizeMarker(string(encoded))
 	if ackCue {
-		return false, false, true, false, ""
+		return false, false, true, false, "", markerEcho
 	}
-	return false, false, false, false, ""
+	return false, false, false, false, "", markerEcho
 }
 
 // CanaryTripped reports whether the canary token appears in content —
@@ -299,14 +305,35 @@ func CanaryMatch(canary, content string) (tripped bool, kind string) {
 // never desync into a fourth literal spelling of it (NENYA-453 review).
 var canaryAckCueHead = strings.ToLower(strings.Trim(config.CanaryEnvelopePrefix, "[] "))
 
-// canaryAckVocabulary reports whether ALREADY-LOWERCASED content
-// mentions the canary vocabulary — the word "canary" or the envelope
-// head word (derived single-sourced from config.CanaryEnvelopePrefix).
-// It performs NO echo check of its own: a surface holding any echo of
-// the token is a detection, and callers must order trip-before-vocabulary
+// canaryAckPatterns match the cue words on word boundaries (NENYA-461):
+// hyphenated and bracketed forms ("canary-token", "[internal-ref]") keep
+// counting while glued identifiers ("canaryWatcher",
+// "nenya_canary_acknowledgments_total", "internal-reference") stop — an
+// underscore or letter glued to the cue is not a mention. Go \b is the
+// ASCII word boundary: a cue glued to a NON-ASCII letter ("canaryø")
+// still counts — accepted extra noise on the informational-only counter,
+// never a detection-leg effect. The head pattern is built from the
+// single-sourced constant; QuoteMeta keeps any non-alphanumeric spelling
+// literal.
+var canaryAckPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\bcanary\b`),
+	regexp.MustCompile(`\b` + regexp.QuoteMeta(canaryAckCueHead) + `\b`),
+}
+
+// canaryAckVocabulary reports whether ALREADY-LOWERCASED content mentions
+// the canary vocabulary — the word "canary" or the envelope head word
+// (derived single-sourced from config.CanaryEnvelopePrefix) — matched on
+// word boundaries per canaryAckPatterns (NENYA-461). It performs NO echo
+// check of its own: a surface holding any echo of the token is a
+// detection, and callers must order trip-before-vocabulary
 // (CanaryClassify owns that ordering).
 func canaryAckVocabulary(lower string) bool {
-	return strings.Contains(lower, "canary") || strings.Contains(lower, canaryAckCueHead)
+	for _, re := range canaryAckPatterns {
+		if re.MatchString(lower) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanaryClassify is the single-pass classification entry point for the

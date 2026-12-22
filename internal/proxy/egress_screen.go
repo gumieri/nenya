@@ -27,11 +27,14 @@ func egressScreenFor(gw *gateway.NenyaGateway) *egressScreenRuntime {
 // arguments before dispatch. Returns whether the canary tripped (an
 // egress-screen trigger), whether the arguments carried an
 // acknowledgment cue (the heuristic noise signal — the CALLER records
-// it under its per-request latch), and whether the call must be
-// refused; unscannable arguments are reported for observability
-// only (they refuse under block mode, and cannot be adjudicated).
-func scanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse bool) {
-	tripped, unscannable, ack, refuse, matchKind := canary.ScanArgs(args)
+// it under its per-request latch), whether the call must be
+// refused, and whether the arguments narrate the gateway's sanitize
+// placeholder (markerEcho — the NENYA-460 narration signal; the caller
+// records it under its own per-request latch); unscannable arguments
+// are reported for observability only (they refuse under block mode,
+// and cannot be adjudicated).
+func scanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse, markerEcho bool) {
+	tripped, unscannable, ack, refuse, matchKind, markerEcho := canary.ScanArgs(args)
 	if tripped {
 		metrics.RecordExfilEvent("tool_args")
 		logger.Warn("canary detected in MCP tool arguments",
@@ -42,5 +45,5 @@ func scanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metric
 		logger.Warn("MCP tool arguments unscannable; skipped by canary scan",
 			"tool", tool)
 	}
-	return tripped, ack, refuse
+	return tripped, ack, refuse, markerEcho
 }

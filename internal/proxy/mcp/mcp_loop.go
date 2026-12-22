@@ -585,6 +585,10 @@ func ForwardToUpstreamWithMCP(h Host, gw *gateway.NenyaGateway,
 	// the same Once.
 	var argsAck sync.Once
 	opts.ArgsAck = &argsAck
+	// NENYA-460: the sanitize-marker echo latches per request too — an
+	// independent Once so both noise families can count in one request.
+	var argsEcho sync.Once
+	opts.ArgsEcho = &argsEcho
 
 	// NENYA-370: stream-through eligibility is request-scoped — the agent
 	// opt-in, an OpenAI-family client format, no canary marker (the tripwire
@@ -799,10 +803,27 @@ func scanNonMCPArgsCanary(h Host, in mcpIterInput, calls []mcpToolCall) bool {
 		// goroutines via the sites' own latching).
 		latch = &sync.Once{}
 	}
+	echoLatch := in.Opts.ArgsEcho
+	if echoLatch == nil {
+		echoLatch = &sync.Once{}
+	}
 	for _, c := range calls {
-		_, ack, refuse := h.ScanToolArgsCanary(in.Opts.Canary, c.Arguments, in.GW.Metrics, logger, c.Name)
+		_, ack, refuse, markerEcho := h.ScanToolArgsCanary(in.Opts.Canary, c.Arguments, in.GW.Metrics, logger, c.Name)
 		if ack {
-			latch.Do(func() { in.GW.Metrics.RecordCanaryAcknowledgment("tool_args") })
+			latch.Do(func() {
+				in.GW.Metrics.RecordCanaryAcknowledgment("tool_args")
+				logger.Info("model output narrates a gateway marker",
+					"kind", "canary_ack", "channel", "tool_args",
+					"agent", in.Opts.AgentName, "tool", c.Name, "surface", "arguments")
+			})
+		}
+		if markerEcho {
+			echoLatch.Do(func() {
+				in.GW.Metrics.RecordInjectionMarkerEcho("tool_args")
+				logger.Info("model output narrates a gateway marker",
+					"kind", "sanitize_marker_echo", "channel", "tool_args",
+					"agent", in.Opts.AgentName, "tool", c.Name, "surface", "arguments")
+			})
 		}
 		if refuse {
 			in.GW.Logger.Warn("MCP loop: client tool call blocked by canary tripwire",
@@ -990,6 +1011,7 @@ func ExecuteAndAppendMCPResults(h Host, in mcpIterInput, working map[string]any,
 		APIKey:      in.Opts.APIKey,
 		Unavailable: UnavailableMCPToolCalls(mcpCalls, InjectedToolNameSet(in.Opts.InjectedMCPTools)),
 		ArgsAck:     in.Opts.ArgsAck,
+		ArgsEcho:    in.Opts.ArgsEcho,
 	})
 	mcpAssistantMsg := map[string]any{
 		"role":       "assistant",

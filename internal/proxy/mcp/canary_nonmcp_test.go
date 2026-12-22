@@ -36,9 +36,9 @@ type argsHost struct {
 	blocks    int
 }
 
-func (h *argsHost) ScanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse bool) {
+func (h *argsHost) ScanToolArgsCanary(canary pipeline.CanarResult, args map[string]any, metrics *infra.Metrics, logger *slog.Logger, tool string) (tripped, ack, refuse, markerEcho bool) {
 	h.scanCalls++
-	return h.tripped, h.ack, h.tripped
+	return h.tripped, h.ack, h.tripped, false
 }
 
 func (h *argsHost) WriteExfilDetectedSSE(gw *gateway.NenyaGateway, w http.ResponseWriter) {

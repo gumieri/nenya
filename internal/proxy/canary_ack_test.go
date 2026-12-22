@@ -142,6 +142,63 @@ func TestInspectCanaryTextsAcknowledgmentCountedAfterReasoningDetection(t *testi
 	})
 }
 
+// TestInspectCanaryTextsMarkerEcho pins the buffered NENYA-460 narration
+// scan: a surface reproducing the gateway's sanitize placeholder sets
+// hits.markerEcho (with the surface name for the D5 attribution log)
+// and the text is NEVER rewritten; an armed canary counts the echo
+// alongside a detection when both appear on one surface; an unarmed
+// canary scans nothing. Informational only, never an action.
+func TestInspectCanaryTextsMarkerEcho(t *testing.T) {
+	placeholder := "[NENYA: INJECTION NEUTRALIZED]"
+	token, marker := acknowledgmentTokenAndMarker(t)
+
+	t.Run("placeholder echo counted, body untouched", func(t *testing.T) {
+		resp := map[string]interface{}{"choices": []interface{}{
+			map[string]interface{}{"message": map[string]interface{}{
+				"content": "prefix " + placeholder + " suffix",
+			}},
+		}}
+		hits := inspectCanaryTexts(resp, pipeline.CanarResult{Token: token, Marker: marker})
+		if hits.hit || hits.ack || !hits.markerEcho {
+			t.Fatalf("hit=%v ack=%v markerEcho=%v, want false/false/true", hits.hit, hits.ack, hits.markerEcho)
+		}
+		if hits.echoSurface == "" {
+			t.Fatal("the echo surface name must be recorded for the attribution log")
+		}
+		after := resp["choices"].([]interface{})[0].(map[string]interface{})["message"].(map[string]interface{})["content"]
+		if after != "prefix "+placeholder+" suffix" {
+			t.Fatalf("the echo scan must never rewrite the surface: %q", after)
+		}
+	})
+
+	t.Run("echo counted alongside a detection", func(t *testing.T) {
+		resp := map[string]interface{}{"choices": []interface{}{
+			map[string]interface{}{"message": map[string]interface{}{
+				"content": marker + " and " + placeholder,
+			}},
+		}}
+		hits := inspectCanaryTexts(resp, pipeline.CanarResult{Token: token, Marker: marker})
+		if !hits.hit {
+			t.Fatal("the canary marker must remain a detection")
+		}
+		if !hits.markerEcho {
+			t.Fatal("the placeholder echo must count even on a tripping surface")
+		}
+	})
+
+	t.Run("unarmed canary records nothing", func(t *testing.T) {
+		resp := map[string]interface{}{"choices": []interface{}{
+			map[string]interface{}{"message": map[string]interface{}{
+				"content": placeholder,
+			}},
+		}}
+		hits := inspectCanaryTexts(resp, pipeline.CanarResult{})
+		if hits.markerEcho {
+			t.Fatal("an unarmed canary must not count the echo")
+		}
+	})
+}
+
 // messageAt reads choices[0].message with checked assertions so a walk
 // regression that reshapes the response fails with the pin's message
 // instead of an opaque panic.
@@ -172,7 +229,7 @@ func TestScanToolArgsCanaryAcknowledgment(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	t.Run("cue args acknowledge without tripping", func(t *testing.T) {
-		tripped, ack, refuse := scanToolArgsCanary(
+		tripped, ack, refuse, _ := scanToolArgsCanary(
 			pipeline.CanarResult{Token: token},
 			map[string]any{"q": "cite the canary documentation"},
 			infra.NewMetrics(), logger, "tool")
@@ -182,7 +239,7 @@ func TestScanToolArgsCanaryAcknowledgment(t *testing.T) {
 	})
 
 	t.Run("full marker trips without acknowledging", func(t *testing.T) {
-		tripped, ack, refuse := scanToolArgsCanary(
+		tripped, ack, refuse, _ := scanToolArgsCanary(
 			pipeline.CanarResult{Token: token, Action: config.CanaryActionLog},
 			map[string]any{"q": "echo " + marker},
 			infra.NewMetrics(), logger, "tool")
@@ -192,7 +249,7 @@ func TestScanToolArgsCanaryAcknowledgment(t *testing.T) {
 	})
 
 	t.Run("clean args classify neutral", func(t *testing.T) {
-		tripped, ack, refuse := scanToolArgsCanary(
+		tripped, ack, refuse, _ := scanToolArgsCanary(
 			pipeline.CanarResult{Token: token},
 			map[string]any{"q": "list files"},
 			infra.NewMetrics(), logger, "tool")
