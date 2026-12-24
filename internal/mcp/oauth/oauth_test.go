@@ -265,7 +265,8 @@ func TestSealedTokenStoreRoundTrip(t *testing.T) {
 // TestFetchServerMetadataCandidates pins the discovery fetch: the
 // path-inserted candidate is tried FIRST, non-200 responses fall
 // through, the OIDC fallback never runs once a candidate matched, and
-// a nil client means http.DefaultClient.
+// a nil client is refused (the caller owns explicit timeouts;
+// NENYA-475).
 // TestSealedTokenStoreInternedByPath pins the path interning (review
 // round 2, finding 1): every generation and every armed server sharing
 // one token_store_path shares ONE instance, so its Save/Load mutex

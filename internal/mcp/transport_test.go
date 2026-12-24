@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nenya/internal/netutil"
 	"github.com/nenya/internal/testutil"
 )
 
@@ -964,9 +965,9 @@ func TestHTTPTransport_Connect_RefusesRedirectChainCap(t *testing.T) {
 	if err := transport.Connect(t.Context()); err == nil {
 		t.Fatal("expected the redirect chain to be refused")
 	}
-	// Each attempt may follow at most maxMCPRedirects hops; allow one extra
-	// request for the hop that trips the cap.
-	if got := hits.Load(); got > maxMCPRedirects+1 {
-		t.Fatalf("redirect chain followed %d times; the policy caps the hops at %d", got, maxMCPRedirects)
+	// Each attempt may follow at most netutil.DefaultMaxRedirects hops;
+	// allow one extra request for the hop that trips the cap.
+	if got := hits.Load(); got > netutil.DefaultMaxRedirects+1 {
+		t.Fatalf("redirect chain followed %d times; the policy caps the hops at %d", got, netutil.DefaultMaxRedirects)
 	}
 }

@@ -2706,6 +2706,10 @@ func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL 
 	if err != nil {
 		return nil, fmt.Errorf("token store: %w", err)
 	}
+	oauthHTTP, perr := oauth.NewPolicyClient(serverURL, &http.Client{Timeout: 15 * time.Second}, logger)
+	if perr != nil {
+		return nil, fmt.Errorf("oauth origin policy client: %w", perr)
+	}
 	return oauth.NewSession(oauth.SessionConfig{
 		ServerURL:      serverURL,
 		ClientID:       o.ClientID,
@@ -2713,7 +2717,7 @@ func buildMCPOAuthSession(cfg config.Config, o config.MCPOAuthConfig, serverURL 
 		Scopes:         o.Scopes,
 		RedirectURI:    o.RedirectURI,
 		Store:          store,
-		HTTPClient:     &http.Client{Timeout: 15 * time.Second},
+		HTTPClient:     oauthHTTP,
 		Logger:         logger,
 		OnAuthorizeURL: nil, // the session logs the authorize URL at WARN
 	})

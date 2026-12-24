@@ -77,17 +77,19 @@ const metadataFetchTimeout = 10 * time.Second
 // FetchServerMetadata probes the candidate well-known URLs in order and
 // returns the first valid metadata document. Non-200 and undecodable
 // responses fall through to the next candidate; the LAST error is
-// returned when every candidate fails. A nil client means
-// http.DefaultClient (NewSession refuses a nil client, so this is only a
-// library-level tolerance). Transient transport failures retry the whole
-// candidate pass once on ANY failure (transport errors, non-200s,
+// returned when every candidate fails. A nil client is refused — the
+// caller owns explicit timeouts (AGENTS §4), matching
+// FetchResourceMetadata and tokenPOST; production builds its client
+// through NewPolicyClient (NENYA-475). Transient transport failures
+// retry the whole candidate pass once on ANY failure (transport errors,
+// non-200s,
 // undecodable bodies — the classification split is a part-2 refinement;
 // AGENTS §8 puts this fetch class under transient retry, and the local
 // bounded pass-retry satisfies it — a util.DoWithRetry refactor here is a
 // deferred cleanup, NOT something the util import already did).
 func FetchServerMetadata(ctx context.Context, client *http.Client, serverURL string) (*ServerMetadata, error) {
 	if client == nil {
-		client = http.DefaultClient
+		return nil, fmt.Errorf("discovery requires an HTTP client with explicit timeouts")
 	}
 	urls, err := WellKnownURLs(serverURL)
 	if err != nil {

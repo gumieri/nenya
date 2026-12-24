@@ -216,46 +216,24 @@ func NewHTTPTransport(cfg TransportConfig) *HTTPTransport {
 	return t
 }
 
-// maxMCPRedirects caps how many hops a redirect chain may take before the
-// transport refuses it.
-const maxMCPRedirects = 5
-
 func (t *HTTPTransport) redirectPolicy() func(req *http.Request, via []*http.Request) error {
 	return redirectPolicyFor(t.cfg.URL)
 }
 
 // redirectPolicyFor is the origin-binding redirect policy shared by both
-// transports (HTTP+SSE and Streamable HTTP). It refuses redirects that
-// leave the configured MCP origin or downgrade to plaintext http
-// (NENYA-183). net/http forwards custom headers (including a configured
-// credential header) to the redirect target, and the SSE endpoint-event
-// binding only covers the negotiated POST endpoint, so a cross-origin
-// redirect would hand the credential to another host. A URL with no
-// parseable origin refuses every redirect rather than falling back to
-// net/http's permissive default.
+// transports (HTTP+SSE and Streamable HTTP), now delegated to
+// netutil.OriginRedirectPolicy so the OAuth surface shares the exact
+// same semantics (NENYA-475). It refuses redirects that leave the
+// configured MCP origin or downgrade to plaintext http (NENYA-183).
+// net/http forwards custom headers (including a configured credential
+// header) to the redirect target, and the SSE endpoint-event binding
+// only covers the negotiated POST endpoint, so a cross-origin redirect
+// would hand the credential to another host. A URL with no parseable
+// origin refuses every redirect rather than falling back to net/http's
+// permissive default. The redirect-chain bound is
+// netutil.DefaultMaxRedirects.
 func redirectPolicyFor(baseURL string) func(req *http.Request, via []*http.Request) error {
-	base, err := url.Parse(baseURL)
-	if err != nil || base.Host == "" {
-		// No parseable origin: refuse every redirect rather than fall back to
-		// net/http's default, which re-sends custom credential headers.
-		return func(req *http.Request, via []*http.Request) error {
-			return errors.New("redirect refused: the MCP origin is not parseable")
-		}
-	}
-	baseHost := base.Host
-	secureOrigin := base.Scheme == "https"
-	return func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxMCPRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxMCPRedirects)
-		}
-		if !strings.EqualFold(req.URL.Host, baseHost) {
-			return fmt.Errorf("redirect to a different origin (%s) refused", req.URL.Host)
-		}
-		if secureOrigin && req.URL.Scheme != "https" {
-			return fmt.Errorf("redirect to plaintext %s refused", req.URL.Scheme)
-		}
-		return nil
-	}
+	return netutil.OriginRedirectPolicy(baseURL)
 }
 
 // SetGatewayMetrics sets the metrics instance for tracking MCP goroutines.
