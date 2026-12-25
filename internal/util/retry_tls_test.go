@@ -25,6 +25,8 @@ func TestDoWithRetryPermanentTLSError(t *testing.T) {
 		{"hostname mismatch", x509.HostnameError{Host: "api.example.com"}},
 		{"certificate invalid", x509.CertificateInvalidError{Reason: x509.Expired, Detail: "expired"}},
 		{"unknown authority", x509.UnknownAuthorityError{}},
+		{"name constraint violation", x509.ConstraintViolationError{}},
+		{"plaintext on TLS port", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}},
 		{"wrapped verification", fmt.Errorf("dispatch: %w", &tls.CertificateVerificationError{Err: errors.New("bad cert")})},
 	}
 	for _, tc := range cases {
