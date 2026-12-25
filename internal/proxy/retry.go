@@ -159,7 +159,7 @@ type retryLoop struct {
 	// never re-dispatches a stale earlier one (the type-ordered fields this
 	// replaced let a post-media summarization be shadowed by the stale cut).
 	corrective     map[string]interface{}
-	correctiveKind string // "media" | "summary" | "param-strip"
+	correctiveKind string // "media" | "summary" | "param-strip" | "vendor-carve"
 	// correctiveGen bumps on every corrective write; dispatchedGen snapshots
 	// it at dispatch — the same-target 413 exemption fires only when a
 	// corrective write happened AFTER the failed dispatch (a changed body),
@@ -238,6 +238,9 @@ type retryLoop struct {
 	// paramRejectRetried ensures the strip-and-retry safety net (NENYA-32)
 	// fires at most once per request.
 	paramRejectRetried bool
+	// vendorCarveRetried gates the NENYA-482 carve corrective: exactly one
+	// invalid_encrypted_content strip-and-resend per request.
+	vendorCarveRetried bool
 	// sameTargetRetries counts re-attempts of the last target performed
 	// because a retryable failure had no later target to fail over to. It
 	// is bounded by maxSameTargetRetries so a persistently retryable
@@ -290,6 +293,15 @@ func (rl *retryLoop) copyPayload(dest map[string]any, idx int) bool {
 		rl.ctxLogger.Error("failed to unmarshal payload for target",
 			"target", idx+1, "total", len(rl.opts.Targets), "err", err)
 		return false
+	}
+	// NENYA-482: a re-dispatch (idx > 0) targets a different account or
+	// provider — the vendor-bound continuation state the originator minted
+	// (encrypted reasoning content, thought signatures) cannot be used
+	// there. Carve the fresh copy; the original bytes stay pristine and the
+	// first dispatch replays verbatim.
+	if idx > 0 && routing.CarveVendorBoundContinuation(dest) {
+		rl.ctxLogger.Warn("carved vendor-bound continuation state for re-dispatch",
+			"target", idx+1, "total", len(rl.opts.Targets))
 	}
 	return true
 }
@@ -775,6 +787,52 @@ func (rl *retryLoop) paramRejectCorrectiveRetry(i int, target routing.UpstreamTa
 	return true
 }
 
+// vendorBoundCorrectiveRetry runs the NENYA-482 carve corrective: a 400
+// naming invalid_encrypted_content is failover-induced — the payload
+// carries vendor-bound continuation state (encrypted reasoning content,
+// thought signatures) minted by another account, which the target cannot
+// decrypt or validate. The state is carved and the SAME target gets exactly
+// one corrective re-dispatch, re-entering the loop immediately (no backoff)
+// with the carved payload in the corrective slot. Sits with the param-reject
+// net: it bypasses request-scoped rules for its attempt — the failure is
+// ours to fix, not the client's.
+func (rl *retryLoop) vendorBoundCorrectiveRetry(i int, target routing.UpstreamTarget, action upstreamAction) bool {
+	if action.Resp == nil || action.Resp.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if rl.vendorCarveRetried || !strings.Contains(string(action.Body), "invalid_encrypted_content") {
+		return false
+	}
+	// Work on the current corrective lineage when one exists (recency
+	// decides — 4b16e663); the carve must not compound with prior
+	// per-target transforms on the original bytes.
+	var payload map[string]interface{}
+	if cp := rl.correctivePayload(); cp != nil {
+		clone := make(map[string]interface{}, len(cp))
+		for k, v := range cp {
+			clone[k] = v
+		}
+		payload = clone
+	} else {
+		cp := make(map[string]interface{}, 16)
+		if !rl.copyPayload(cp, i) {
+			return false
+		}
+		payload = cp
+	}
+	if !routing.CarveVendorBoundContinuation(payload) {
+		return false
+	}
+	rl.vendorCarveRetried = true
+	rl.setCorrective("vendor-carve", payload)
+	rl.gw.Metrics.RecordVendorCarve(target.Provider, target.Model)
+	rl.ctxLogger.Warn("carved vendor-bound continuation state for corrective resend",
+		"model", target.Model, "provider", target.Provider)
+	rl.waited = true // corrective retry: no backoff, Run must not sleep
+	rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+	return true
+}
+
 // handleActionError processes an upstream error action, applies backoff, and returns a loop signal.
 func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, action upstreamAction) retrySignal {
 	rl.attempt++
@@ -826,6 +884,15 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 	// fires it re-enters the loop immediately (no backoff) with the
 	// stripped payload, bypassing request-scoped rules for that attempt.
 	if rl.paramRejectCorrectiveRetry(i, target, action) {
+		return retrySignalRetry
+	}
+
+	// Vendor-bound carve corrective (NENYA-482): a 400 naming
+	// invalid_encrypted_content is failover-induced — the payload carries
+	// continuation state a sibling target cannot decrypt or validate. Carve
+	// + one same-target resend, ahead of the request-scoped rules (same
+	// bypass rationale as the param-reject net above).
+	if rl.vendorBoundCorrectiveRetry(i, target, action) {
 		return retrySignalRetry
 	}
 
