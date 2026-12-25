@@ -337,6 +337,32 @@ var errorEnvelopeKeys = []string{
 // immutable part of an identical retry, so both a same-target repeat and a
 // failover would re-send the same oversized body (possibly leaking it to
 // another provider) and fail again.
+// defaultRequestFaultReason reports WHY an upstream error is a built-in
+// request fault (NENYA-488b), or "" when it is not. Cloudflare's edge
+// blocks wear 403 with an "error code: 1010" body (banned client
+// fingerprint) and 405 surfaces for refused request methods — both are
+// the CLIENT's/request's fault, not provider health: they must not
+// charge cooldown/rotation state, and an identical re-dispatch would
+// deterministically re-fail. The body marker is 4xx-gated: the same
+// body on a 5xx stays provider-fault.
+func defaultRequestFaultReason(statusCode int, body []byte) string {
+	if statusCode == http.StatusMethodNotAllowed {
+		return "builtin:method_not_allowed"
+	}
+	if statusCode < 400 || statusCode >= 500 {
+		return ""
+	}
+	// Bounded probe: the marker sits in Cloudflare's short body prefix.
+	probe := body
+	if len(probe) > 512 {
+		probe = probe[:512]
+	}
+	if strings.Contains(strings.ToLower(string(probe)), "error code: 1010") {
+		return "builtin:cloudflare_1010"
+	}
+	return ""
+}
+
 func opaque4xxBody(statusCode int, body []byte) bool {
 	switch statusCode {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:

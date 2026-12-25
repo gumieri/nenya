@@ -901,11 +901,27 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 	// directly to the client instead of sweeping the remaining targets.
 	// Note: context-length handling above wins over rules — an operator rule
 	// cannot disable the summarization retry for ctx-limit-shaped errors.
-	if matched := rl.p.matchRequestScopedError(rl.gw, target.Provider, action.Resp.StatusCode, action.Body); matched != nil {
+	// NENYA-488b: with no provider rule matched, the BUILT-IN request-fault
+	// matchers (Cloudflare 1010 bans, 405 method refusals) apply the same
+	// client-fault handling.
+	matched := rl.p.matchRequestScopedError(rl.gw, target.Provider, action.Resp.StatusCode, action.Body)
+	defaultFault := ""
+	if matched == nil {
+		defaultFault = defaultRequestFaultReason(action.Resp.StatusCode, action.Body)
+	}
+	if matched != nil || defaultFault != "" {
 		gwErr := ParseProviderError(target.Provider, action.Resp.StatusCode, action.Body, nil)
-		rl.ctxLogger.Warn("request-scoped error from provider, failing without rotation",
-			"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
-			"rule_pattern", matched.MessagePattern)
+		faultPattern := ""
+		if matched != nil {
+			faultPattern = matched.MessagePattern
+			rl.ctxLogger.Warn("request-scoped error from provider, failing without rotation",
+				"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
+				"rule_pattern", faultPattern)
+		} else {
+			rl.ctxLogger.Warn("request-scoped error from builtin matcher, failing without rotation",
+				"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
+				"rule_pattern", defaultFault)
+		}
 		action.Cancel()
 		// No circuit outcome is recorded for a client-fault error; release the
 		// probe slot consumed by the pre-dispatch guard.
