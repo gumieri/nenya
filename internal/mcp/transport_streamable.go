@@ -17,6 +17,7 @@ import (
 
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/netutil"
+	"github.com/nenya/internal/tracing"
 	"github.com/nenya/internal/util"
 )
 
@@ -239,6 +240,15 @@ func (t *StreamableTransport) post(ctx context.Context, reqBytes []byte) (*http.
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "application/json, text/event-stream")
+		// NENYA-488d: propagate the W3C trace context on the streamable
+		// JSON-RPC POST — the gateway roots the upstream.mcp_loop span
+		// and the server-side leg otherwise starts blind (review round 1
+		// MAJOR: this transport has its own builders and was missed; it
+		// is the more common path — transport: auto probes streamable
+		// first). No span in ctx → no header.
+		if tp := tracing.TraceparentFromContext(ctx); tp != "" {
+			httpReq.Header.Set("traceparent", tp)
+		}
 
 		resp, doErr := t.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -477,6 +487,10 @@ func (t *StreamableTransport) Close() error {
 		t.cfg.Logger.Debug("MCP streamable session delete refused", "err", herr)
 		return nil
 	}
+	// Deliberately detached from any request context (Background +
+	// timeout): best-effort teardown that must outlive the caller — so
+	// no W3C traceparent is propagated here; the server-side leg of a
+	// DEAD request's trace would be noise (NENYA-488d, review round 1).
 	req.Header.Set("Mcp-Session-Id", sid)
 	resp, err := t.httpClient.Do(req)
 	if err != nil {

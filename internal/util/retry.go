@@ -85,7 +85,19 @@ func isPermanentTLSError(err error) bool {
 		return true
 	}
 	var unknown x509.UnknownAuthorityError
-	return errors.As(err, &unknown)
+	if errors.As(err, &unknown) {
+		return true
+	}
+	// NENYA-488 round 1: two deterministic classes the four core checks
+	// miss — a name-constraint violation is its own type (not a
+	// CertificateInvalidError), and plaintext/garbage on a TLS port is a
+	// RecordHeaderError; both re-fail identically on a same-config retry.
+	var constraint x509.ConstraintViolationError
+	if errors.As(err, &constraint) {
+		return true
+	}
+	var recordHeader tls.RecordHeaderError
+	return errors.As(err, &recordHeader)
 }
 
 // asPermanentClassifies one failed attempt for the retry loops: an
