@@ -145,6 +145,57 @@ func mustJSON(t *testing.T, v interface{}) string {
 	return string(b)
 }
 
+// TestBufferPendingToolCall_ConcatenatesArgsBeforeName pins NENYA-496:
+// argument-only fragments arriving BEFORE the name for one identity must
+// concatenate — the pre-fix overwrite kept only the last chunk and shipped
+// broken JSON to the tool. A fragment carrying a DIFFERENT valid id is the
+// NENYA-479 takeover shape: it replaces (starts a new call), never merges
+// across identities.
+func TestBufferPendingToolCall_ConcatenatesArgsBeforeName(t *testing.T) {
+	t.Run("args-only fragments before the name concatenate", func(t *testing.T) {
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_c","function":{"arguments":"{\"a\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1,\"b\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"c","arguments":"2}"}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 1 {
+			t.Fatalf("expected exactly 1 complete tool call, got %d: %v", len(tcs), tcs)
+		}
+		first, _ := tcs[0].(map[string]interface{})
+		if id, _ := first["id"].(string); id != "up_c" {
+			t.Fatalf("call id = %q, want up_c (first id wins)", id)
+		}
+		fn, _ := first["function"].(map[string]interface{})
+		if name, _ := fn["name"].(string); name != "c" {
+			t.Fatalf("call name = %v, want c", fn["name"])
+		}
+		if args, _ := fn["arguments"].(string); args != `{"a":1,"b":2}` {
+			t.Fatalf("call arguments = %q, want the concatenation {\"a\":1,\"b\":2}", args)
+		}
+	})
+
+	t.Run("a different valid id still replaces (NENYA-479 takeover)", func(t *testing.T) {
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_a","function":{"arguments":"{\"old\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_b","function":{"arguments":"{\"new\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"b","arguments":"1}"}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 1 {
+			t.Fatalf("expected exactly 1 complete tool call, got %d: %v", len(tcs), tcs)
+		}
+		first, _ := tcs[0].(map[string]interface{})
+		if id, _ := first["id"].(string); id != "up_b" {
+			t.Fatalf("call id = %q, want up_b (the new identity replaces, not merges)", id)
+		}
+		fn, _ := first["function"].(map[string]interface{})
+		if args, _ := fn["arguments"].(string); args != `{"new":1}` {
+			t.Fatalf("call arguments = %q, want the NEW identity's {\"new\":1} — no cross-identity merge", args)
+		}
+	})
+}
+
 // TestToolCallIdentity_ReusedIndexStartsNewAccumulator pins NENYA-479: a
 // valid, not-yet-claimed ID arriving at an index whose accumulator belongs
 // to a different call marks a NEW tool call on a reused index — its
