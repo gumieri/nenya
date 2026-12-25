@@ -10,6 +10,50 @@ import (
 // "required" tool_choice spelling) and must resolve thinking-vs-sampling
 // conflicts instead of shipping a guaranteed 400.
 
+// TestConvertToolChoice_ObjectForms pins NENYA-497: the OBJECT form of
+// tool_choice resolves through the same contract as the string forms —
+// required→any, auto→auto, none→delete. Unconvertible shapes (function
+// forced without a usable name, foreign types) drop WITH A LOG instead of
+// the pre-fix silent fall-through (tool_choice unset = the wire's silent
+// auto; the Warn makes the fidelity loss visible).
+func TestConvertToolChoice_ObjectForms(t *testing.T) {
+	a := &AnthropicAdapter{}
+	cases := []struct {
+		name string
+		in   map[string]interface{}
+		want map[string]interface{} // nil = the key must end unset
+	}{
+		{"required maps to any", map[string]interface{}{"type": "required"}, map[string]interface{}{"type": "any"}},
+		{"auto maps to auto", map[string]interface{}{"type": "auto"}, map[string]interface{}{"type": "auto"}},
+		{"none deletes", map[string]interface{}{"type": "none"}, nil},
+		{"function object without a function key drops", map[string]interface{}{"type": "function"}, nil},
+		{"function object with a non-string name drops", map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": 42}}, nil},
+		{"foreign type drops", map[string]interface{}{"type": "allowed_tools"}, nil},
+		{"typeless foreign object drops", map[string]interface{}{"mode": "weird"}, nil},
+		{"named function object still converts", map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "f"}}, map[string]interface{}{"type": "tool", "name": "f"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			anthropic := map[string]interface{}{"tool_choice": "sentinel"}
+			a.convertToolChoice(tc.in, anthropic)
+			got, has := anthropic["tool_choice"]
+			if tc.want == nil {
+				if has {
+					t.Fatalf("tool_choice must be dropped (logged), got %v", got)
+				}
+				return
+			}
+			m, _ := got.(map[string]interface{})
+			if m == nil || m["type"] != tc.want["type"] {
+				t.Fatalf("tool_choice = %v, want %v", got, tc.want)
+			}
+			if tc.want["name"] != nil && m["name"] != tc.want["name"] {
+				t.Fatalf("tool_choice name = %v, want %v", m["name"], tc.want["name"])
+			}
+		})
+	}
+}
+
 // TestConvertToolChoice_RequiredMapsToAny pins the tool_choice spelling
 // translation: the Anthropic wire has no "required" type (auto / any /
 // tool), so the OpenAI spelling must map to "any" — forwarding it verbatim

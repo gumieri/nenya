@@ -593,7 +593,27 @@ func (a *AnthropicAdapter) convertToolChoice(tc interface{}, anthropic map[strin
 					"type": "tool",
 					"name": name,
 				}
+				return
 			}
+		}
+		// NENYA-497: object forms WITHOUT a usable function map resolve
+		// through the same contract as the string forms — recognized
+		// types convert; anything else drops WITH A LOG. The pre-fix
+		// fall-through left tool_choice unset: the wire's SILENT auto.
+		switch typ, _ := m["type"].(string); typ {
+		case "auto":
+			anthropic["tool_choice"] = map[string]interface{}{"type": "auto"}
+		case "required":
+			anthropic["tool_choice"] = map[string]interface{}{"type": "any"}
+		case "none":
+			delete(anthropic, "tool_choice")
+		default:
+			// A function object whose name is missing/non-string, and any
+			// foreign shape: dropping (the upstream default is auto)
+			// beats passing a guaranteed upstream 400 verbatim.
+			slog.Warn("anthropic: object tool_choice not expressible on the Anthropic wire; dropping",
+				"type", typ)
+			delete(anthropic, "tool_choice")
 		}
 	}
 }
