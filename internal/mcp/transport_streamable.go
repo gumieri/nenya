@@ -134,7 +134,7 @@ func (t *StreamableTransport) Connect(_ context.Context) error {
 	}
 	// NENYA-145: redact userinfo before echoing a configured URL.
 	// NENYA-369: credential-shaped query values are redacted too.
-	t.cfg.Logger.Debug("MCP streamable transport ready", "url", netutil.RedactURLQueryCredentials(netutil.RedactURLUserinfo(t.cfg.URL)))
+	t.cfg.Logger.Debug("MCP streamable transport ready", "url", netutil.SafeURL(t.cfg.URL))
 	t.ready.Store(true)
 	return nil
 }

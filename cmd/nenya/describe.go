@@ -81,18 +81,17 @@ func redactConfigForDescribe(cfg *config.Config) *config.Config {
 	}
 	if cfg.Network != nil {
 		network := *cfg.Network
-		network.ProxyURL = netutil.RedactURLUserinfo(network.ProxyURL)
+		network.ProxyURL = netutil.SafeURL(network.ProxyURL)
 		out.Network = &network
 	}
 	if len(cfg.MCPServers) > 0 {
 		servers := make(map[string]config.MCPServerConfig, len(cfg.MCPServers))
 		for name, server := range cfg.MCPServers {
-			server.URL = netutil.RedactURLUserinfo(server.URL)
-			// NENYA-369: query strings are not covered by the userinfo
-			// redactor — Z.AI's legacy MCP SSE fallback carries the API key
-			// as ?Authorization=<key>. Redact credential-shaped query values
-			// on this operator paste surface too.
-			server.URL = netutil.RedactURLQueryCredentials(server.URL)
+			// NENYA-369: query strings carry credentials on real deployments
+			// (Z.AI's legacy MCP SSE fallback carried the API key as
+			// ?Authorization=<key>); NENYA-476 routes every URL on this
+			// operator paste surface through the single choke point.
+			server.URL = netutil.SafeURL(server.URL)
 			if len(server.Headers) > 0 {
 				headers := make(map[string]string, len(server.Headers))
 				for header := range server.Headers {
@@ -113,15 +112,16 @@ func redactProviderForDescribe(provider config.ProviderConfig) config.ProviderCo
 	if provider.APIKey != "" {
 		provider.APIKey = redactedSentinel
 	}
-	provider.ProxyURL = netutil.RedactURLUserinfo(provider.ProxyURL)
+	provider.ProxyURL = netutil.SafeURL(provider.ProxyURL)
 	// AUD-68 (NENYA-295): the endpoint URLs are first-party surfaces too —
 	// a provider URL (or a per-format URL) may carry userinfo credentials
-	// (https://user:pass@host/...), same class as the proxy URLs.
-	provider.URL = netutil.RedactURLUserinfo(provider.URL)
+	// (https://user:pass@host/...) AND credential-shaped query parameters
+	// (NENYA-476); same class as the proxy URLs.
+	provider.URL = netutil.SafeURL(provider.URL)
 	if len(provider.FormatURLs) > 0 {
 		formatURLs := make(map[string]string, len(provider.FormatURLs))
 		for format, u := range provider.FormatURLs {
-			formatURLs[format] = netutil.RedactURLUserinfo(u)
+			formatURLs[format] = netutil.SafeURL(u)
 		}
 		provider.FormatURLs = formatURLs
 	}

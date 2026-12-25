@@ -122,7 +122,7 @@ func (qf *QuotaFetcher) FetchQuota(ctx context.Context, provider, account, url, 
 	}
 	req.Header.Set("User-Agent", "Nenya/1.0")
 
-	qf.logger.DebugContext(ctx, "fetching quota", "provider", provider, "account", account, "url", url)
+	qf.logger.DebugContext(ctx, "fetching quota", "provider", provider, "account", account, "url", netutil.SafeURL(url))
 
 	resp, err := qf.client.Do(req)
 	if err != nil {

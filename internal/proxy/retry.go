@@ -1678,9 +1678,10 @@ func logRequestIfDebug(ctx context.Context, logger *slog.Logger, req *http.Reque
 	if !logger.Enabled(ctx, slog.LevelDebug) {
 		return
 	}
-	// NENYA-145: the URL is redacted before logging — a provider URL may
-	// carry userinfo credentials (same class as proxy URLs).
-	logger.Debug("forwarding to upstream", "url", netutil.RedactURLUserinfo(targetURL), "header_count", len(req.Header))
+	// NENYA-145 + NENYA-476: the URL is redacted before logging — a
+	// provider URL may carry userinfo credentials AND credential-shaped
+	// query parameters (same class as proxy URLs).
+	logger.Debug("forwarding to upstream", "url", netutil.SafeURL(targetURL), "header_count", len(req.Header))
 	if len(body) > 0 && len(body) < 1000 {
 		logger.Debug("request body", "body", string(body))
 	}
