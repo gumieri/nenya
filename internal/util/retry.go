@@ -85,10 +85,22 @@ func isPermanentTLSError(err error) bool {
 		return true
 	}
 	var unknown x509.UnknownAuthorityError
-	if errors.As(err, &unknown) {
-		return true
+	return errors.As(err, &unknown)
+}
+
+// asPermanentClassifies one failed attempt for the retry loops: an
+// already-classified PermanentError passes through, a permanent TLS
+// failure (NENYA-488a) is wrapped into one, and everything else returns
+// nil (keep retrying).
+func asPermanent(err error) error {
+	var perm *PermanentError
+	if errors.As(err, &perm) {
+		return err
 	}
-	return false
+	if isPermanentTLSError(err) {
+		return &PermanentError{Err: err}
+	}
+	return nil
 }
 
 func DoWithRetry(ctx context.Context, maxAttempts int, fn func() error) error {
@@ -99,12 +111,8 @@ func DoWithRetry(ctx context.Context, maxAttempts int, fn func() error) error {
 	var lastErr error
 	for attempt := range maxAttempts {
 		if err := fn(); err != nil {
-			var perm *PermanentError
-			if errors.As(err, &perm) {
-				return err
-			}
-			if isPermanentTLSError(err) {
-				return &PermanentError{Err: err}
+			if permErr := asPermanent(err); permErr != nil {
+				return permErr
 			}
 			lastErr = err
 			if attempt == maxAttempts-1 {
@@ -149,12 +157,8 @@ func DoWithRetryResp(ctx context.Context, maxAttempts int, fn func() (*http.Resp
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-			var perm *PermanentError
-			if errors.As(err, &perm) {
-				return nil, err
-			}
-			if isPermanentTLSError(err) {
-				return nil, &PermanentError{Err: err}
+			if permErr := asPermanent(err); permErr != nil {
+				return nil, permErr
 			}
 			lastErr = err
 			if attempt == maxAttempts-1 {

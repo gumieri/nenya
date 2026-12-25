@@ -834,6 +834,44 @@ func (rl *retryLoop) vendorBoundCorrectiveRetry(i int, target routing.UpstreamTa
 }
 
 // handleActionError processes an upstream error action, applies backoff, and returns a loop signal.
+// handleRequestScopedError applies the NENYA-42 client-fault handling when
+// the upstream error is request-scoped: an operator request_scoped_errors
+// rule wins, else the built-in request-fault matchers apply (NENYA-488b —
+// Cloudflare 1010 bans, 405 method refusals). The client's payload is at
+// fault: no cooldown/rotation state is charged, the probe slot is released,
+// and the upstream error surfaces directly to the client. Returns the
+// terminal signal and handled=true, or handled=false when the error is not
+// request-scoped (context-length handling above wins over rules — an
+// operator rule cannot disable the summarization retry for ctx-limit
+// shapes).
+func (rl *retryLoop) handleRequestScopedError(target routing.UpstreamTarget, action upstreamAction) (retrySignal, bool) {
+	matched := rl.p.matchRequestScopedError(rl.gw, target.Provider, action.Resp.StatusCode, action.Body)
+	builtin := ""
+	if matched == nil {
+		builtin = defaultRequestFaultReason(action.Resp.StatusCode, action.Body)
+	}
+	if matched == nil && builtin == "" {
+		var zero retrySignal // RetrySignalContinue — ignored when handled=false
+		return zero, false
+	}
+	gwErr := ParseProviderError(target.Provider, action.Resp.StatusCode, action.Body, nil)
+	if matched != nil {
+		rl.ctxLogger.Warn("request-scoped error from provider, failing without rotation",
+			"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
+			"rule_pattern", matched.MessagePattern)
+	} else {
+		rl.ctxLogger.Warn("request-scoped error from builtin matcher, failing without rotation",
+			"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
+			"rule_pattern", builtin)
+	}
+	action.Cancel()
+	// No circuit outcome is recorded for a client-fault error; release the
+	// probe slot consumed by the pre-dispatch guard.
+	rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
+	rl.writeUpstreamErrorToClient(action.Resp.StatusCode, gwErr)
+	return retrySignalDone, true
+}
+
 func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, action upstreamAction) retrySignal {
 	rl.attempt++
 	// Any previously remembered upstream 4xx verdict is stale the moment a
@@ -896,38 +934,12 @@ func (rl *retryLoop) handleActionError(i int, target routing.UpstreamTarget, act
 		return retrySignalRetry
 	}
 
-	// Request-scoped via provider config (NENYA-42): the client's payload is
-	// at fault. Skip cooldown/rotation state and surface the upstream error
-	// directly to the client instead of sweeping the remaining targets.
-	// Note: context-length handling above wins over rules — an operator rule
-	// cannot disable the summarization retry for ctx-limit-shaped errors.
-	// NENYA-488b: with no provider rule matched, the BUILT-IN request-fault
-	// matchers (Cloudflare 1010 bans, 405 method refusals) apply the same
-	// client-fault handling.
-	matched := rl.p.matchRequestScopedError(rl.gw, target.Provider, action.Resp.StatusCode, action.Body)
-	defaultFault := ""
-	if matched == nil {
-		defaultFault = defaultRequestFaultReason(action.Resp.StatusCode, action.Body)
-	}
-	if matched != nil || defaultFault != "" {
-		gwErr := ParseProviderError(target.Provider, action.Resp.StatusCode, action.Body, nil)
-		faultPattern := ""
-		if matched != nil {
-			faultPattern = matched.MessagePattern
-			rl.ctxLogger.Warn("request-scoped error from provider, failing without rotation",
-				"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
-				"rule_pattern", faultPattern)
-		} else {
-			rl.ctxLogger.Warn("request-scoped error from builtin matcher, failing without rotation",
-				"model", target.Model, "provider", target.Provider, "status", action.Resp.StatusCode,
-				"rule_pattern", defaultFault)
-		}
-		action.Cancel()
-		// No circuit outcome is recorded for a client-fault error; release the
-		// probe slot consumed by the pre-dispatch guard.
-		rl.gw.AgentState.CB.ReleaseHalfOpen(target.CoolKey)
-		rl.writeUpstreamErrorToClient(action.Resp.StatusCode, gwErr)
-		return retrySignalDone
+	// Request-scoped via provider config (NENYA-42) + the built-in
+	// request-fault matchers (NENYA-488b): the client's payload is at
+	// fault — skip cooldown/rotation and surface directly. Extracted to
+	// keep this dispatcher under the complexity gate.
+	if signal, handled := rl.handleRequestScopedError(target, action); handled {
+		return signal
 	}
 
 	// Refusal taxonomy (f58d9c89): a credential/plan diagnosis outranks
