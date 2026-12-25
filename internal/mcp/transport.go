@@ -19,6 +19,7 @@ import (
 
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/netutil"
+	"github.com/nenya/internal/tracing"
 	"github.com/nenya/internal/util"
 )
 
@@ -616,6 +617,12 @@ func (t *HTTPTransport) sendHTTPPost(ctx context.Context, endpoint string, reqBy
 			return nil, &util.PermanentError{Err: fmt.Errorf("stamping POST headers: %w", herr)}
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		// NENYA-488d: propagate the W3C trace context — the gateway roots
+		// the upstream.mcp_loop span and the server-side leg otherwise
+		// starts blind. No span in ctx → no header.
+		if tp := tracing.TraceparentFromContext(ctx); tp != "" {
+			httpReq.Header.Set("traceparent", tp)
+		}
 
 		resp, doErr := t.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -917,6 +924,10 @@ func (t *HTTPTransport) newSSEHandshakeRequest(ctx context.Context, sseURLStr st
 	}
 	if err := t.setHeaders(req); err != nil {
 		return nil, fmt.Errorf("stamping request headers: %w", err)
+	}
+	// NENYA-488d: propagate the W3C trace context on the SSE handshake too.
+	if tp := tracing.TraceparentFromContext(ctx); tp != "" {
+		req.Header.Set("traceparent", tp)
 	}
 	return req, nil
 }
