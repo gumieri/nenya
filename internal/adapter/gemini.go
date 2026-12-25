@@ -30,18 +30,18 @@ var geminiRetryablePatterns = []string{
 }
 
 // isGemini35OrNewer checks if the model ID indicates a Gemini 3.5 or 4 model.
-// These models require forwarding function call IDs from tool calls to tool responses.
-// Note: This is duplicated from internal/providers/gemini.go to avoid circular dependencies.
+// These models require forwarding function call IDs from tool calls to tool
+// responses. Single-sourced in internal/util (NENYA-495): the duplicated
+// pre-fix copy missed gemini-helium and disagreed with the providers layer.
 func isGemini35OrNewer(model string) bool {
-	modelLower := strings.ToLower(model)
-	return strings.Contains(modelLower, "gemini-3.5") || strings.Contains(modelLower, "gemini-4")
+	return util.IsGemini35OrNewer(model)
 }
 
 // isGemini3OrNewer checks if the model ID indicates a Gemini 3.x or newer
-// model. Duplicated from internal/providers/gemini.go to avoid circular
-// dependencies.
+// model (the narrow gemini-3 prefix family). Single-sourced in
+// internal/util (NENYA-495).
 func isGemini3OrNewer(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "gemini-3")
+	return util.IsGemini3OrNewer(model)
 }
 
 // GeminiAdapter handles request/response mutation for Google Gemini API.

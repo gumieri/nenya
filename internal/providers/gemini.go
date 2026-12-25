@@ -149,16 +149,28 @@ type geminiLogger interface {
 	Warn(msg string, args ...any)
 }
 
-// isGemini3OrNewer checks if the model ID indicates a Gemini 3.x or newer model.
-func isGemini3OrNewer(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "gemini-3")
+// isGemini35OrNewer checks if the model ID indicates a Gemini 3.5 or 4 model.
+// These models require forwarding function call IDs from tool calls to tool
+// responses. gemini-helium is in the 4-family and requires the same
+// forwarding (NENYA-495: the pre-fix gate missed it while usesThinkingLevel
+// included it). Deliberately NARROWER than isModernGeminiFamily: gemini-3.0
+// does not require ID forwarding. Single-sourced in internal/util.
+func isGemini35OrNewer(model string) bool {
+	return util.IsGemini35OrNewer(model)
 }
 
-// isGemini35OrNewer checks if the model ID indicates a Gemini 3.5 or 4 model.
-// These models require forwarding function call IDs from tool calls to tool responses.
-func isGemini35OrNewer(model string) bool {
-	modelLower := strings.ToLower(model)
-	return strings.Contains(modelLower, "gemini-3.5") || strings.Contains(modelLower, "gemini-4")
+// isModernGeminiFamily reports whether the model ID indicates the modern
+// Gemini family: Gemini 3 (prefix) or the Gemini 4 family including
+// gemini-helium. This is the family the generation-behavior gates guard —
+// the temperature=1.0 anti-loop default ("Gemini 3+ models require
+// temperature=1.0") and the NENYA-50 thought-signature strip policy both
+// intend 3-and-newer semantics, which the 4-family is (NENYA-495: the
+// pre-fix gates used the gemini-3 prefix alone and treated gemini-4*/helium
+// as an older generation). Single-sourced in internal/util so the adapter
+// layer answers identically; usesThinkingLevel delegates to it
+// (thinking_level is the modern family's config surface).
+func isModernGeminiFamily(model string) bool {
+	return util.IsModernGeminiFamily(model)
 }
 
 // supportsXhighThinking reports whether the model supports the xhigh
@@ -182,11 +194,7 @@ func supportsXhighThinking(model string) bool {
 // blocker; pinned by TestInjectThinkingForGeminiRouting through the
 // live injection entry point).
 func usesThinkingLevel(model string) bool {
-	if isGemini3OrNewer(model) {
-		return true
-	}
-	m := strings.ToLower(model)
-	return strings.Contains(m, "gemini-4") || strings.Contains(m, "gemini-helium")
+	return isModernGeminiFamily(model)
 }
 
 // mapReasoningEffortToLevel converts a reasoning_effort value to a Gemini
@@ -307,13 +315,16 @@ func injectThinkingForGemini(deps *SanitizeDeps, payload map[string]interface{})
 }
 
 // injectTemperatureDefaultsForGemini sets model-specific temperature defaults.
-// Gemini 3+ models require temperature=1.0 to prevent looping behavior on reasoning tasks.
+// The modern Gemini family (3.x and the 4-family incl. gemini-helium —
+// isModernGeminiFamily, NENYA-495) requires temperature=1.0 to prevent
+// looping behavior on reasoning tasks; the pre-fix gemini-3 prefix gate
+// left gemini-4*/helium without the anti-loop default.
 func injectTemperatureDefaultsForGemini(payload map[string]interface{}) {
 	model, _ := payload["model"].(string)
 	if model == "" {
 		return
 	}
-	if !isGemini3OrNewer(model) {
+	if !isModernGeminiFamily(model) {
 		return
 	}
 	if _, hasTemp := payload["temperature"]; hasTemp {
@@ -404,12 +415,15 @@ func geminiSanitize(deps *SanitizeDeps, payload map[string]interface{}) {
 	}
 
 	model, _ := payload["model"].(string)
-	// NENYA-50: the unsigned-signature policy only applies to Gemini 3+
-	// (older generations treat signatures as advisory and never reject
-	// unsigned history — stripping it was gratuitous loss). The
-	// placeholder and passthrough modes keep history everywhere; strip
-	// stays the default for Gemini 3+.
-	gemini3 := model != "" && isGemini3OrNewer(model)
+	// NENYA-50: the unsigned-signature policy only applies to the modern
+	// Gemini family (3.x and the 4-family incl. gemini-helium —
+	// isModernGeminiFamily, NENYA-495; the pre-fix gemini-3 prefix gate
+	// treated the 4-family as an older generation and left unsigned
+	// history unstripped). Older generations treat signatures as advisory
+	// and never reject unsigned history — stripping it was gratuitous
+	// loss. The placeholder and passthrough modes keep history
+	// everywhere; strip stays the default for the modern family.
+	gemini3 := model != "" && isModernGeminiFamily(model)
 	policy := thoughtSignaturePolicy(deps)
 
 	toolCallMap := geminiBuildToolCallMap(deps, messages, model, policy, gemini3)
