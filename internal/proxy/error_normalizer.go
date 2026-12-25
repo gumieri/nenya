@@ -23,15 +23,16 @@ const (
 type ErrorType = infra.ErrorType
 
 const (
-	ErrorTypeProvider       = infra.ErrorTypeProvider
-	ErrorTypeRateLimit      = infra.ErrorTypeRateLimit
-	ErrorTypeQuotaExhausted = infra.ErrorTypeQuotaExhausted
-	ErrorTypeInvalidRequest = infra.ErrorTypeInvalidRequest
-	ErrorTypeAuthentication = infra.ErrorTypeAuthentication
-	ErrorTypeNotFound       = infra.ErrorTypeNotFound
-	ErrorTypePolicyRefusal  = infra.ErrorTypePolicyRefusal
-	ErrorTypeGateway        = infra.ErrorTypeGateway
-	ErrorTypeBouncer        = infra.ErrorTypeBouncer
+	ErrorTypeProvider           = infra.ErrorTypeProvider
+	ErrorTypeRateLimit          = infra.ErrorTypeRateLimit
+	ErrorTypeQuotaExhausted     = infra.ErrorTypeQuotaExhausted
+	ErrorTypeInvalidRequest     = infra.ErrorTypeInvalidRequest
+	ErrorTypeUserRequestTimeout = infra.ErrorTypeUserRequestTimeout
+	ErrorTypeAuthentication     = infra.ErrorTypeAuthentication
+	ErrorTypeNotFound           = infra.ErrorTypeNotFound
+	ErrorTypePolicyRefusal      = infra.ErrorTypePolicyRefusal
+	ErrorTypeGateway            = infra.ErrorTypeGateway
+	ErrorTypeBouncer            = infra.ErrorTypeBouncer
 )
 
 // GatewayError represents an error that occurred in the gateway, with structured
@@ -146,6 +147,18 @@ func ParseProviderError(provider string, statusCode int, body []byte, originalEr
 			Type:       ErrorTypeRateLimit,
 			Message:    message,
 			StatusCode: http.StatusTooManyRequests,
+			Provider:   provider,
+			Err:        originalErr,
+		}
+	case statusCode == http.StatusRequestTimeout:
+		// NENYA-488: an upstream 408 means the request was delivered too
+		// slowly — the client's pacing fault, not provider health. A
+		// same-target repeat is deterministic, so it neither retries nor
+		// fails over; the error surfaces to the client verbatim.
+		gatewayErr = &GatewayError{
+			Type:       ErrorTypeUserRequestTimeout,
+			Message:    message,
+			StatusCode: http.StatusRequestTimeout,
 			Provider:   provider,
 			Err:        originalErr,
 		}
@@ -597,6 +610,8 @@ func mapErrorKind(errType ErrorType) infra.ErrorKind {
 		return infra.ErrorKindQuotaExhausted
 	case ErrorTypeProvider:
 		return infra.ErrorKindProviderError
+	case ErrorTypeUserRequestTimeout:
+		return infra.ErrorKindUserRequestTimeout
 	case ErrorTypeGateway:
 		return infra.ErrorKindNetworkError
 	case ErrorTypeBouncer:
