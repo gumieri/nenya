@@ -21,6 +21,77 @@ func TestLegacyRecordSuccessNoopInOpen(t *testing.T) {
 	}
 }
 
+// TestStaleFailureFreshAtCannotOpenRecoveredCircuit pins the dispatch-age
+// guard on the failure side (NENYA-483, mirroring the success-side
+// 8c5722d1 fencing): a failure observed from a dispatch that predates the
+// circuit's recovery is stale in-flight evidence — it must not re-open the
+// recovered circuit, count toward the threshold, or extend cooldown; a
+// fresh failure still opens (threshold 1), and a zero dispatchAt records
+// unguarded (the documented fail-open for unmeasured callers).
+func TestStaleFailureFreshAtCannotOpenRecoveredCircuit(t *testing.T) {
+	cb := NewCircuitBreaker(1, 1, 1, 15*time.Millisecond, nil)
+	staleDispatch := time.Now()
+	cb.RecordFailure("k")
+	if cb.State("k") != StateOpen {
+		t.Fatalf("expected StateOpen after the fresh failure, got %v", cb.State("k"))
+	}
+	// Recover through the half-open probe (cooldown expires quickly; the
+	// guard's subject is dispatch-age, not the cooldown timer).
+	time.Sleep(20 * time.Millisecond)
+	if !cb.Allow("k") {
+		t.Fatal("expected the HalfOpen probe to be admitted")
+	}
+	cb.RecordSuccess("k")
+	if cb.State("k") != StateClosed {
+		t.Fatalf("expected the admitted probe to close the circuit, got %v", cb.State("k"))
+	}
+
+	// The stale dispatch resolving NOW must not re-open the recovered
+	// circuit: its evidence predates the Close transition.
+	if cb.RecordFailureFreshAt("k", staleDispatch) {
+		t.Fatal("a stale failure must be rejected as stale (returns false)")
+	}
+	if cb.State("k") != StateClosed {
+		t.Fatalf("a stale failure re-opened the recovered circuit, got %v", cb.State("k"))
+	}
+
+	// Control: a FRESH failure opens again (threshold 1).
+	if !cb.RecordFailureFreshAt("k", time.Now()) {
+		t.Fatal("a fresh failure must record (returns true)")
+	}
+	if cb.State("k") != StateOpen {
+		t.Fatalf("a fresh failure must re-open the circuit, got %v", cb.State("k"))
+	}
+
+	// Zero dispatchAt records unguarded (fail-open): a fresh key opens.
+	if !cb.RecordFailureFreshAt("z", time.Time{}) {
+		t.Fatal("a zero dispatchAt records unguarded (returns true)")
+	}
+	if cb.State("z") != StateOpen {
+		t.Fatalf("zero dispatchAt must delegate to RecordFailure, got %v", cb.State("z"))
+	}
+}
+
+// TestFencedFailureReopensOnAdmittedProbeFailure pins the live probe-failure
+// path through the fenced recorder (NENYA-483): an admitted HalfOpen probe's
+// dispatch postdates its admission, so its failure is fresh evidence and
+// re-opens the circuit — the fencing must not swallow a genuine probe
+// failure.
+func TestFencedFailureReopensOnAdmittedProbeFailure(t *testing.T) {
+	cb := NewCircuitBreaker(1, 1, 1, 15*time.Millisecond, nil)
+	cb.RecordFailure("k")
+	time.Sleep(20 * time.Millisecond)
+	if !cb.Allow("k") {
+		t.Fatal("expected the HalfOpen probe to be admitted")
+	}
+	if !cb.RecordFailureFreshAt("k", time.Now()) {
+		t.Fatal("an admitted probe's failure is fresh evidence (returns true)")
+	}
+	if cb.State("k") != StateOpen {
+		t.Fatalf("an admitted probe's failure must re-open the circuit, got %v", cb.State("k"))
+	}
+}
+
 // TestStaleSuccessFreshAtCannotCloseHalfOpenCircuit pins the dispatch-age
 // guard (8c5722d1 item 4): completion evidence must postdate every state
 // transition. A success dispatched BEFORE the failure that opened the

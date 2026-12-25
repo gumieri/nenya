@@ -641,6 +641,59 @@ func (cb *CircuitBreaker) RecordSuccessFreshAt(key string, dispatchedAt time.Tim
 	return true
 }
 
+// RecordFailureFreshAt is the dispatch-fenced failure recording (NENYA-483,
+// mirroring RecordSuccessFreshAt): a failure observed from a dispatch that
+// predates the circuit's last state transition is stale in-flight evidence —
+// it must not count toward the threshold, re-open a recovered circuit, or
+// extend an Open circuit's cooldown against current-state decisions. A zero
+// dispatchedAt records unguarded (the documented fail-open for unmeasured
+// callers). Returns false when the evidence was rejected as stale.
+func (cb *CircuitBreaker) RecordFailureFreshAt(key string, dispatchedAt time.Time, cooldownOverride ...time.Duration) bool {
+	if dispatchedAt.IsZero() {
+		cb.RecordFailure(key, cooldownOverride...)
+		return true
+	}
+	cb.mu.Lock()
+	c := cb.circuits[key]
+	// c == nil is a circuit that never transitioned — nothing can be stale,
+	// so the failure records. Only an EXISTING circuit whose lastChange
+	// postdates the dispatch is stale (the failure raced a decision already
+	// made from fresher evidence).
+	if c != nil && dispatchedAt.Before(c.lastChange) {
+		cb.mu.Unlock()
+		return false
+	}
+	cb.mu.Unlock()
+	// Decision-then-act: a transition landing between this unlock and
+	// RecordFailure's re-lock counts the failure against the newer state —
+	// acceptable (the dispatch was in flight while the state was current);
+	// the window is microseconds against the unbounded queued-dispatch hole
+	// this guard closes.
+	cb.RecordFailure(key, cooldownOverride...)
+	return true
+}
+
+// RecordFailureWithStatusFreshAt is the dispatch-fenced mirror of
+// RecordFailureWithStatus (NENYA-483): a failure observed from a dispatch
+// that predates the circuit's last state transition is stale in-flight
+// evidence and is dropped (zero CooldownDecision) instead of re-opening a
+// recovered circuit or extending cooldown. A zero dispatchedAt delegates
+// unguarded. The status-informed cooldown decision is preserved for fresh
+// evidence.
+func (cb *CircuitBreaker) RecordFailureWithStatusFreshAt(key string, dispatchedAt time.Time, status int, body string) CooldownDecision {
+	if dispatchedAt.IsZero() {
+		return cb.RecordFailureWithStatus(key, status, body)
+	}
+	cb.mu.Lock()
+	c := cb.circuits[key]
+	if c != nil && dispatchedAt.Before(c.lastChange) {
+		cb.mu.Unlock()
+		return CooldownDecision{}
+	}
+	cb.mu.Unlock()
+	return cb.RecordFailureWithStatus(key, status, body)
+}
+
 // RecordSuccessWithModel records a successful request and clears the model
 // lock and backoff. The key parameter is the circuit breaker key
 // (agent:provider:model) and model is used for lock/backoff tracking.
