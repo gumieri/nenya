@@ -1960,7 +1960,16 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 
 	// Streaming keeps an unbounded context (bounded by the stream idle stall
 	// reader); non-streaming calls are bounded by the provider timeout.
-	upstreamCtx, upstreamCancel := upstreamRequestContext(r.Context(), gw, target, streaming)
+	clientCtx := r.Context()
+	if gw.Config.Governance.EffectiveStreamDisconnectGrace() > 0 {
+		// NENYA-484: with a disconnect grace the upstream outlives the
+		// client — decouple the dispatch context from client cancellation
+		// (values — trace, canary — are preserved). Streaming dispatches
+		// run unbounded by design; the stream is bounded by the grace
+		// drain and its own end, and the drain reaps it when it ends.
+		clientCtx = context.WithoutCancel(clientCtx)
+	}
+	upstreamCtx, upstreamCancel := upstreamRequestContext(clientCtx, gw, target, streaming)
 	req = req.WithContext(upstreamCtx)
 
 	startTime := time.Now()
