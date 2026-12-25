@@ -71,6 +71,75 @@ func TestFingerprintUnscoped_ExcludedFields(t *testing.T) {
 	}
 }
 
+// TestFingerprintPayloadScoped_ResponseAffectingKnobs pins NENYA-486: the
+// canonical key covers every response-affecting request knob — payloads
+// differing only in one of them must produce DISTINCT fingerprints (they
+// genuinely change the answer; the pre-fix ten-field subset served one
+// cached answer to different questions), while a difference in a
+// non-response-affecting metadata field must not (the exclusion contract —
+// unknown top-level fields are audited loudly upstream, NENYA-186).
+func TestFingerprintPayloadScoped_ResponseAffectingKnobs(t *testing.T) {
+	base := map[string]interface{}{
+		"model":    "gpt-4o",
+		"messages": []interface{}{map[string]interface{}{"role": "user", "content": "hi"}},
+	}
+	fingerprint := func(p map[string]interface{}) string {
+		return FingerprintPayloadScoped(p, "", "")
+	}
+	baseFp := fingerprint(base)
+	knobs := []struct {
+		field string
+		value interface{}
+	}{
+		{"seed", 42},
+		{"top_k", 0.7},
+		{"frequency_penalty", 0.5},
+		{"presence_penalty", 0.3},
+		{"logit_bias", map[string]interface{}{"123": 5}},
+		{"logprobs", true},
+		{"top_logprobs", 3.0},
+		{"n", 2.0},
+		{"parallel_tool_calls", false},
+		{"reasoning_effort", "high"},
+		{"reasoning", map[string]interface{}{"effort": "high"}},
+		{"thinking", map[string]interface{}{"type": "enabled", "budget_tokens": 1024}},
+		// Round-1 MAJOR: known-but-unaudited fields — the fingerprint
+		// runs BEFORE dispatch normalization, so the alias spelling
+		// itself must key.
+		{"max_completion_tokens", 1024},
+		{"prediction", map[string]interface{}{"content": "expected"}},
+		{"audio", map[string]interface{}{"voice": "alloy", "format": "mp3"}},
+		{"modalities", []interface{}{"text", "audio"}},
+		{"service_tier", "flex"},
+	}
+	for _, k := range knobs {
+		t.Run(k.field, func(t *testing.T) {
+			variant := make(map[string]interface{}, len(base)+1)
+			for kk, vv := range base {
+				variant[kk] = vv
+			}
+			variant[k.field] = k.value
+			if fingerprint(variant) == baseFp {
+				t.Fatalf("a payload differing only in %s must produce a DISTINCT fingerprint (wrong answers served otherwise)", k.field)
+			}
+		})
+	}
+
+	// Exclusion contract: metadata fields stay outside the key.
+	metadata := make(map[string]interface{}, len(base)+1)
+	for kk, vv := range base {
+		metadata[kk] = vv
+	}
+	metadata["user"] = "someone-else"
+	if fingerprint(metadata) != baseFp {
+		t.Fatal("a metadata-only difference must NOT change the fingerprint (the exclusion contract)")
+	}
+	// Determinism control.
+	if fingerprint(base) != baseFp {
+		t.Fatal("the base fingerprint must be deterministic")
+	}
+}
+
 func TestFingerprintUnscoped_EmptyPayload(t *testing.T) {
 	h := FingerprintPayloadScoped(map[string]interface{}{}, "", "")
 	if h == "" {

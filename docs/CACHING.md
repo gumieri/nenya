@@ -21,6 +21,27 @@ Exact-match caching is always enabled when `response_cache.enabled` is true. The
 - `response_format`
 - `stop`
 - `stream`
+- `frequency_penalty`
+- `presence_penalty`
+- `top_k`
+- `seed`
+- `logit_bias`
+- `logprobs`
+- `top_logprobs`
+- `n`
+- `parallel_tool_calls`
+- `reasoning_effort`
+- `reasoning`
+- `thinking`
+- `max_completion_tokens`
+- `prediction`
+- `audio`
+- `modalities`
+- `service_tier`
+
+**Key contract (NENYA-486):** the list above covers every response-affecting request knob — payloads differing only in one of them produce distinct keys (they genuinely change the answer). `max_completion_tokens` is keyed under its own spelling because the cache fingerprint runs BEFORE dispatch normalization hoists the alias onto `max_tokens`. Top-level fields OUTSIDE the list are excluded **by design**: `reasoning_content` on requests appears only inside `messages` (already keyed), unknown fields are audited loudly upstream (NENYA-186), and hashing the unknown residual would let clients fragment the cache with junk fields.
+
+**Invalidation (NENYA-486):** the key change is a one-time invalidation — but only for payloads carrying at least one of the newly keyed fields: those miss until TTL/LRU eviction clears them. Payloads whose key-relevant subset is unchanged produce the same hash as before and keep hitting. The semantic index keys on the same fingerprint family and invalidates identically.
 
 When a Bearer token is present, the fingerprint is `"auth:" + hex(sha256(sha256(token) ‖ sha256(policy scope))) + ":" + hex(sha256(canonical fields))` (the two digests are hashed as separate fixed-width values, so no token/scope pair can collide by delimiter placement); without one, `"p:" + hex(sha256(canonical fields))` (the unscoped form carries no identity and exists for tests/tooling only — every request path is authenticated, and a policy scope supplied without a token yields no cache key at all). The `auth:` segment partitions the semantic index, and identical requests (same model, messages, parameters, auth token, and policy scope) share entries.
 
