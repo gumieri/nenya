@@ -328,6 +328,7 @@ type Metrics struct {
 	// Parameter-compat metrics (NENYA-32)
 	paramRejectStrips  sync.Map
 	paramRejectRetries sync.Map
+	vendorCarves       sync.Map
 
 	// Error kind metrics
 	errorKinds sync.Map
@@ -2054,6 +2055,20 @@ func (m *Metrics) RecordParamRejectRetry(agent, provider, model string) {
 	e.value.Add(1)
 }
 
+// RecordVendorCarve records a vendor-bound continuation carve (NENYA-482):
+// encrypted reasoning content or thought signatures removed from a payload
+// re-dispatched to a target that cannot use them. Nil-safe.
+func (m *Metrics) RecordVendorCarve(provider, model string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.vendorCarves, map[string]string{
+		"provider": provider,
+		"model":    model,
+	})
+	e.value.Add(1)
+}
+
 // RecordSkillBlocksEnveloped records skill-shaped instruction blocks
 // enveloped as untrusted data by the skill interceptor (901e40cb).
 // Nil-safe; non-positive n is ignored.
@@ -2685,6 +2700,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Parameters dropped by param-compat rules or the reject-retry safety net.", &m.paramRejectStrips)
 	m.writeCounterMap(w, "nenya_param_reject_retries_total",
 		"Strip-and-retry attempts after upstream parameter rejections.", &m.paramRejectRetries)
+	m.writeCounterMap(w, "nenya_vendor_carves_total",
+		"Vendor-bound continuation carves (encrypted reasoning content, thought signatures) on re-dispatch.", &m.vendorCarves)
 	m.writeCounterMap(w, "nenya_error_kind_total",
 		"Total structured errors by kind and provider.", &m.errorKinds)
 	m.writeCounterMap(w, "nenya_cb_failures_total",
