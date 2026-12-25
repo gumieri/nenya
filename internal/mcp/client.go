@@ -216,6 +216,13 @@ func (c *Client) Initialize(ctx context.Context) error {
 		if err := c.cfg.OAuth.EnsureAuthorized(ctx); err != nil {
 			return fmt.Errorf("oauth: %w", err)
 		}
+		// NENYA-485: surface fence-persist durability debt at connect time
+		// — a nonzero count means a shutdown raced a rotation and the
+		// stored grant may be half-rotated (re-authorize to heal).
+		if n := c.cfg.OAuth.FencePersistFailures(); n > 0 {
+			c.logger.Warn("oauth session carries unresolved fence-persist failures; the stored grant may be half-rotated",
+				"count", n, "server", c.cfg.OAuth.ServerURL())
+		}
 	}
 	tr := c.currentTransport()
 	if err := tr.Connect(ctx); err != nil {
