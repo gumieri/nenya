@@ -1967,7 +1967,7 @@ func (p *Proxy) prepareAndSend(gw *gateway.NenyaGateway,
 	resp, err := gw.ClientForTarget(target).Do(req)
 	if err != nil {
 		upstreamCancel()
-		p.recordNetworkError(ctxLogger, gw, target, err, r, cooldownDuration)
+		p.recordNetworkError(ctxLogger, gw, target, err, r, cooldownDuration, startTime)
 		// Network failures are transient: retryable for a same-target repeat
 		// when no later target remains (bounded by the attempt cap).
 		return upstreamAction{Kind: actionContinue, Release: release, Retryable: true, UpstreamAttempted: true}
@@ -2012,14 +2012,14 @@ func wrapConcurrencyRelease(release func(), gw *gateway.NenyaGateway, provider, 
 // pollution) and real provider failures (connection refused, provider timeout on
 // child context). When the parent context is healthy but the error is
 // context-related, the provider timed out and RecordFailure is called.
-func (p *Proxy) recordNetworkError(ctxLogger *slog.Logger, gw *gateway.NenyaGateway, target routing.UpstreamTarget, err error, r *http.Request, cooldownDuration time.Duration) {
+func (p *Proxy) recordNetworkError(ctxLogger *slog.Logger, gw *gateway.NenyaGateway, target routing.UpstreamTarget, err error, r *http.Request, cooldownDuration time.Duration, dispatchedAt time.Time) {
 	if util.IsContextCanceled(err) {
 		// Provider timeout (DeadlineExceeded on child context) IS a provider failure.
 		// Client disconnect (parent context terminated) is NOT.
 		if r.Context().Err() == nil {
 			// Parent is healthy → child timed out → provider failure
 			ctxLogger.Warn("target network error (provider timeout)", "err", err)
-			gw.AgentState.RecordFailure(target, cooldownDuration)
+			gw.AgentState.RecordFailureFreshAt(target, dispatchedAt, cooldownDuration)
 			return
 		}
 		// Parent is also terminated → client disconnect, skip CB pollution
@@ -2028,7 +2028,7 @@ func (p *Proxy) recordNetworkError(ctxLogger *slog.Logger, gw *gateway.NenyaGate
 		return
 	}
 	ctxLogger.Warn("target network error", "err", err)
-	gw.AgentState.RecordFailure(target, cooldownDuration)
+	gw.AgentState.RecordFailureFreshAt(target, dispatchedAt, cooldownDuration)
 }
 
 // breakerGate applies the shared circuit-breaker gate to a target, returning
@@ -2167,7 +2167,7 @@ func handleAdapterRetryableError(ctxLogger *slog.Logger, target routing.Upstream
 	errClass := a.NormalizeError(action.Resp.StatusCode, action.Body)
 	if (errClass == adapter.ErrorRetryable || errClass == adapter.ErrorQuotaExhausted) && action.Resp.StatusCode >= 400 && action.Resp.StatusCode < 500 {
 		ctxLogger.Warn("adapter classified client error as retryable, trying next target", "error_class", errClass)
-		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, string(action.Body))
+		gw.AgentState.RecordFailureWithStatusFreshAt(target, action.DispatchAt, action.Resp.StatusCode, string(action.Body))
 		return true, errClass == adapter.ErrorQuotaExhausted
 	}
 	return false, false
@@ -2260,7 +2260,7 @@ func (p *Proxy) handleUpstreamError(gw *gateway.NenyaGateway,
 	// the model is genuinely unavailable on this target. Loosening that is a
 	// sticky-semantics change, not part of NENYA-168.
 	if idx+1 < len(targets) && isModelNotFoundError(action.Resp.StatusCode, errorBody) {
-		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, string(errorBody))
+		gw.AgentState.RecordFailureWithStatusFreshAt(target, action.DispatchAt, action.Resp.StatusCode, string(errorBody))
 		logWarnRetryable(ctxLogger, errorBody, gw, "model not found on this target, trying next target")
 		return retrySignalContinue, 0, false
 	}
@@ -2304,7 +2304,7 @@ func (p *Proxy) recordRetryable4xx(gw *gateway.NenyaGateway, ctxLogger *slog.Log
 			gw.AgentState.CB.RecordOpaqueFailure(target.CoolKey)
 		}
 	} else {
-		gw.AgentState.RecordFailureWithStatus(target, action.Resp.StatusCode, string(errorBody))
+		gw.AgentState.RecordFailureWithStatusFreshAt(target, action.DispatchAt, action.Resp.StatusCode, string(errorBody))
 	}
 	return true
 }

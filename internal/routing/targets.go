@@ -889,6 +889,31 @@ func (a *AgentState) RecordFailure(target UpstreamTarget, cooldownDuration time.
 	a.CB.RecordFailure(target.CoolKey, cooldownDuration)
 }
 
+// RecordFailureFreshAt records a failure fenced by its dispatch instant
+// (NENYA-483, mirroring RecordSuccessFreshAt): evidence from a dispatch
+// that predates the circuit's last transition is stale and is dropped —
+// a long-queued dispatch's failure must not re-open a recovered circuit
+// or extend cooldown against current-state decisions. BYOK targets and
+// empty CoolKeys stand down (NENYA-195). Returns false when the evidence
+// was stale-rejected or stood down.
+func (a *AgentState) RecordFailureFreshAt(target UpstreamTarget, dispatchedAt time.Time, cooldownDuration time.Duration) bool {
+	if target.CoolKey == "" || target.BYOK {
+		return false
+	}
+	return a.CB.RecordFailureFreshAt(target.CoolKey, dispatchedAt, cooldownDuration)
+}
+
+// RecordFailureWithStatusFreshAt records a status-classified failure fenced
+// by its dispatch instant (NENYA-483): stale in-flight evidence is dropped
+// with a zero decision instead of re-opening a recovered circuit. BYOK
+// targets and empty CoolKeys stand down (NENYA-195).
+func (a *AgentState) RecordFailureWithStatusFreshAt(target UpstreamTarget, dispatchedAt time.Time, status int, body string) resilience.CooldownDecision {
+	if target.CoolKey == "" || target.BYOK {
+		return resilience.CooldownDecision{}
+	}
+	return a.CB.RecordFailureWithStatusFreshAt(target.CoolKey, dispatchedAt, status, body)
+}
+
 // ExtendModelLock extends a target's model lock to cover at least until
 // (NENYA-398): upstream-declared windows flow into the model-lock
 // namespace at bench time so bench-driven rejections surface the
