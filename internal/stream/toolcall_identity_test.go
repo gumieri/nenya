@@ -144,3 +144,114 @@ func mustJSON(t *testing.T, v interface{}) string {
 	}
 	return string(b)
 }
+
+// TestToolCallIdentity_ReusedIndexStartsNewAccumulator pins NENYA-479: a
+// valid, not-yet-claimed ID arriving at an index whose accumulator belongs
+// to a different call marks a NEW tool call on a reused index — its
+// fragments are neither leaked through the seen-index passthrough nor
+// merged with the previous call's buffered arguments.
+func TestToolCallIdentity_ReusedIndexStartsNewAccumulator(t *testing.T) {
+	t.Run("new identity fragments are buffered and merged, not leaked", func(t *testing.T) {
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_a","function":{"name":"a","arguments":"{}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_b","function":{"arguments":"{\"x\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_b","function":{"name":"b","arguments":"1}"}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 2 {
+			t.Fatalf("expected exactly 2 complete tool calls (old + new), got %d: %v", len(tcs), tcs)
+		}
+		second, _ := tcs[1].(map[string]interface{})
+		if id, _ := second["id"].(string); id != "up_b" {
+			t.Fatalf("second call id = %q, want up_b", id)
+		}
+		fn, _ := second["function"].(map[string]interface{})
+		if name, _ := fn["name"].(string); name != "b" {
+			t.Fatalf("second call name = %v, want b", fn["name"])
+		}
+		if args, _ := fn["arguments"].(string); args != `{"x":1}` {
+			t.Fatalf("second call arguments = %q, want merged {\"x\":1}", args)
+		}
+	})
+
+	t.Run("abandoned pending arguments do not bleed into the new identity", func(t *testing.T) {
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_a","function":{"arguments":"{\"leak\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_b","function":{"name":"b","arguments":"1}"}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 1 {
+			t.Fatalf("expected exactly 1 tool call (the new identity), got %d", len(tcs))
+		}
+		first, _ := tcs[0].(map[string]interface{})
+		if id, _ := first["id"].(string); id != "up_b" {
+			t.Fatalf("call id = %q, want up_b", id)
+		}
+		fn, _ := first["function"].(map[string]interface{})
+		if args, _ := fn["arguments"].(string); args != "1}" {
+			t.Fatalf("new call arguments = %q, want exactly 1} with no bleed of {\"leak\":", args)
+		}
+	})
+
+	t.Run("same-identity continuations still pass through unglued", func(t *testing.T) {
+		// Regression guard for the normal split-arguments flow: later
+		// chunks with no id, or the same claimed id, are continuations —
+		// never mistaken for a new identity.
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_a","function":{"name":"a","arguments":"{\"a\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1,\"b\":2}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_a","function":{"arguments":""}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 3 {
+			t.Fatalf("continuation chunks must pass through: got %d tcs, want 3", len(tcs))
+		}
+	})
+
+	t.Run("args-first fragment without an id keeps its prefix through the late id", func(t *testing.T) {
+		// Regression pin for the round-1 blocker: fragment 1 has no id and
+		// buffers under the SYNTHESIZED id for the index; fragment 2 brings
+		// the late claimed id — the takeover must not drop the synthetic-id
+		// pending (it may be the same call's own prefix), or the prefix is
+		// silently lost and broken JSON ships to the tool.
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"cmd\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"up_b","function":{"name":"b","arguments":"1}"}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 1 {
+			t.Fatalf("expected exactly 1 merged tool call, got %d: %v", len(tcs), tcs)
+		}
+		only, _ := tcs[0].(map[string]interface{})
+		if id, _ := only["id"].(string); id != "up_b" {
+			t.Fatalf("call id = %q, want up_b (authoritative, no synthetic inheritance)", id)
+		}
+		fn, _ := only["function"].(map[string]interface{})
+		if args, _ := fn["arguments"].(string); args != `{"cmd":1}` {
+			t.Fatalf("call arguments = %q, want merged {\"cmd\":1} (prefix must survive the takeover)", args)
+		}
+	})
+
+	t.Run("new identity claims the index from a synthetic-id owner", func(t *testing.T) {
+		// Documentation pin: GREEN on both sides of the fix — complete
+		// id+name+args fragments forward identically pre/post takeover —
+		// but it fixes the expected synthetic-owner + claimed-new-identity
+		// outcome so a passthrough regression here cannot hide.
+		chunks := normalizeChunks(t, []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"a","arguments":"{}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_z","function":{"name":"z","arguments":"{}"}}]}}]}`,
+		})
+		tcs := toolCallsFrom(chunks, 0)
+		if len(tcs) != 2 {
+			t.Fatalf("expected both calls forwarded, got %d", len(tcs))
+		}
+		first, _ := tcs[0].(map[string]interface{})
+		if id, _ := first["id"].(string); id != util.SyntheticToolCallID(0) {
+			t.Fatalf("first call id = %q, want synthetic", id)
+		}
+		second, _ := tcs[1].(map[string]interface{})
+		if id, _ := second["id"].(string); id != "call_z" {
+			t.Fatalf("second call id = %q, want call_z", id)
+		}
+	})
+}
