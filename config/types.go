@@ -1123,10 +1123,12 @@ const DefaultResponseHeaderTimeoutSeconds = 30
 const DefaultReasoningHeaderWaitSeconds = 600
 
 // DefaultIdleConnTimeoutSeconds is the default transport-level idle
-// keep-alive pool timeout (NENYA-47). 90s is deliberately conservative:
-// it sits below every known provider horizon (Google Frontend ~240s),
-// so pooled connections are recycled before upstreams can RST them.
-const DefaultIdleConnTimeoutSeconds = 90
+// keep-alive pool timeout (NENYA-47). 60s (NENYA-488c, was 90s): Meta's
+// edge closes idle connections at ~70s, so 90s sat INSIDE a known
+// provider horizon — pooled connections died as RSTs mid-reuse. 60s
+// recycles before every known provider horizon (Google Frontend ~240s
+// included).
+const DefaultIdleConnTimeoutSeconds = 60
 
 // DefaultMaxIdleConnsPerHost is the fleet-level idle-connection pool floor
 // per host (754306f6), matching newUpstreamTransport's explicit value. Go's
@@ -1186,8 +1188,9 @@ func (p *Provider) EffectiveResponseHeaderTimeout() time.Duration {
 
 // EffectiveIdleConnTimeout resolves the transport-level idle keep-alive
 // pool timeout for this provider (NENYA-47): idle_conn_timeout_seconds
-// when positive, else DefaultIdleConnTimeoutSeconds (90s — conservative
-// below every known provider horizon, Google Frontend ~240s included).
+// when positive, else DefaultIdleConnTimeoutSeconds (60s — NENYA-488c:
+// Meta's edge closes idle connections at ~70s, so the pool recycles
+// before every known provider horizon, Google Frontend ~240s included).
 func (p *Provider) EffectiveIdleConnTimeout() time.Duration {
 	if p == nil {
 		return DefaultIdleConnTimeoutSeconds * time.Second
