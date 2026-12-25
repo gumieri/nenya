@@ -1069,6 +1069,23 @@ func mergePendingToolCall(tc map[string]interface{}, idx int, tcID string, fnArg
 }
 
 func bufferPendingToolCall(idx int, tcID string, fnArgsStr string, state *toolCallState, mutated *bool) {
+	// NENYA-496: argument-only continuation chunks arrive BEFORE the name
+	// for one identity (the aggregator wire shape this buffer exists for).
+	// Concatenate into the existing pending entry — the pre-fix overwrite
+	// kept only the LAST chunk and shipped broken JSON to the tool. The
+	// first id wins (later fragments carry no id). A fragment carrying a
+	// DIFFERENT valid id is the NENYA-479 takeover shape: it starts a new
+	// call (replace below), never merges across identities.
+	if p, ok := state.pending[idx]; ok {
+		if tcID == "" || util.IsSyntheticToolCallID(tcID) || tcID == p.id {
+			// Silent on each append (an aggregator can stream hundreds of
+			// args fragments before the name); the merge-on-name-arrival
+			// log below reports the final length once.
+			p.args += fnArgsStr
+			*mutated = true
+			return
+		}
+	}
 	state.pending[idx] = &pendingToolCall{
 		id:   tcID,
 		args: fnArgsStr,
