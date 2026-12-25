@@ -1,7 +1,6 @@
 package adapter
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -944,7 +943,9 @@ func (a *AnthropicAdapter) convertToolCallToUse(tc interface{}) map[string]inter
 
 	var input interface{}
 	if args, ok := fn["arguments"].(string); ok && args != "" {
-		_ = json.Unmarshal([]byte(args), &input)
+		// NENYA-477: decode with integer precision preserved — plain
+		// Unmarshal rounds integers above 2^53 into float64.
+		input, _ = util.DecodeJSONPrecise([]byte(args))
 	}
 	if input == nil {
 		input = map[string]interface{}{}
