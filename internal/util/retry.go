@@ -8,6 +8,8 @@ package util
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"math/rand"
 	"net/http"
@@ -64,6 +66,31 @@ func (e *PermanentError) Error() string { return e.Err.Error() }
 
 func (e *PermanentError) Unwrap() error { return e.Err }
 
+// isPermanentTLSError reports whether err is (or wraps) a TLS handshake
+// failure no retry can fix (NENYA-488): certificate verification (unknown
+// authority, expired, constraint violations) and hostname mismatches are
+// deterministic — a same-config retry re-fails and only burns the attempt
+// budget, exactly like a non-retryable 4xx.
+func isPermanentTLSError(err error) bool {
+	var verify *tls.CertificateVerificationError
+	if errors.As(err, &verify) {
+		return true
+	}
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
+		return true
+	}
+	var invalid x509.CertificateInvalidError
+	if errors.As(err, &invalid) {
+		return true
+	}
+	var unknown x509.UnknownAuthorityError
+	if errors.As(err, &unknown) {
+		return true
+	}
+	return false
+}
+
 func DoWithRetry(ctx context.Context, maxAttempts int, fn func() error) error {
 	if maxAttempts <= 1 {
 		return fn()
@@ -75,6 +102,9 @@ func DoWithRetry(ctx context.Context, maxAttempts int, fn func() error) error {
 			var perm *PermanentError
 			if errors.As(err, &perm) {
 				return err
+			}
+			if isPermanentTLSError(err) {
+				return &PermanentError{Err: err}
 			}
 			lastErr = err
 			if attempt == maxAttempts-1 {
@@ -122,6 +152,9 @@ func DoWithRetryResp(ctx context.Context, maxAttempts int, fn func() (*http.Resp
 			var perm *PermanentError
 			if errors.As(err, &perm) {
 				return nil, err
+			}
+			if isPermanentTLSError(err) {
+				return nil, &PermanentError{Err: err}
 			}
 			lastErr = err
 			if attempt == maxAttempts-1 {
