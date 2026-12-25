@@ -131,6 +131,10 @@ type Session struct {
 	// later Refresh calls refuse without a round-trip until a fresh
 	// Authorize clears the fence.
 	fenced bool
+	// fencePersistFailures counts fence-path token-persistence failures
+	// (NENYA-485): a shutdown racing a rotation can leave a half-rotated
+	// stored grant — the count is the operator-visible surface.
+	fencePersistFailures atomic.Uint64
 	// lastRefresh stamps the last COMPLETED attempt (success or
 	// failure) for the single-flight contract: a caller that entered
 	// BEFORE the attempt completed adopts its outcome without a second
@@ -259,7 +263,7 @@ func (s *Session) Refresh(ctx context.Context) error {
 	fresh, err := RefreshTokens(ctx, s.cfg.HTTPClient, meta, clientID, s.cfg.ClientSecret, refresh)
 	if err != nil {
 		var rejected *TokenRejectedError
-		if errors.As(err, &rejected) && rejected.Code == "invalid_grant" {
+		if errors.As(err, &rejected) && IsFenceWorthyRefreshRejection(rejected.Code) {
 			if ferr := s.fenceStaleGrant(refresh, err); ferr != nil {
 				return ferr
 			}
@@ -328,8 +332,23 @@ func (s *Session) fenceStaleGrant(posted string, cause error) error {
 	s.mu.Unlock()
 	err := fmt.Errorf("%w: %w", ErrGrantFenced, cause)
 	s.lastRefresh, s.lastRefreshErr = time.Now(), err
-	_ = s.persistTokens()
+	// NENYA-485: the persist is the fence's durability — a failure here
+	// (a shutdown racing the rotation) can leave a half-rotated stored
+	// grant. Surface it loudly instead of dropping it best-effort: the
+	// fence still latches in memory and the fence error still returns.
+	if perr := s.persistTokens(); perr != nil {
+		s.fencePersistFailures.Add(1)
+		slog.Warn("oauth: fence-path token persistence failed; a shutdown may leave a half-rotated stored grant",
+			"server", s.cfg.ServerURL, "err", perr)
+	}
 	return err
+}
+
+// FencePersistFailures reports how many fence-path token persistences have
+// failed since session creation (NENYA-485) — a nonzero count means a
+// shutdown may have left a half-rotated stored grant behind.
+func (s *Session) FencePersistFailures() uint64 {
+	return s.fencePersistFailures.Load()
 }
 
 // persistTokens writes the in-memory tokens through to the sealed store

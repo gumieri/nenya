@@ -87,7 +87,8 @@ func foldExpiresIn(raw json.RawMessage, t *StoredTokens) error {
 // TokenRejectedError is the RFC 6749 §5.2 error object the token
 // endpoint returned — a DEFINITIVE rejection (tokenPOST stops retrying
 // on it). Code is the OAuth error code (e.g. invalid_grant); the
-// refresh lifecycle fences on invalid_grant specifically.
+// refresh lifecycle fences via IsFenceWorthyRefreshRejection
+// (invalid_grant and invalid_scope — NENYA-485).
 type TokenRejectedError struct {
 	Code        string
 	Description string
@@ -101,20 +102,52 @@ func (e *TokenRejectedError) Error() string {
 }
 
 // tokenErrorOf extracts the RFC 6749 §5.2 error object's code and
-// description from a token-endpoint body. ok=false means the body is
-// not a definitive rejection (the caller retries transient shapes).
+// description from a token-endpoint body, normalizing the legacy "code"
+// field spelling some providers return instead of "error" (NENYA-485).
+// ok=false means the body is not a definitive rejection (the caller
+// retries transient shapes).
 func tokenErrorOf(body []byte) (code, desc string, ok bool) {
 	var probe struct {
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
+		Error            string          `json:"error"`
+		ErrorDescription string          `json:"error_description"`
+		Code             json.RawMessage `json:"code"`
 	}
-	if err := json.Unmarshal(body, &probe); err != nil || probe.Error == "" {
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return "", "", false
+	}
+	code = probe.Error
+	if code == "" {
+		// Legacy spelling: consult "code" only when it decodes to a
+		// non-empty string — a numeric code (a proxy's HTTP status echo)
+		// must not poison the RFC field's classification (round-1 MINOR:
+		// a typed string field made a hybrid body fail the whole probe).
+		var legacy string
+		if jerr := json.Unmarshal(probe.Code, &legacy); jerr == nil && legacy != "" {
+			code = legacy
+		}
+	}
+	if code == "" {
 		return "", "", false
 	}
 	if probe.ErrorDescription != "" {
-		return probe.Error, truncateRuneSafe(probe.ErrorDescription, maxErrorBytes), true
+		return code, truncateRuneSafe(probe.ErrorDescription, maxErrorBytes), true
 	}
-	return probe.Error, "", true
+	return code, "", true
+}
+
+// IsFenceWorthyRefreshRejection reports whether a token-endpoint rejection
+// code definitively kills the grant (NENYA-485): invalid_grant (RFC 6749
+// §5.2 — revoked, expired, or rotated) and invalid_scope — fenced-with-
+// reauth, because a grant whose scope can no longer be satisfied has no
+// refresh path; re-authorization is the only recovery. Everything else
+// (invalid_request, invalid_client, slow_down, ...) stays
+// transient-classified.
+func IsFenceWorthyRefreshRejection(code string) bool {
+	switch code {
+	case "invalid_grant", "invalid_scope":
+		return true
+	}
+	return false
 }
 
 // validateAuthorizeInputs checks the flow's mandatory inputs and the
