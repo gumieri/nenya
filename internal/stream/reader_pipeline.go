@@ -960,6 +960,15 @@ func processToolCallDelta(tcs []interface{}, state *toolCallState) ([]interface{
 			idx = pos
 		}
 
+		// NENYA-479: a valid, not-yet-claimed ID arriving at an index whose
+		// accumulator belongs to a different call marks a NEW call on a
+		// reused index. Reset that index's accumulator state first, so the
+		// new identity neither leaks through the seen-index passthrough
+		// below nor merges the previous call's buffered arguments.
+		if tcID, ok := tc["id"].(string); ok && util.ValidToolCallID(tcID) && !state.seenIDs[tcID] {
+			dropReusedIndexState(idx, tcID, state)
+		}
+
 		if state.seenIndices[idx] {
 			keep = append(keep, tc)
 			continue
@@ -1005,6 +1014,29 @@ func normalizeToolCallID(tc map[string]interface{}, idx int, state *toolCallStat
 	}
 	state.seenIDs[id] = true
 	return false
+}
+
+// dropReusedIndexState resets the per-index accumulator when a new call
+// identity claims an index already owned by a different call (NENYA-479):
+// the seen-index marker and any buffered arguments of the previous identity
+// are discarded so they can neither leak the fragment through the seen-index
+// passthrough nor bleed into the new call.
+//
+// Pending entries always carry a non-empty id — buffering happens after
+// normalizeToolCallID, which guarantees a claimed upstream id or the
+// synthetic id for the index — so a pending entry whose id is a claimed
+// upstream id different from the incoming one is PROVABLY another call and
+// is dropped. A synthetic-id pending entry is ambiguous (it may be the same
+// call's own args-first prefix, or an abandoned orphan): it is kept, so the
+// args-first/late-id wire keeps its buffered prefix (pinned by
+// TestToolCallIdentity_ReusedIndexStartsNewAccumulator). The tcID equality
+// guard is defensive: the caller only dispatches on unclaimed tcIDs, and a
+// claimed pending id can never equal an unclaimed one.
+func dropReusedIndexState(idx int, tcID string, state *toolCallState) {
+	if p, ok := state.pending[idx]; ok && p.id != tcID && !util.IsSyntheticToolCallID(p.id) {
+		delete(state.pending, idx)
+	}
+	delete(state.seenIndices, idx)
 }
 
 func handleToolCallWithName(tc map[string]interface{}, idx int, tcID string, fnArgsStr string, state *toolCallState, mutated *bool) {
