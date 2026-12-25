@@ -11,14 +11,15 @@ import (
 )
 
 // TestEffectiveIdleConnTimeout pins the NENYA-47 resolution: explicit
-// config wins, zero falls back to the 90s conservative default that sits
-// below every known provider keep-alive horizon (Google Frontend ~240s).
+// config wins, zero falls back to the 60s default (NENYA-488c, was 90s)
+// that recycles pooled connections before every known provider
+// keep-alive horizon — Meta's edge closes at ~70s, Google Frontend ~240s.
 func TestEffectiveIdleConnTimeout(t *testing.T) {
-	if got := (&config.Provider{}).EffectiveIdleConnTimeout(); got != 90*time.Second {
-		t.Errorf("zero config: expected 90s default, got %v", got)
+	if got := (&config.Provider{}).EffectiveIdleConnTimeout(); got != 60*time.Second {
+		t.Errorf("zero config: expected 60s default, got %v", got)
 	}
-	if got := (*config.Provider)(nil).EffectiveIdleConnTimeout(); got != 90*time.Second {
-		t.Errorf("nil provider: expected 90s default, got %v", got)
+	if got := (*config.Provider)(nil).EffectiveIdleConnTimeout(); got != 60*time.Second {
+		t.Errorf("nil provider: expected 60s default, got %v", got)
 	}
 	p := &config.Provider{IdleConnTimeoutSeconds: 210}
 	if got := p.EffectiveIdleConnTimeout(); got != 210*time.Second {
