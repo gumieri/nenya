@@ -16,6 +16,34 @@ var cacheableFields = []string{
 	"model", "messages", "temperature", "top_p",
 	"max_tokens", "tools", "tool_choice", "response_format", "stop",
 	"stream",
+	// NENYA-486: every response-affecting knob — payloads differing only
+	// in these served one cached answer to different questions. Metadata
+	// (user, metadata, stream_options) stays excluded BY DESIGN: the
+	// NENYA-186 unknown-field audit covers the surprise vector upstream,
+	// and hashing the residual would let clients fragment the cache with
+	// junk fields. The key change is a one-time invalidation: existing
+	// entries simply miss until TTL/LRU eviction clears them.
+	"frequency_penalty", "presence_penalty", "top_k", "seed",
+	"logit_bias", "logprobs", "top_logprobs", "n", "parallel_tool_calls",
+	"reasoning_effort", "reasoning", "thinking",
+	// Round-1 MAJOR: fields the NENYA-186 audit knows but never audits
+	// (known fields are outside the audit's report surface) that still
+	// affect the answer — max_completion_tokens (the alias is hoisted
+	// onto max_tokens only at dispatch normalization, AFTER the cache
+	// fingerprint, so the pre-normalized spelling must key), prediction
+	// (predicted outputs steer generation), audio/modalities (the
+	// response modality — replaying a text answer to an audio request
+	// is a wrong-shape answer), service_tier (flex/priority differ in
+	// routing and can differ in output).
+	"max_completion_tokens", "prediction", "audio", "modalities",
+	"service_tier",
+	// reasoning_content is deliberately NOT keyed at top level: on
+	// requests it appears only INSIDE messages (the DeepSeek echo),
+	// which messages already covers.
+	//
+	// One contract with the NENYA-486 block above: a field added here
+	// or there extends the same key — keep both blocks in sync and the
+	// docs/CACHING.md list aligned with the slice.
 }
 
 // FingerprintPayloadScoped returns the cache fingerprint over the payload's
