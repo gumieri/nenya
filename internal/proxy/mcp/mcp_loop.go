@@ -162,6 +162,21 @@ func serverInjectedTools(h Host, gw *gateway.NenyaGateway, serverName string, re
 		gw.Metrics.RecordMCPServerStatus(serverName, gateway.MCPServerStatusStale)
 		gw.Metrics.RecordMCPStaleCatalogServe(serverName)
 	}
+	// NENYA-487: re-verify the live definitions against the server's
+	// configured digests at EVERY injection — drift between discovery
+	// and a later turn never reaches the upstream. The filter sits AFTER
+	// the status marks above (review round 1: the stale→ok recovery
+	// transition must fire regardless of the digest verdict — a
+	// digest-refused server still reports transport truth), and only an
+	// ACTIVE verdict short-circuits the injection; a legitimately empty
+	// set never reaches this branch (the policy check above returns
+	// first).
+	granted, digestVerdict := filterToolDigests(gw, serverName, agentName, granted)
+	if len(granted) == 0 && (digestVerdict.Refused || len(digestVerdict.Dropped) > 0) {
+		gw.Logger.Debug("MCP server exposes no tools after the digest verification",
+			"server", serverName, "agent", agentName)
+		return nil, nil
+	}
 	granted = selectConversationTools(gw, req, serverName, granted)
 	// Build from the registry so the advertised function name and the
 	// dispatch key are the same string (NENYA-172).

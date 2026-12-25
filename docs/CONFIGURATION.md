@@ -733,6 +733,8 @@ Server-pattern table (under each `mcp_servers.<name>` entry):
 | --------------- | ------- | ----------- |
 | `tool_include`  | —       | Patterns over the server's OWN tool names (the raw name, the same one `allowed_tools` grants — not the advertised `server__tool`): `*`/`?` globs, or an exact name when neither appears. When non-empty, ONLY matching tools are injected. |
 | `tool_exclude`  | —       | Patterns (same grammar and name space); matching tools are never injected. Exclude always wins over include. |
+| `tool_digests`  | —       | Tool-definition integrity digests (NENYA-487): tool name → expected SHA-256 digest (64-char lowercase hex, the `mcp.ToolDigest` output over name, description, and the full input schema). Re-verified at EVERY injection — a definition that drifted between discovery and a later turn (server compromise, a buggy deploy, transport tampering) is never injected. Tools without a configured digest pass: the mechanism is opt-in per tool. Mismatches WARN and count in `nenya_mcp_tool_digest_mismatch_total{server, action}`. Validated at load (hex shape; unknown names are simply never matched). |
+| `digest_action` | `drop`  | The response to a digest mismatch (NENYA-487): `drop` removes the mismatching tool only (a compute failure also drops — fail closed); `drop_all` refuses the server's ENTIRE tool set for the request — for operators who treat any drift as server compromise. |
 
 Agent knobs (`agents.<name>.mcp`):
 
