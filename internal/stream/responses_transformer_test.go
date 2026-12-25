@@ -514,3 +514,89 @@ func TestResponsesErrorThenContentCutFallsBackToCut(t *testing.T) {
 		t.Fatal("content was streamed — not an empty stream")
 	}
 }
+
+// TestResponsesTransformer_RefusalTerminalClassifiesContentFilter pins
+// NENYA-480 prong 2 (NENYA-27): a Responses stream whose delivered output is
+// a refusal must close with the refusal-class finish_reason spelling
+// ("content_filter"), not "stop" — otherwise the response-cache gate treats
+// the refusal as a complete answer and caches it. Content was delivered
+// (the refusal deltas flowed through as content), so the terminal is the
+// outcome: never an error frame, never re-dispatched.
+func TestResponsesTransformer_RefusalTerminalClassifiesContentFilter(t *testing.T) {
+	tr := NewResponsesTransformer()
+	ctx := context.Background()
+
+	finishReason := func(t *testing.T, chunk map[string]interface{}) string {
+		t.Helper()
+		choices, _ := chunk["choices"].([]interface{})
+		if len(choices) == 0 {
+			t.Fatalf("terminal chunk carries no choices: %v", chunk)
+		}
+		choice, _ := choices[0].(map[string]interface{})
+		reason, _ := choice["finish_reason"].(string)
+		return reason
+	}
+
+	t.Run("refusal deltas then completed", func(t *testing.T) {
+		if _, consumed := consume(t, tr, ctx, `{"type":"response.created","response":{"id":"resp_r","model":"gpt-6-luna"}}`); !consumed {
+			t.Fatal("response.created must be consumed")
+		}
+		out, consumed := consume(t, tr, ctx, `{"type":"response.refusal.delta","item_id":"msg_1","delta":"I can't help with that."}`)
+		if consumed {
+			t.Fatal("refusal deltas are content — they must emit a chunk")
+		}
+		if delta := firstDelta(t, mustChunk(t, out)); delta["content"] != "I can't help with that." {
+			t.Fatalf("refusal text must stream as content, got %v", delta["content"])
+		}
+		out, consumed = consume(t, tr, ctx, `{"type":"response.completed","response":{"id":"resp_r","status":"completed","output":[{"type":"refusal","content":"I can't help with that."}],"usage":{"input_tokens":10,"output_tokens":8,"total_tokens":18}}}`)
+		if consumed {
+			t.Fatal("response.completed must emit the terminal chunk")
+		}
+		if reason := finishReason(t, mustChunk(t, out)); reason != "content_filter" {
+			t.Fatalf("a refusal-completed response must close with finish_reason content_filter, got %q (\"stop\" would let the cache gate cache a refusal)", reason)
+		}
+	})
+
+	t.Run("refusal output item without deltas", func(t *testing.T) {
+		tr2 := NewResponsesTransformer()
+		if _, consumed := consume(t, tr2, ctx, `{"type":"response.created","response":{"id":"resp_r2","model":"gpt-6-luna"}}`); !consumed {
+			t.Fatal("response.created must be consumed")
+		}
+		out, consumed := consume(t, tr2, ctx, `{"type":"response.completed","response":{"id":"resp_r2","status":"completed","output":[{"type":"refusal","content":"No."}]}}`)
+		if consumed {
+			t.Fatal("response.completed must emit the terminal chunk")
+		}
+		if reason := finishReason(t, mustChunk(t, out)); reason != "content_filter" {
+			t.Fatalf("a completed refusal output item must classify content_filter, got %q", reason)
+		}
+	})
+
+	t.Run("plain completion still stops and tool calls still win", func(t *testing.T) {
+		tr3 := NewResponsesTransformer()
+		consume(t, tr3, ctx, `{"type":"response.created","response":{"id":"resp_3","model":"gpt-6-luna"}}`)
+		out, _ := consume(t, tr3, ctx, `{"type":"response.completed","response":{"id":"resp_3","status":"completed"}}`)
+		if reason := finishReason(t, mustChunk(t, out)); reason != "stop" {
+			t.Fatalf("a plain completion must keep finish_reason stop, got %q", reason)
+		}
+
+		tr4 := NewResponsesTransformer()
+		consume(t, tr4, ctx, `{"type":"response.created","response":{"id":"resp_4","model":"gpt-6-luna"}}`)
+		consume(t, tr4, ctx, `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","name":"f","arguments":"{}"}}`)
+		out, _ = consume(t, tr4, ctx, `{"type":"response.completed","response":{"id":"resp_4","status":"completed"}}`)
+		if reason := finishReason(t, mustChunk(t, out)); reason != "tool_calls" {
+			t.Fatalf("a tool-call completion without refusal must keep finish_reason tool_calls, got %q", reason)
+		}
+	})
+
+	t.Run("content_filter incomplete still classifies", func(t *testing.T) {
+		tr5 := NewResponsesTransformer()
+		consume(t, tr5, ctx, `{"type":"response.created","response":{"id":"resp_5","model":"gpt-6-luna"}}`)
+		out, consumed := consume(t, tr5, ctx, `{"type":"response.incomplete","response":{"id":"resp_5","status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`)
+		if consumed {
+			t.Fatal("response.incomplete must emit the terminal chunk")
+		}
+		if reason := finishReason(t, mustChunk(t, out)); reason != "content_filter" {
+			t.Fatalf("content_filter incomplete_details must keep classifying content_filter, got %q", reason)
+		}
+	})
+}

@@ -34,6 +34,10 @@ type ResponsesTransformer struct {
 	nextToolIndex int
 	// sawToolCall drives finish_reason on the terminal event.
 	sawToolCall bool
+	// sawRefusal latches refusal output (refusal.delta frames) so the
+	// terminal finish_reason classifies content_filter instead of stop —
+	// the NENYA-27 cache gate keys on that spelling (NENYA-480).
+	sawRefusal bool
 	// usage caches the terminal event's usage object (already in the chat
 	// spelling) so it rides the finish chunk.
 	usage map[string]interface{}
@@ -195,6 +199,12 @@ func (t *ResponsesTransformer) handleOutputItemAdded(event map[string]interface{
 // function-call arguments → positional tool_calls increments.
 func (t *ResponsesTransformer) handleResponsesDelta(eventType string, event map[string]interface{}) ([]byte, error) {
 	deltaText, _ := event["delta"].(string)
+	if eventType == "response.refusal.delta" {
+		// Refusal text streams as content (it was delivered), but the
+		// terminal must classify content_filter so the NENYA-27 cache gate
+		// never caches the refusal as a complete answer (NENYA-480).
+		t.sawRefusal = true
+	}
 	if eventType == "response.function_call_arguments.delta" {
 		idx, known := t.toolIndexFor(event)
 		if !known {
@@ -252,6 +262,14 @@ func (t *ResponsesTransformer) handleTerminal(eventType string, response map[str
 func (t *ResponsesTransformer) terminalFinishReason(eventType string, response map[string]interface{}) string {
 	switch eventType {
 	case "response.completed":
+		// Refusal dominates (NENYA-480): the safety class is the
+		// response's terminal truth, and the NENYA-27 cache gate refuses
+		// to cache a "content_filter" terminal — "stop" would cache the
+		// refusal as a complete answer. Content was delivered (deltas
+		// streamed), so this is the outcome, never a re-dispatch signal.
+		if t.sawRefusal || responsesOutputHasRefusal(response) {
+			return "content_filter"
+		}
 		if t.sawToolCall {
 			return "tool_calls"
 		}
@@ -266,6 +284,29 @@ func (t *ResponsesTransformer) terminalFinishReason(eventType string, response m
 		}
 		return "length"
 	}
+}
+
+// responsesOutputHasRefusal reports whether the terminal response's output
+// array carries a refusal item — a completed response whose entire output is
+// the refusal, without any refusal.delta frames having streamed (NENYA-480).
+func responsesOutputHasRefusal(response map[string]interface{}) bool {
+	if response == nil {
+		return false
+	}
+	items, ok := response["output"].([]interface{})
+	if !ok {
+		return false
+	}
+	for _, raw := range items {
+		item, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if typ, _ := item["type"].(string); typ == "refusal" {
+			return true
+		}
+	}
+	return false
 }
 
 // handleFailure surfaces the upstream failure as a chat error frame — the
