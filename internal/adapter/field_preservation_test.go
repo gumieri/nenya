@@ -8,19 +8,20 @@ import (
 
 // TestFieldPreservationAdapterConversions pins the conversion-pair half of
 // the NENYA-151 invariant: a client-set sampling knob crosses
-// OpenAI→Anthropic verbatim (or maps to the documented target-equivalent),
-// and the reasoning_effort→thinking mapping never overwrites a client-set
-// thinking config.
+// OpenAI→Anthropic verbatim (or maps to the documented target-equivalent)
+// WHEN thinking is not enabled, and the reasoning_effort→thinking mapping
+// never overwrites a client-set thinking config. With thinking enabled the
+// API rejects temperature/top_p and forced tool_choice outright, so those
+// knobs resolve instead of crossing (NENYA-481) — shipping them verbatim was
+// a guaranteed 400.
 func TestFieldPreservationAdapterConversions(t *testing.T) {
 	a := NewAnthropicAdapter()
 	openai := map[string]interface{}{
-		"model":            "claude-sonnet-4",
-		"max_tokens":       float64(1024),
-		"temperature":      0.42,
-		"top_p":            0.9,
-		"stop":             []interface{}{"END"},
-		"reasoning_effort": "high",
-		"thinking":         map[string]interface{}{"type": "enabled", "budget_tokens": 2048},
+		"model":       "claude-sonnet-4",
+		"max_tokens":  float64(1024),
+		"temperature": 0.42,
+		"top_p":       0.9,
+		"stop":        []interface{}{"END"},
 	}
 	converted := a.ConvertOpenAIToAnthropicBody(openai, "claude-sonnet-4", false, CacheOpts{})
 
@@ -36,12 +37,31 @@ func TestFieldPreservationAdapterConversions(t *testing.T) {
 	if _, ok := converted["stop_sequences"]; !ok {
 		t.Fatal("stop must map to stop_sequences")
 	}
-	thinking, ok := converted["thinking"].(map[string]interface{})
+
+	// Client thinking wins over the reasoning_effort mapping, and the
+	// sampling knobs resolve under it (NENYA-481) instead of crossing.
+	thinkingClient := map[string]interface{}{
+		"model":            "claude-sonnet-4",
+		"max_tokens":       float64(1024),
+		"temperature":      0.42,
+		"top_p":            0.9,
+		"stop":             []interface{}{"END"},
+		"reasoning_effort": "high",
+		"thinking":         map[string]interface{}{"type": "enabled", "budget_tokens": 2048},
+	}
+	thinkingBody := a.ConvertOpenAIToAnthropicBody(thinkingClient, "claude-sonnet-4", false, CacheOpts{})
+	thinking, ok := thinkingBody["thinking"].(map[string]interface{})
 	if !ok {
-		t.Fatalf("the client's thinking config must survive conversion: %#v", converted["thinking"])
+		t.Fatalf("the client's thinking config must survive conversion: %#v", thinkingBody["thinking"])
 	}
 	if thinking["budget_tokens"] != 2048 {
 		t.Fatalf("the client's thinking config must win over the reasoning_effort mapping: %#v", thinking)
+	}
+	if _, has := thinkingBody["temperature"]; has {
+		t.Fatalf("temperature must resolve under thinking (the API rejects the pair), got %v", thinkingBody["temperature"])
+	}
+	if _, has := thinkingBody["top_p"]; has {
+		t.Fatalf("top_p must resolve under thinking, got %v", thinkingBody["top_p"])
 	}
 	// Anthropic-shaped only: a zai-shaped map (the shape the sanitize hooks
 	// inject into the shared failover payload) must be dropped, not carried
@@ -57,7 +77,7 @@ func TestFieldPreservationAdapterConversions(t *testing.T) {
 	// Copied, not aliased: mutating the converted body must not touch the
 	// caller's payload (reused across failover targets).
 	thinking["budget_tokens"] = 999999
-	if openai["thinking"].(map[string]interface{})["budget_tokens"] != 2048 {
+	if thinkingClient["thinking"].(map[string]interface{})["budget_tokens"] != 2048 {
 		t.Fatal("the conversion aliased the caller's thinking map")
 	}
 }

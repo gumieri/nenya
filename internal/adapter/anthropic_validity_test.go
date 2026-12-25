@@ -1,0 +1,174 @@
+package adapter
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+// NENYA-481 pins: Anthropic request validity — the converter must not
+// forward shapes the upstream API rejects (empty text blocks, the OpenAI
+// "required" tool_choice spelling) and must resolve thinking-vs-sampling
+// conflicts instead of shipping a guaranteed 400.
+
+// TestConvertToolChoice_RequiredMapsToAny pins the tool_choice spelling
+// translation: the Anthropic wire has no "required" type (auto / any /
+// tool), so the OpenAI spelling must map to "any" — forwarding it verbatim
+// is an upstream 400.
+func TestConvertToolChoice_RequiredMapsToAny(t *testing.T) {
+	a := &AnthropicAdapter{}
+
+	anthropic := map[string]interface{}{}
+	a.convertToolChoice("required", anthropic)
+	tc, _ := anthropic["tool_choice"].(map[string]interface{})
+	if tc == nil || tc["type"] != "any" {
+		t.Fatalf("tool_choice required = %v, want {type: any} (the Anthropic spelling)", anthropic["tool_choice"])
+	}
+
+	anthropic = map[string]interface{}{}
+	a.convertToolChoice("auto", anthropic)
+	if tc, _ := anthropic["tool_choice"].(map[string]interface{}); tc == nil || tc["type"] != "auto" {
+		t.Fatalf("tool_choice auto = %v, want {type: auto}", anthropic["tool_choice"])
+	}
+
+	anthropic = map[string]interface{}{"tool_choice": map[string]interface{}{"type": "auto"}}
+	a.convertToolChoice("none", anthropic)
+	if _, has := anthropic["tool_choice"]; has {
+		t.Fatalf("tool_choice none must be deleted, got %v", anthropic["tool_choice"])
+	}
+
+	anthropic = map[string]interface{}{}
+	a.convertToolChoice(map[string]interface{}{"function": map[string]interface{}{"name": "f"}}, anthropic)
+	if tc, _ := anthropic["tool_choice"].(map[string]interface{}); tc == nil || tc["type"] != "tool" || tc["name"] != "f" {
+		t.Fatalf("named tool_choice = %v, want {type: tool, name: f}", anthropic["tool_choice"])
+	}
+}
+
+// TestThinkingConflictsNormalized pins the thinking-vs-sampling resolution:
+// once thinking is enabled on the outbound Anthropic request (injected from
+// reasoning_effort or passed through), temperature/top_p must be dropped and
+// forced tool_choice downgraded to auto — the API rejects the combination,
+// so shipping it verbatim is a guaranteed 400.
+func TestThinkingConflictsNormalized(t *testing.T) {
+	a := &AnthropicAdapter{}
+	convert := func(t *testing.T, openai map[string]interface{}) map[string]interface{} {
+		t.Helper()
+		raw, err := json.Marshal(openai)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]interface{}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		return a.convertOpenAIToAnthropic(decoded, "claude-sonnet-5", false, CacheOpts{})
+	}
+
+	t.Run("reasoning_effort plus sampling and forced choice", func(t *testing.T) {
+		out := convert(t, map[string]interface{}{
+			"model":            "claude-sonnet-5",
+			"reasoning_effort": "medium",
+			"temperature":      0.2,
+			"top_p":            0.9,
+			"tool_choice":      "required",
+			"max_tokens":       1024,
+			"messages":         []interface{}{map[string]interface{}{"role": "user", "content": "hi"}},
+			"tools":            []interface{}{map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "f"}}},
+		})
+		if _, ok := out["thinking"]; !ok {
+			t.Fatal("thinking must be injected from reasoning_effort")
+		}
+		if _, has := out["temperature"]; has {
+			t.Fatalf("temperature must be dropped under thinking (API rejects the pair), got %v", out["temperature"])
+		}
+		if _, has := out["top_p"]; has {
+			t.Fatalf("top_p must be dropped under thinking, got %v", out["top_p"])
+		}
+		if tc, _ := out["tool_choice"].(map[string]interface{}); tc == nil || tc["type"] != "auto" {
+			t.Fatalf("forced tool_choice must downgrade to auto under thinking, got %v", out["tool_choice"])
+		}
+	})
+
+	t.Run("sampling without thinking is preserved", func(t *testing.T) {
+		out := convert(t, map[string]interface{}{
+			"model":       "claude-sonnet-5",
+			"temperature": 0.2,
+			"top_p":       0.9,
+			"tool_choice": "required",
+			"max_tokens":  1024,
+			"messages":    []interface{}{map[string]interface{}{"role": "user", "content": "hi"}},
+			"tools":       []interface{}{map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "f"}}},
+		})
+		if _, ok := out["thinking"]; ok {
+			t.Fatal("no reasoning_effort: thinking must not be injected")
+		}
+		if v, _ := out["temperature"].(float64); v != 0.2 {
+			t.Fatalf("temperature without thinking must survive, got %v", out["temperature"])
+		}
+		if tc, _ := out["tool_choice"].(map[string]interface{}); tc == nil || tc["type"] != "any" {
+			t.Fatalf("forced tool_choice without thinking must map to the Anthropic any spelling, got %v", out["tool_choice"])
+		}
+	})
+}
+
+// TestBuildContentBlocksSkipsEmptyText pins the content-array discipline:
+// the string path already skips empty text and falls back to the empty
+// placeholder, but the array path forwarded parts verbatim — an empty text
+// block reaches the API, which rejects it ("String should have at least 1
+// character"). Non-string text values coerce to their string rendering
+// rather than forwarding a guaranteed-400 shape.
+func TestBuildContentBlocksSkipsEmptyText(t *testing.T) {
+	a := &AnthropicAdapter{}
+
+	t.Run("empty text part is skipped", func(t *testing.T) {
+		out := a.buildContentBlocks(map[string]interface{}{
+			"role": "user",
+			"content": []interface{}{
+				map[string]interface{}{"type": "text", "text": ""},
+				map[string]interface{}{"type": "text", "text": "real"},
+			},
+		})
+		if len(out) != 1 {
+			t.Fatalf("empty text part must be skipped, got %d blocks: %v", len(out), out)
+		}
+		if b, _ := out[0].(map[string]interface{}); b["text"] != "real" {
+			t.Fatalf("surviving block = %v, want the real text", out[0])
+		}
+	})
+
+	t.Run("whitespace-only array still yields the placeholder", func(t *testing.T) {
+		out := a.buildContentBlocks(map[string]interface{}{
+			"role": "user",
+			"content": []interface{}{
+				map[string]interface{}{"type": "text", "text": "   "},
+			},
+		})
+		if len(out) != 1 {
+			t.Fatalf("placeholder fallback expected, got %d blocks: %v", len(out), out)
+		}
+		if b, _ := out[0].(map[string]interface{}); b["type"] != "text" || b["text"] == "" {
+			t.Fatalf("placeholder block = %v, want a non-empty text block", out[0])
+		}
+	})
+
+	t.Run("non-string text coerces to its rendering", func(t *testing.T) {
+		out := a.buildContentBlocks(map[string]interface{}{
+			"role": "user",
+			"content": []interface{}{
+				map[string]interface{}{"type": "text", "text": 123},
+			},
+		})
+		if len(out) != 1 {
+			t.Fatalf("coerced block expected, got %d blocks: %v", len(out), out)
+		}
+		if b, _ := out[0].(map[string]interface{}); b["text"] != "123" {
+			t.Fatalf("non-string text must coerce to its rendering, got %v", out[0])
+		}
+	})
+
+	t.Run("empty string content keeps the placeholder guard", func(t *testing.T) {
+		out := a.buildContentBlocks(map[string]interface{}{"role": "user", "content": ""})
+		if len(out) != 1 {
+			t.Fatalf("placeholder fallback expected, got %d blocks: %v", len(out), out)
+		}
+	})
+}
