@@ -203,6 +203,19 @@ func RedactURLQueryCredentials(raw string) string {
 	return u.String()
 }
 
+// SafeURL is the single choke point for any URL that reaches a log line
+// or an operator-readable error string: it composes BOTH redaction axes
+// — userinfo credentials (NENYA-145) and credential-shaped query
+// parameters (NENYA-476). Composition order matters: the userinfo
+// sentinel makes the URL unparseable, and RedactURLQueryCredentials
+// fails closed on unparseable URLs by replacing the whole query — so
+// userinfo MUST run first. Before NENYA-476 only the two MCP transport
+// log sites composed both axes by hand; every other URL site redacted
+// one axis or none.
+func SafeURL(raw string) string {
+	return RedactURLQueryCredentials(RedactURLUserinfo(raw))
+}
+
 // ValidateProxyURL checks a configured egress proxy URL, rejecting an
 // unparseable URL, a missing host, or an unsupported scheme at startup
 // rather than at first dial.

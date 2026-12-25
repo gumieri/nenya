@@ -350,7 +350,7 @@ func (t *HTTPTransport) Connect(ctx context.Context) error {
 	// NENYA-145: redact userinfo before echoing a configured URL.
 	// NENYA-369: credential-shaped query values are redacted too — Z.AI's
 	// legacy MCP SSE fallback puts the API key in the URL query.
-	t.cfg.Logger.Debug("connecting to MCP SSE endpoint", "url", netutil.RedactURLQueryCredentials(netutil.RedactURLUserinfo(sseURLStr)))
+	t.cfg.Logger.Debug("connecting to MCP SSE endpoint", "url", netutil.SafeURL(sseURLStr))
 
 	// The SSE stream lifetime is owned by the transport (streamCtx, canceled
 	// only by Close) so a short-lived caller context (e.g. Initialize's)
@@ -444,7 +444,7 @@ func (t *HTTPTransport) Connect(ctx context.Context) error {
 	t.sseCancel = sseCancel
 	t.mu.Unlock()
 
-	t.cfg.Logger.Debug("received MCP session endpoint", "endpoint", endpointURL)
+	t.cfg.Logger.Debug("received MCP session endpoint", "endpoint", netutil.SafeURL(endpointURL))
 
 	t.readLoopStarted.Store(true)
 	go func() {
@@ -566,7 +566,7 @@ func readSSEInitialEndpoint(ctx context.Context, reader *bufio.Reader, baseURL *
 			// endpoint URL instead of the spec's JSON object. Logged at Warn
 			// because it yields an unverifiable endpoint; compliant servers
 			// never hit this path.
-			logger.Warn("non-JSON SSE endpoint event, treating raw data as endpoint", "data", data)
+			logger.Warn("non-JSON SSE endpoint event, treating raw data as endpoint", "data", netutil.SafeURL(data))
 			parsed.Endpoint = data
 		}
 
@@ -594,7 +594,7 @@ func readSSEInitialEndpoint(ctx context.Context, reader *bufio.Reader, baseURL *
 			}
 			logger.Warn("MCP server sent endpoint with unexpected origin, rejecting",
 				"expected_origin", baseURL.Scheme+"://"+baseURL.Host,
-				"got_origin", gotScheme+"://"+gotHost, "endpoint", endpointURL)
+				"got_origin", gotScheme+"://"+gotHost, "endpoint", netutil.SafeURL(endpointURL))
 			return "", fmt.Errorf("MCP session endpoint origin mismatch: expected %s://%s, got %s://%s",
 				baseURL.Scheme, baseURL.Host, gotScheme, gotHost)
 		}
@@ -1208,7 +1208,7 @@ func (t *HTTPTransport) parseAndValidateEndpoint(data string) (string, bool) {
 	if epURL.Host != baseHost || epURL.Scheme != scheme {
 		t.cfg.Logger.Warn("MCP server sent dynamic endpoint with unexpected origin, rejecting",
 			"expected_origin", scheme+"://"+baseHost,
-			"got_origin", epURL.Scheme+"://"+epURL.Host, "endpoint", parsed.Endpoint)
+			"got_origin", epURL.Scheme+"://"+epURL.Host, "endpoint", netutil.SafeURL(parsed.Endpoint))
 		return "", false
 	}
 	return endpointURL, true

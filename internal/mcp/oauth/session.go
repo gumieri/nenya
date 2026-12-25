@@ -492,6 +492,14 @@ func (s *Session) runAuthorizeFlow(ctx context.Context, listener *LoopbackRedire
 	if s.cfg.OnAuthorizeURL != nil {
 		s.cfg.OnAuthorizeURL(authorizeURL)
 	}
+	// NENYA-476 exemption (deliberate): the authorization URL is FUNCTIONAL
+	// output — the operator must open it verbatim to complete the grant —
+	// so the query-credential redactor would break grants whose IdP uses
+	// credential-shaped keys (e.g. ?key=) as routing hints. Nenya-side
+	// credentials never ride the authorize URL (the client secret is a
+	// token-POST Basic credential), so the raw-URL leak class here is
+	// limited to values a hostile metadata document planted in its OWN
+	// link — attacker-chosen text, not a nenya secret.
 	s.cfg.Logger.Warn("MCP OAuth: visit the authorization URL to grant access",
 		"server", s.cfg.ServerURL, "authorize_url", authorizeURL)
 

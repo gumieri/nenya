@@ -94,7 +94,7 @@ func (t *originPinnedTransport) RoundTrip(req *http.Request) (*http.Response, er
 		if t.logger != nil {
 			t.logger.Warn("oauth origin policy refused request",
 				"origin", t.origin,
-				"target", netutil.RedactURLQueryCredentials(netutil.RedactURLUserinfo(req.URL.String())),
+				"target", netutil.SafeURL(req.URL.String()),
 				"err", err)
 		}
 		// Deterministic refusal: stop the caller's retry budget at the

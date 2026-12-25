@@ -6,6 +6,7 @@ import (
 
 	"github.com/nenya/config"
 	"github.com/nenya/internal/discovery"
+	"github.com/nenya/internal/netutil"
 	"github.com/nenya/internal/util"
 )
 
@@ -52,7 +53,7 @@ func (t UpstreamTarget) LogValue() slog.Value {
 		slog.String("provider", t.Provider),
 		slog.String("model", t.Model),
 		slog.String("format", t.Format),
-		slog.String("url", t.URL),
+		slog.String("url", netutil.SafeURL(t.URL)),
 		slog.Int("max_context", t.MaxContext),
 		slog.Int("max_output", t.MaxOutput),
 		slog.String("account", t.AccountName),
