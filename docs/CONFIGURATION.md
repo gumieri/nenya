@@ -686,6 +686,8 @@ Each model entry (object form):
 
 Upstream LLM provider registry. Built-in providers are automatically loaded from the internal Provider Registry.
 
+**Gemini `reasoning_effort` mapping (NENYA-478).** On gemini-format models that take `thinking_level` (Gemini 3 and the Gemini 4 family, including gemini-helium), `reasoning_effort` maps to `thinking_level`; Gemini 2.5 models map to `thinking_budget`. `xhigh` is a real Gemini level on **gemini-4-neon, gemini-4-hydrogen and gemini-helium** and forwards as `xhigh` there; on every other model it downgrades to that model's maximum (`high`) with a WARN naming the downgrade — never forwarded blindly, because the API rejects unsupported levels with an HTTP 400. `max` aliases to the highest level the model supports. On the 2.5 budget path `xhigh`/`max` cap at the maximum budget (24576) with a WARN (the 2.5 tiers have no xhigh). Unknown values keep the conservative `medium`/8192 default with a WARN — the provider sanitize-hook contract has no request-reject path, so a typo is warned, not failed.
+
 ### Secret references (env:/file:, NENYA-166)
 
 A `secrets.json` `provider_keys` value may be a live reference instead of a literal credential:

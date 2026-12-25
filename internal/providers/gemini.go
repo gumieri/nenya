@@ -161,9 +161,46 @@ func isGemini35OrNewer(model string) bool {
 	return strings.Contains(modelLower, "gemini-3.5") || strings.Contains(modelLower, "gemini-4")
 }
 
+// supportsXhighThinking reports whether the model supports the xhigh
+// thinking level. Per the Gemini API docs (checked 2026-12-24): xhigh is
+// supported on gemini-4-neon, gemini-4-hydrogen and gemini-helium only —
+// other models reject the level with an HTTP 400, so it must never be
+// forwarded blindly (NENYA-478).
+func supportsXhighThinking(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "gemini-4-neon") ||
+		strings.Contains(m, "gemini-4-hydrogen") ||
+		strings.Contains(m, "gemini-helium")
+}
+
+// usesThinkingLevel reports whether the model takes thinking_level
+// (Gemini 3 and the Gemini 4 family, including gemini-helium) instead of
+// the Gemini 2.5 thinking_budget. The pre-NENYA-478 gate (gemini-3
+// prefix only) routed every gemini-4* model — including the
+// xhigh-capable neon/hydrogen/helium — down the 2.5 budget path, which
+// made the xhigh forwarding production-dead code (review round 2,
+// blocker; pinned by TestInjectThinkingForGeminiRouting through the
+// live injection entry point).
+func usesThinkingLevel(model string) bool {
+	if isGemini3OrNewer(model) {
+		return true
+	}
+	m := strings.ToLower(model)
+	return strings.Contains(m, "gemini-4") || strings.Contains(m, "gemini-helium")
+}
+
 // mapReasoningEffortToLevel converts a reasoning_effort value to a Gemini
-// thinkingLevel string for Gemini 3+ models. Unknown values default to "medium".
-func mapReasoningEffortToLevel(reasoningEffort string, logger geminiLogger) string {
+// thinkingLevel string for models that take thinking_level (Gemini 3 and
+// the Gemini 4 family, including gemini-helium — see usesThinkingLevel). "xhigh" maps to the xhigh
+// level on the models that support it (gemini-4-neon, gemini-4-hydrogen,
+// gemini-helium) and to the model's true maximum ("high", with a WARN
+// naming the downgrade) elsewhere — never a silent medium (NENYA-478;
+// peer agent-router PR #3234). "max" aliases to the highest level the
+// model supports. Unknown values keep the conservative "medium" default
+// with a WARN (the sanitize-hook contract has no reject path for a loud
+// 400 — a documented limitation, not a silent acceptance of real effort
+// values).
+func mapReasoningEffortToLevel(model, reasoningEffort string, logger geminiLogger) string {
 	var level string
 	switch strings.ToLower(reasoningEffort) {
 	case "none", "disable":
@@ -174,6 +211,16 @@ func mapReasoningEffortToLevel(reasoningEffort string, logger geminiLogger) stri
 		level = "medium"
 	case "high":
 		level = "high"
+	case "xhigh", "max":
+		if supportsXhighThinking(model) {
+			level = "xhigh"
+		} else {
+			if logger != nil {
+				logger.Warn("gemini: model does not support xhigh thinking; using its maximum level",
+					"model", model, "requested", reasoningEffort, "level", "high")
+			}
+			level = "high"
+		}
 	default:
 		if logger != nil {
 			logger.Warn("gemini: unknown reasoning_effort value, using default", "value", reasoningEffort, "default", "medium")
@@ -184,17 +231,25 @@ func mapReasoningEffortToLevel(reasoningEffort string, logger geminiLogger) stri
 }
 
 // mapReasoningEffortToBudget converts a reasoning_effort value to a Gemini
-// thinkingBudget token count for Gemini 2.5 models. Unknown values default to 8192.
-func mapReasoningEffortToBudget(reasoningEffort string, logger geminiLogger) int {
+// thinkingBudget token count for Gemini 2.5 models. The 2.5 budget tiers
+// have no xhigh level: "xhigh" and "max" cap at the documented maximum
+// budget with a WARN naming the cap — never the medium default
+// (NENYA-478). Unknown values keep the conservative default with a WARN.
+func mapReasoningEffortToBudget(model, reasoningEffort string, logger geminiLogger) int {
+	effort := strings.ToLower(reasoningEffort)
 	var budget int
-	switch strings.ToLower(reasoningEffort) {
+	switch effort {
 	case "none", "disable":
 		budget = 0
 	case "low", "minimal":
 		budget = 1024
 	case "medium":
 		budget = 8192
-	case "high":
+	case "high", "xhigh", "max":
+		if (effort == "xhigh" || effort == "max") && logger != nil {
+			logger.Warn("gemini: thinking_budget has no xhigh tier; using the maximum budget",
+				"model", model, "requested", reasoningEffort, "budget", 24576)
+		}
 		budget = 24576
 	default:
 		if logger != nil {
@@ -227,11 +282,11 @@ func injectThinkingForGemini(deps *SanitizeDeps, payload map[string]interface{})
 
 	var thinkingConfig map[string]interface{}
 
-	if isGemini3OrNewer(model) {
-		level := mapReasoningEffortToLevel(reasoningEffort, deps.Logger)
+	if usesThinkingLevel(model) {
+		level := mapReasoningEffortToLevel(model, reasoningEffort, deps.Logger)
 		thinkingConfig = map[string]interface{}{"thinkingLevel": level}
 	} else {
-		budget := mapReasoningEffortToBudget(reasoningEffort, deps.Logger)
+		budget := mapReasoningEffortToBudget(model, reasoningEffort, deps.Logger)
 		thinkingConfig = map[string]interface{}{"thinkingBudget": budget}
 	}
 
