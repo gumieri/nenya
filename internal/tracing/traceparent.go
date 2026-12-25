@@ -1,6 +1,7 @@
 package tracing
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -73,6 +74,22 @@ func ParseTraceparent(raw string) (SpanContext, bool) {
 }
 
 // FormatTraceparent renders the canonical wire form for a span context.
+// TraceparentFromContext renders the W3C traceparent for the span carried
+// by ctx (NENYA-488d), or "" when the context is untraced or tracing is
+// disabled — callers stamp the header only when non-empty. This is the
+// upstream-propagation leg: the gateway roots gateway-initiated traces
+// (the MCP loop's upstream.mcp_loop span) and the transport carries them
+// to the MCP server so its server-side leg joins the trace.
+func TraceparentFromContext(ctx context.Context) string {
+	if disabled(ctx) {
+		return ""
+	}
+	if parent, ok := ctx.Value(ctxKey{}).(Span); ok {
+		return FormatTraceparent(parent.sc)
+	}
+	return ""
+}
+
 func FormatTraceparent(sc SpanContext) string {
 	flags := "00"
 	if sc.Sampled {
