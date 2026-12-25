@@ -471,9 +471,16 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 	// head read is subject to stream_idle_timeout_seconds. The same reader is
 	// reused by the streaming phase (byte-preserving: read-ahead buffered by
 	// its goroutine stays in line).
+	//
+	// NENYA-484: under a disconnect grace every layer reading the upstream
+	// (stall reader, transforming reader, drain) binds to a
+	// cancellation-free view of the request context — values preserved — so
+	// the terminal usage frame can still be read after the client leaves.
+	// The copy itself stays on the client context and aborts immediately.
+	upstreamReadCtx := resolveUpstreamReadCtx(gw, r)
 	var stallR *stallReader
 	if timeout := resolveStreamIdleTimeout(gw, target.Provider); timeout > 0 {
-		stallR = newStallReader(r.Context(), action.Resp.Body, timeout, gw.Config.Governance.EffectiveThinkingStreamIdleTimeout())
+		stallR = newStallReader(upstreamReadCtx, action.Resp.Body, timeout, gw.Config.Governance.EffectiveThinkingStreamIdleTimeout())
 		stallR.SetKeepaliveInterval(resolveStreamKeepaliveInterval(gw))
 	}
 
@@ -532,12 +539,16 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// NENYA-189: scope the thought-signature view to the caller's API
 		// key; a nil key fails closed (nil view = no cached signature state).
 		sigCache := scopedThoughtSigCache(gw, opts.apiKey)
+		// NENYA-484: the reader binds to the grace-aware view (see the
+		// stall-reader construction) so the drain reads past the client
+		// cancel.
+		readerCtx := upstreamReadCtx
 		transformingReader, contentBuilder, stallR := p.setupTransformingReader(gw, transformReaderOpts{
 			target:          target,
 			agentName:       opts.agentName,
 			sourceFormat:    opts.sourceFormat,
 			action:          action,
-			ctx:             r.Context(),
+			ctx:             readerCtx,
 			reuse:           attemptStall,
 			canary:          opts.canary,
 			identityMarkers: opts.identityMarkers,
@@ -565,6 +576,13 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		}
 
 		_, copyErr := copyStream(r.Context(), dst, transformingReader, *buf)
+
+		// NENYA-484: a client disconnect tears down the copy, but the
+		// upstream may be one frame from its terminal usage frame — under
+		// the grace, maybeDrainForUsage keeps reading (discarding output,
+		// feeding OnUsage only) so aborted streams still bill their real
+		// tokens. Never writes the client.
+		p.maybeDrainForUsage(gw, r, copyErr, transformingReader, target, action.Cancel)
 
 		if isStreamCut(cont, transformingReader, copyErr) && attempt+1 < maxAttempts {
 			status, newAction, newTarget := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
@@ -1273,6 +1291,57 @@ func (p *Proxy) handleStreamDone(gw *gateway.NenyaGateway, w http.ResponseWriter
 	}
 	writeSSEError(gw, w, http.StatusOK, "upstream stream interrupted")
 	return streamResult{}
+}
+
+// maybeDrainForUsage starts the bounded post-disconnect drain when the
+// client is gone and the knob enables it (NENYA-484). The discriminator is
+// the CLIENT context being gone — the copy may surface the dead write as a
+// pipe error rather than ctx.Canceled. A NENYA-155 client-stall breach
+// tears the connection through this same path but deliberately terminated
+// the generation, so it is excluded: the drain must not resurrect and bill
+// a stream the stall policy killed. The drain runs synchronously, holding
+// the request's NENYA-69 concurrency slot for up to the grace — bounded
+// and knob-gated. See drainStreamForUsage for the semantics.
+func (p *Proxy) maybeDrainForUsage(gw *gateway.NenyaGateway, r *http.Request, copyErr error, transformingReader *stream.SSETransformingReader, target routing.UpstreamTarget, cancelUpstream func()) {
+	grace := gw.Config.Governance.EffectiveStreamDisconnectGrace()
+	if grace <= 0 || r.Context().Err() == nil {
+		return
+	}
+	if isClientStalled(copyErr) {
+		return
+	}
+	p.drainStreamForUsage(gw, transformingReader, grace, target, cancelUpstream)
+}
+
+// resolveUpstreamReadCtx binds the upstream-reading layers (stall reader,
+// transforming reader) for the attempt: under a disconnect grace they
+// outlive the client on a cancellation-free view of the request context
+// (NENYA-484).
+func resolveUpstreamReadCtx(gw *gateway.NenyaGateway, r *http.Request) context.Context {
+	if gw.Config.Governance.EffectiveStreamDisconnectGrace() > 0 {
+		return context.WithoutCancel(r.Context())
+	}
+	return r.Context()
+}
+
+// drainStreamForUsage keeps reading an aborted stream under the grace
+// timer, discarding output — the transforming reader's OnUsage callback
+// records the terminal usage frame so aborted streams bill their real
+// tokens (NENYA-484). Client stalls and upstream read errors end the drain
+// immediately; the upstream context is reaped on return (the timer stops
+// with the stream). Never writes the client.
+func (p *Proxy) drainStreamForUsage(gw *gateway.NenyaGateway, r *stream.SSETransformingReader, grace time.Duration, target routing.UpstreamTarget, cancelUpstream func()) {
+	if grace <= 0 {
+		return
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), grace)
+	defer cancelDrain()
+	bufPtr := getStreamBuffer()
+	defer putStreamBuffer(bufPtr)
+	_, _ = copyStream(drainCtx, io.Discard, r, *bufPtr)
+	if cancelUpstream != nil {
+		cancelUpstream()
+	}
 }
 
 // sanitizedStreamFailure handles the NENYA-27 sanitized-terminal outcome: a

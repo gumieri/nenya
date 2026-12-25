@@ -1757,6 +1757,10 @@ type GovernanceConfig struct {
 	// a provider-private/telemetry channel (otel, telemetry, debug, ping
 	// prefixes — NENYA-174). Default false: everything forwards.
 	FilterPrivateSSEEvents bool `json:"filter_private_sse_events,omitempty"`
+	// Usage gates stream usage-accounting behavior (NENYA-484): the
+	// disconnect-grace drain keeps aborted streams billing their real
+	// tokens. Nil preserves the immediate-teardown behavior.
+	Usage *StreamUsageConfig `json:"usage,omitempty"`
 	// StreamBootstrapBufferBytes is the global stream bootstrap buffering
 	// budget in bytes (NENYA-45): when >0, streaming responses hold handshake
 	// events until a frame carrying effective output (the shared
@@ -3254,4 +3258,23 @@ func (c *ResponseCacheConfig) EnabledWasSet() bool { return wasSet(c.Enabled) }
 // PtrTo returns a pointer to v. Used for ergonomic *bool/*int construction
 // in config structs and test helpers. The zero value (nil) represents
 // "not set" vs an explicit false/zero value.
+// StreamUsageConfig gates stream usage-accounting behavior (NENYA-484).
+type StreamUsageConfig struct {
+	// StreamDisconnectGraceSeconds keeps the upstream stream alive for this
+	// many seconds after a client disconnect, reading (never relaying) so
+	// the terminal usage frame still records tokens/cost for aborted
+	// streams. 0 (default) preserves the immediate teardown; client stalls
+	// and upstream read errors still end the stream immediately.
+	StreamDisconnectGraceSeconds float64 `json:"stream_disconnect_grace_seconds,omitempty"`
+}
+
+// EffectiveStreamDisconnectGrace resolves the bounded post-disconnect drain
+// window: 0 (absent, zero, or negative) preserves the immediate teardown.
+func (g GovernanceConfig) EffectiveStreamDisconnectGrace() time.Duration {
+	if g.Usage == nil || g.Usage.StreamDisconnectGraceSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(g.Usage.StreamDisconnectGraceSeconds * float64(time.Second))
+}
+
 func PtrTo[T any](v T) *T { return &v }
