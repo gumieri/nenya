@@ -54,6 +54,7 @@ func (a *AnthropicAdapter) convertOpenAIToAnthropic(openai map[string]interface{
 			})
 		}
 		anthropic["cache_control"] = buildCacheControl(opts.getSystemTTL())
+		a.normalizeThinkingConflicts(anthropic)
 		return anthropic
 	}
 
@@ -70,7 +71,41 @@ func (a *AnthropicAdapter) convertOpenAIToAnthropic(openai map[string]interface{
 	}
 	capCacheMarkers(anthropic, claimedMarker)
 
+	a.normalizeThinkingConflicts(anthropic)
 	return anthropic
+}
+
+// normalizeThinkingConflicts resolves the sampling parameters the Anthropic
+// API rejects alongside extended thinking (NENYA-481): when thinking is
+// enabled on the outbound request — injected from reasoning_effort or passed
+// through — temperature and top_p are dropped (the API pins them to the
+// defaults) and a forced tool_choice downgrades to auto. Shipping the
+// combination verbatim is a guaranteed 400; the client-visible outcome is a
+// request that succeeds. Runs on both converter return paths so the
+// Automatic caching branch is covered too.
+func (a *AnthropicAdapter) normalizeThinkingConflicts(anthropic map[string]interface{}) {
+	thinking, ok := anthropic["thinking"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	typ, _ := thinking["type"].(string)
+	if typ != thinkingTypeEnabled && typ != "adaptive" {
+		return
+	}
+	if _, has := anthropic["temperature"]; has {
+		delete(anthropic, "temperature")
+		slog.Debug("anthropic: dropped temperature under thinking (API rejects the pair)")
+	}
+	if _, has := anthropic["top_p"]; has {
+		delete(anthropic, "top_p")
+		slog.Debug("anthropic: dropped top_p under thinking (API rejects the pair)")
+	}
+	if tc, ok := anthropic["tool_choice"].(map[string]interface{}); ok {
+		if t, _ := tc["type"].(string); t == "any" || t == "tool" {
+			anthropic["tool_choice"] = map[string]interface{}{"type": "auto"}
+			slog.Debug("anthropic: downgraded forced tool_choice to auto under thinking", "was", t)
+		}
+	}
 }
 
 // resolveMidConversationSystem decides whether role=system messages may
@@ -539,8 +574,13 @@ func (a *AnthropicAdapter) extractSystemContent(content interface{}) []string {
 func (a *AnthropicAdapter) convertToolChoice(tc interface{}, anthropic map[string]interface{}) {
 	if s, ok := tc.(string); ok {
 		switch s {
-		case "auto", "required":
-			anthropic["tool_choice"] = map[string]interface{}{"type": s}
+		case "auto":
+			anthropic["tool_choice"] = map[string]interface{}{"type": "auto"}
+		case "required":
+			// The Anthropic wire has no "required" (NENYA-481): its
+			// forced-choice spelling is "any". Forwarding the OpenAI
+			// spelling verbatim is an upstream 400.
+			anthropic["tool_choice"] = map[string]interface{}{"type": "any"}
 		case "none":
 			delete(anthropic, "tool_choice")
 		}
@@ -903,9 +943,39 @@ func (a *AnthropicAdapter) buildContentBlocks(msg map[string]interface{}) []inte
 		}
 	case []interface{}:
 		for _, part := range c {
-			if pm, ok := part.(map[string]interface{}); ok {
-				blocks = append(blocks, pm)
+			pm, ok := part.(map[string]interface{})
+			if !ok {
+				continue
 			}
+			// Mirror the string path's discipline (NENYA-481): the API
+			// rejects empty text blocks ("String should have at least 1
+			// character"), so whitespace-only text is skipped and
+			// non-string text coerces to a fresh block with its string
+			// rendering instead of forwarding a guaranteed-400 shape.
+			// Valid text parts stay verbatim so client cache_control
+			// markers survive.
+			if typ, _ := pm["type"].(string); typ == "text" {
+				switch v := pm["text"].(type) {
+				case nil:
+					// A null text block was a guaranteed 400 pre-fix; as a
+					// rendered "<nil>" string it would be hallucination
+					// bait — skip it like whitespace.
+					continue
+				case string:
+					if strings.TrimSpace(v) == "" {
+						continue
+					}
+				default:
+					// Fresh block: the coerced part's own cache_control (on
+					// an already-guaranteed-400 shape) is lost by design.
+					blocks = append(blocks, map[string]interface{}{
+						"type": "text",
+						"text": fmt.Sprintf("%v", v),
+					})
+					continue
+				}
+			}
+			blocks = append(blocks, pm)
 		}
 	}
 

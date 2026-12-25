@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
@@ -181,7 +183,162 @@ func stripNetworkedTools(payload map[string]any, networked []string) []string {
 		payload["tools"] = kept
 	}
 	dropStrippedToolChoice(payload, stripped)
+	// The names must not survive in the conversation history either
+	// (NENYA-481): assistant tool_calls name the stripped tool and paired
+	// tool messages replay its results — on a sensitive request that is
+	// exactly what the strip exists to keep from egressing.
+	pruneStrippedToolHistory(payload, networked)
 	return networked
+}
+
+// pruneStrippedToolHistory removes a strip's names from the conversation
+// history: assistant tool_calls naming a stripped tool are dropped, their
+// paired tool messages (matched by tool_call_id) are removed, and an
+// assistant message left with neither tool_calls nor content is dropped
+// (invalid on strict upstreams). Only ids whose call carried a stripped
+// name die — history referencing unknown ids is left untouched
+// (conservative). Runs on the OpenAI-shape payload the chat pipeline
+// normalizes to before per-target conversion.
+func pruneStrippedToolHistory(payload map[string]any, stripped []string) {
+	if len(stripped) == 0 {
+		return
+	}
+	rawMsgs, _ := payload["messages"].([]any)
+	strippedSet := networkedNameSet(stripped)
+	dead := strippedToolCallIDs(rawMsgs, strippedSet)
+	if len(dead) == 0 {
+		return
+	}
+	kept, pruned := pruneStrippedToolEntries(rawMsgs, dead, strippedSet)
+	payload["messages"] = kept
+	if pruned > 0 {
+		slog.Debug("tool egress: pruned stripped tool history", "entries", pruned)
+	}
+}
+
+// strippedToolCallIDs collects the tool_call ids whose calls name a
+// stripped tool — those calls and their paired tool messages die.
+func strippedToolCallIDs(rawMsgs []any, strippedSet map[string]struct{}) map[string]bool {
+	dead := map[string]bool{}
+	for _, raw := range rawMsgs {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, tcRaw := range messageToolCalls(msg) {
+			tc, ok := tcRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := tc["id"].(string)
+			// No id!="" guard (review round 1): an empty-id tool message
+			// can only ever pair with an empty-id call, so dead[""] is the
+			// correct pairing semantics — keeping the guard would orphan
+			// exactly that malformed pair (a guaranteed 400 where the
+			// strip intended removal).
+			if isStrippedName(declaredToolCallName(tc), strippedSet) {
+				dead[id] = true
+			}
+		}
+	}
+	return dead
+}
+
+// pruneStrippedToolEntries filters both sides of each stripped pair across
+// the message list.
+func pruneStrippedToolEntries(rawMsgs []any, dead map[string]bool, strippedSet map[string]struct{}) ([]any, int) {
+	kept := make([]any, 0, len(rawMsgs))
+	pruned := 0
+	for _, raw := range rawMsgs {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			kept = append(kept, raw)
+			continue
+		}
+		n, keep := pruneMessageToolRefs(msg, dead, strippedSet)
+		pruned += n
+		if keep {
+			kept = append(kept, msg)
+		}
+	}
+	return kept, pruned
+}
+
+// pruneMessageToolRefs mutates an assistant message's tool_calls in place
+// (dropping stripped calls) and reports how many entries were pruned plus
+// whether the message itself survives. A tool message dies when its id died
+// with the stripped call; an assistant message left with neither tool_calls
+// nor content dies too (invalid on strict upstreams).
+func pruneMessageToolRefs(msg map[string]any, dead map[string]bool, strippedSet map[string]struct{}) (int, bool) {
+	role, _ := msg["role"].(string)
+	if role == "tool" {
+		id, _ := msg["tool_call_id"].(string)
+		if dead[id] {
+			return 1, false
+		}
+		return 0, true
+	}
+	pruned := pruneAssistantToolCalls(msg, strippedSet)
+	if role == "assistant" && len(messageToolCalls(msg)) == 0 && messageContentEmpty(msg) {
+		return pruned + 1, false
+	}
+	return pruned, true
+}
+
+// pruneAssistantToolCalls drops a message's stripped tool_calls; a message
+// left with no calls loses the key entirely.
+func pruneAssistantToolCalls(msg map[string]any, strippedSet map[string]struct{}) int {
+	calls := messageToolCalls(msg)
+	if len(calls) == 0 {
+		return 0
+	}
+	live := make([]any, 0, len(calls))
+	pruned := 0
+	for _, tcRaw := range calls {
+		tc, ok := tcRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if isStrippedName(declaredToolCallName(tc), strippedSet) {
+			pruned++
+			continue
+		}
+		live = append(live, tcRaw)
+	}
+	if len(live) > 0 {
+		msg["tool_calls"] = live
+	} else {
+		delete(msg, "tool_calls")
+	}
+	return pruned
+}
+
+// messageToolCalls returns an assistant message's tool_calls array, or nil.
+func messageToolCalls(msg map[string]any) []any {
+	calls, _ := msg["tool_calls"].([]any)
+	return calls
+}
+
+// declaredToolCallName extracts a tool_call's function name.
+func declaredToolCallName(tc map[string]any) string {
+	fn, _ := tc["function"].(map[string]any)
+	name, _ := fn["name"].(string)
+	return name
+}
+
+// messageContentEmpty reports whether a message's content is absent, blank,
+// or an empty array — i.e. the message carries nothing without tool_calls.
+func messageContentEmpty(msg map[string]any) bool {
+	switch c := msg["content"].(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(c) == ""
+	case []any:
+		return len(c) == 0
+	default:
+		return false
+	}
 }
 
 // networkedNameSet builds the exact-name set for strip decisions.
