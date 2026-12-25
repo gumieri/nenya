@@ -2686,6 +2686,22 @@ type MCPServerConfig struct {
 	// or "auto" (probe Streamable HTTP, fall back to legacy SSE when the
 	// server rejects the POST handshake). Validated at load.
 	Transport string `json:"transport,omitempty"`
+	// ToolDigests pins the server's advertised tool definitions
+	// (NENYA-487): tool name → expected SHA-256 digest (64-char
+	// lowercase hex, computed by mcp.ToolDigest over the modeled
+	// definition). Verified at EVERY injection — a definition that
+	// drifted between discovery and a later turn (server compromise, a
+	// buggy deploy, transport tampering) is dropped instead of injected.
+	// Tools without a configured digest pass: the mechanism is opt-in
+	// per tool. Validated at load (hex shape, action spelling).
+	ToolDigests map[string]string `json:"tool_digests,omitempty"`
+	// DigestAction selects the response to a digest mismatch
+	// (NENYA-487): "drop" (default) drops the mismatching tool only;
+	// "drop_all" refuses the server's ENTIRE tool set for the request —
+	// for operators who treat any drift as server compromise. A
+	// digest-compute failure always drops (fail closed) under either
+	// action.
+	DigestAction string `json:"digest_action,omitempty"`
 	// AllowedHosts grants tool-argument URL-policy exceptions for this
 	// server: exact hostnames or "*.suffix" wildcard entries. Needed
 	// when a trusted tool legitimately targets private infrastructure

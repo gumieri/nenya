@@ -682,8 +682,44 @@ func validateMCPToolSurfaces(cfg *Config) []string {
 				}
 			}
 		}
+		errors = append(errors, validateMCPDigests(name, server)...)
 	}
 	return errors
+}
+
+// validateMCPDigests checks one server's tool-integrity config (NENYA-487):
+// a digest must be 64-char lowercase hex under a non-empty tool name, and
+// the action spelling is closed — an operator typo would otherwise silently
+// fall back to "drop" when "drop_all" was meant.
+func validateMCPDigests(name string, server MCPServerConfig) []string {
+	var errs []string
+	for tool, digest := range server.ToolDigests {
+		if tool == "" {
+			errs = append(errs, fmt.Sprintf("mcp_servers.%s tool_digests: tool name must be non-empty", name))
+		}
+		if !validDigestHex(digest) {
+			errs = append(errs, fmt.Sprintf("mcp_servers.%s tool_digests.%s: must be 64-char lowercase hex (mcp.ToolDigest output)", name, tool))
+		}
+	}
+	switch server.DigestAction {
+	case "", "drop", "drop_all":
+	default:
+		errs = append(errs, fmt.Sprintf("mcp_servers.%s digest_action %q: must be \"drop\" or \"drop_all\"", name, server.DigestAction))
+	}
+	return errs
+}
+
+// validDigestHex reports whether s is exactly 64 lowercase hex characters.
+func validDigestHex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // validateMCPOAuth checks one server's OAuth config (b5288a01 part 1):
