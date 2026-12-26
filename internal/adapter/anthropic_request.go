@@ -588,7 +588,10 @@ func (a *AnthropicAdapter) convertToolChoice(tc interface{}, anthropic map[strin
 	}
 	if m, ok := tc.(map[string]interface{}); ok {
 		if fn, ok := m["function"].(map[string]interface{}); ok {
-			if name, ok := fn["name"].(string); ok {
+			// NENYA-499: an empty name is as unusable as a missing one —
+			// converting it shipped {type:tool, name:""}, a guaranteed
+			// upstream 400.
+			if name, ok := fn["name"].(string); ok && name != "" {
 				anthropic["tool_choice"] = map[string]interface{}{
 					"type": "tool",
 					"name": name,
@@ -608,9 +611,10 @@ func (a *AnthropicAdapter) convertToolChoice(tc interface{}, anthropic map[strin
 		case "none":
 			delete(anthropic, "tool_choice")
 		default:
-			// A function object whose name is missing/non-string, and any
-			// foreign shape: dropping (the upstream default is auto)
-			// beats passing a guaranteed upstream 400 verbatim.
+			// A function object whose name is missing/non-string/empty
+			// (NENYA-499), and any foreign shape: dropping (the upstream
+			// default is auto) beats passing a guaranteed upstream 400
+			// verbatim.
 			slog.Warn("anthropic: object tool_choice not expressible on the Anthropic wire; dropping",
 				"type", typ)
 			delete(anthropic, "tool_choice")
