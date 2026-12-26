@@ -295,7 +295,7 @@ func (a *AnthropicAdapter) convertAnthropicToOpenAIRequest(anthropic map[string]
 		}
 		a.reverseConvertToolChoiceGuarded(anthropic, openai, droppedSearchNames, report)
 	} else if tc, ok := anthropic["tool_choice"]; ok {
-		a.reverseConvertToolChoice(tc, openai)
+		a.reverseConvertToolChoice(tc, openai, report)
 	}
 
 	a.copyAnthropicFields(anthropic, openai)
@@ -314,7 +314,7 @@ func (a *AnthropicAdapter) reverseConvertToolChoiceGuarded(anthropic, openai map
 	if !ok {
 		return
 	}
-	a.reverseConvertToolChoice(tc, openai)
+	a.reverseConvertToolChoice(tc, openai, report)
 	tcMap, isMap := tc.(map[string]interface{})
 	if !isMap {
 		return
@@ -956,7 +956,7 @@ func (a *AnthropicAdapter) reverseConvertTools(tools []interface{}, report *Drop
 	return result, droppedSearchNames
 }
 
-func (a *AnthropicAdapter) reverseConvertToolChoice(tc interface{}, openai map[string]interface{}) {
+func (a *AnthropicAdapter) reverseConvertToolChoice(tc interface{}, openai map[string]interface{}, report *DropReport) {
 	if m, ok := tc.(map[string]interface{}); ok {
 		tcType, _ := m["type"].(string)
 		switch tcType {
@@ -970,13 +970,21 @@ func (a *AnthropicAdapter) reverseConvertToolChoice(tc interface{}, openai map[s
 		case "none":
 			openai["tool_choice"] = "none"
 		case "tool":
-			if name, ok := m["name"].(string); ok {
+			// NENYA-499: an empty (or whitespace-only) name is as unusable
+			// as a missing one — converting it ships
+			// {"type":"function","function":{"name":""}}, a guaranteed
+			// upstream 400. Omit rather than forward, and report the loss
+			// (the file's omit-not-400 convention, NENYA-176).
+			if name, ok := m["name"].(string); ok && strings.TrimSpace(name) != "" {
 				openai["tool_choice"] = map[string]interface{}{
 					"type": "function",
 					"function": map[string]interface{}{
 						"name": name,
 					},
 				}
+			} else {
+				delete(openai, "tool_choice")
+				report.Add("tool_choice")
 			}
 		}
 		return
