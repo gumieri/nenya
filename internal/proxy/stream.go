@@ -892,6 +892,11 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 		assembler.SetObserver(activity)
 	}
 	transformingReader.SetToolArgsAssembler(assembler)
+	// NENYA-498: pending-buffer bound breaches surface as a counter — the
+	// always-on degradation signal for dropped tool-call identities.
+	transformingReader.SetToolCallOverflowCallback(func(bound string) {
+		gw.Metrics.RecordStreamToolArgsOverflow(bound)
+	})
 	contentBuilder := p.setupContentBuilderIfNeeded(gw, o.agentName, transformingReader)
 
 	if stallR != nil {
