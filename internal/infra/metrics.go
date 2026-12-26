@@ -233,6 +233,11 @@ type Metrics struct {
 	// NENYA-487).
 	mcpToolDigestMismatches sync.Map
 
+	// streamToolArgsOverflow counts pending tool-call argument buffer
+	// bound breaches (dropped identities) on the stream reassembly path,
+	// by bound (nenya_stream_tool_args_overflow_total, NENYA-498).
+	streamToolArgsOverflow sync.Map
+
 	// mcpToolSearch counts MCP relevance-based tool-selection outcomes by
 	// outcome (nenya_mcp_tool_search_total, NENYA-162).
 	mcpToolSearch sync.Map
@@ -1610,6 +1615,19 @@ func (m *Metrics) RecordToolAssemblyConflict(site string) {
 	e.value.Add(1)
 }
 
+// RecordStreamToolArgsOverflow increments the counter for pending tool-call
+// argument buffer bound breaches on the stream reassembly path (NENYA-498).
+// bound values: "per_entry" (one identity's buffered args over the per-call
+// cap), "total" (the stream-total budget), "entries" (a saturated entry
+// table).
+func (m *Metrics) RecordStreamToolArgsOverflow(bound string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.streamToolArgsOverflow, map[string]string{"bound": bound})
+	e.value.Add(1)
+}
+
 func (m *Metrics) RecordEmptyStream(model, provider string) {
 	if m == nil {
 		return
@@ -2572,6 +2590,8 @@ func (m *Metrics) writePipelineMetrics(w io.Writer) {
 		"MCP discovery outcomes per server (NENYA-152: ok/discovering/failed at startup/SIGHUP cadence) plus the per-request stale mark (c255b375: an outage served from the last-known catalog).", &m.mcpServerStatus)
 	m.writeCounterMap(w, "nenya_mcp_tool_digest_mismatch_total",
 		"MCP tool-definition digest mismatches per server and action (NENYA-487: drop = the drifted tool removed; drop_all = the server's whole set refused).", &m.mcpToolDigestMismatches)
+	m.writeCounterMap(w, "nenya_stream_tool_args_overflow_total",
+		"Pending tool-call argument buffer bound breaches (identities dropped wholesale on the stream reassembly path), by bound: per_entry | total | entries (NENYA-498).", &m.streamToolArgsOverflow)
 	m.writeCounterMap(w, "nenya_model_label_violations_total",
 		"Caller-controlled model labels collapsed to sentinels by the cardinality guard (NENYA-144).", &m.labelViolations)
 	m.writeCounterMap(w, "nenya_vision_content_dropped_total",

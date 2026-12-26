@@ -417,6 +417,24 @@ type toolCallState struct {
 	// this stream, so duplicates on other indexes are deconflicted
 	// deterministically (NENYA-48).
 	seenIDs map[string]bool
+	// NENYA-498: bounds for the pending reassembly buffer, mirroring the
+	// guard-side assembler constants (toolargs.go). An identity whose
+	// buffered arguments would breach a bound is evicted WHOLE — never
+	// truncated — and the index is poisoned for that identity.
+	maxEntryBytes int
+	maxTotalBytes int
+	maxEntries    int
+	// overflowed holds indices whose buffered identity breached a bound:
+	// every later fragment for the poisoned identity — including the
+	// name-arrival chunk — is dropped, so the client never receives a call
+	// assembled from a partial argument string. Cleared by
+	// dropReusedIndexState when a NEW valid identity claims the index
+	// (NENYA-479).
+	overflowed map[int]bool
+	// onOverflow, when set, is invoked once per bound breach with the
+	// breached bound's name (per_entry | total | entries). Called from the
+	// reader goroutine.
+	onOverflow func(bound string)
 }
 
 // pendingToolCallCount returns the number of tool-call entries still
@@ -428,12 +446,36 @@ func (r *SSETransformingReader) pendingToolCallCount() int {
 	return len(r.tcState.pending)
 }
 
+// overflowedToolCallCount returns the number of indices whose buffered
+// tool-call identity was dropped over a pending-buffer bound (NENYA-498).
+// Used for end-of-stream loss telemetry.
+func (r *SSETransformingReader) overflowedToolCallCount() int {
+	r.tcState.mu.RLock()
+	defer r.tcState.mu.RUnlock()
+	return len(r.tcState.overflowed)
+}
+
 func newToolCallState() toolCallState {
 	return toolCallState{
-		seenIndices: make(map[int]bool),
-		pending:     make(map[int]*pendingToolCall),
-		seenIDs:     make(map[string]bool),
+		seenIndices:   make(map[int]bool),
+		pending:       make(map[int]*pendingToolCall),
+		seenIDs:       make(map[string]bool),
+		maxEntryBytes: DefaultToolArgsMaxBytes,
+		maxTotalBytes: DefaultToolArgsTotalBytes,
+		maxEntries:    DefaultToolArgsMaxCalls,
+		overflowed:    make(map[int]bool),
 	}
+}
+
+// SetToolCallOverflowCallback registers a callback invoked once per pending
+// tool-call argument buffer bound breach (NENYA-498). bound names the
+// breached limit: per_entry | total | entries. Called from the reader
+// goroutine; the callback must be safe for concurrent use with respect to
+// its own state.
+func (r *SSETransformingReader) SetToolCallOverflowCallback(cb func(bound string)) {
+	r.tcState.mu.Lock()
+	defer r.tcState.mu.Unlock()
+	r.tcState.onOverflow = cb
 }
 
 // SetEmptyStreamCallback registers a callback invoked when the stream ends

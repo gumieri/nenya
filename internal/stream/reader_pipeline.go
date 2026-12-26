@@ -969,6 +969,15 @@ func processToolCallDelta(tcs []interface{}, state *toolCallState) ([]interface{
 			dropReusedIndexState(idx, tcID, state)
 		}
 
+		// NENYA-498: an identity that breached a pending-buffer bound is
+		// dropped wholesale — later fragments for the poisoned identity
+		// (including the name-arrival chunk) never reach the client, so no
+		// call is assembled from a partial argument string. A NEW valid
+		// identity claiming the index cleared the poison above.
+		if state.overflowed[idx] {
+			continue
+		}
+
 		if state.seenIndices[idx] {
 			keep = append(keep, tc)
 			continue
@@ -1020,7 +1029,8 @@ func normalizeToolCallID(tc map[string]interface{}, idx int, state *toolCallStat
 // identity claims an index already owned by a different call (NENYA-479):
 // the seen-index marker and any buffered arguments of the previous identity
 // are discarded so they can neither leak the fragment through the seen-index
-// passthrough nor bleed into the new call.
+// passthrough nor bleed into the new call, and any bound poison the previous
+// identity left on the index is cleared (NENYA-498).
 //
 // Pending entries always carry a non-empty id — buffering happens after
 // normalizeToolCallID, which guarantees a claimed upstream id or the
@@ -1037,6 +1047,9 @@ func dropReusedIndexState(idx int, tcID string, state *toolCallState) {
 		delete(state.pending, idx)
 	}
 	delete(state.seenIndices, idx)
+	// NENYA-498: a new valid identity starts fresh — clear any bound poison
+	// left by the previous identity at this index.
+	delete(state.overflowed, idx)
 }
 
 func handleToolCallWithName(tc map[string]interface{}, idx int, tcID string, fnArgsStr string, state *toolCallState, mutated *bool) {
@@ -1080,11 +1093,30 @@ func bufferPendingToolCall(idx int, tcID string, fnArgsStr string, state *toolCa
 		if tcID == "" || util.IsSyntheticToolCallID(tcID) || tcID == p.id {
 			// Silent on each append (an aggregator can stream hundreds of
 			// args fragments before the name); the merge-on-name-arrival
-			// log below reports the final length once.
-			p.args += fnArgsStr
+			// log in handleToolCallWithName reports the final length once.
 			*mutated = true
+			appendPendingArgs(p, idx, fnArgsStr, state)
 			return
 		}
+	}
+	// NENYA-498: a NEW entry must fit the bounds too — a single oversized
+	// fragment, a full stream-total budget, or a saturated entry table
+	// poisons the identity before any byte is buffered (a mid-stream buffer
+	// start would assemble broken JSON).
+	if len(fnArgsStr) > state.maxEntryBytes {
+		state.poisonPendingIndex(idx, "per_entry", tcID)
+		*mutated = true
+		return
+	}
+	if state.pendingTotalBytes()+len(fnArgsStr) > state.maxTotalBytes {
+		state.poisonPendingIndex(idx, "total", tcID)
+		*mutated = true
+		return
+	}
+	if len(state.pending) >= state.maxEntries {
+		state.poisonPendingIndex(idx, "entries", tcID)
+		*mutated = true
+		return
 	}
 	state.pending[idx] = &pendingToolCall{
 		id:   tcID,
@@ -1096,6 +1128,60 @@ func bufferPendingToolCall(idx int, tcID string, fnArgsStr string, state *toolCa
 		"buffered_args_len", len(fnArgsStr),
 		"tool_call_id", tcID,
 	)
+}
+
+// appendPendingArgs concatenates a fragment into an existing pending entry
+// (the NENYA-496 args-before-name shape), enforcing the NENYA-498 bounds:
+// never truncate (a truncated argument string changes tool-call semantics)
+// — a breach evicts the whole identity and poisons the index instead. The
+// per-entry bound is checked first; the stream total bounds all open
+// entries.
+func appendPendingArgs(p *pendingToolCall, idx int, fnArgsStr string, state *toolCallState) {
+	if len(p.args)+len(fnArgsStr) > state.maxEntryBytes {
+		state.poisonPendingIndex(idx, "per_entry", p.id)
+		return
+	}
+	if state.pendingTotalBytes()+len(fnArgsStr) > state.maxTotalBytes {
+		state.poisonPendingIndex(idx, "total", p.id)
+		return
+	}
+	p.args += fnArgsStr
+}
+
+// pendingTotalBytes sums the buffered argument bytes across all pending
+// entries (NENYA-498). Called only from the transform (writer) path — the
+// mu-protected accessors are for cross-goroutine readers.
+func (s *toolCallState) pendingTotalBytes() int {
+	total := 0
+	for _, p := range s.pending {
+		total += len(p.args)
+	}
+	return total
+}
+
+// poisonPendingIndex evicts a pending identity that breached a pending-
+// buffer bound (NENYA-498) and poisons the index: every later fragment for
+// the SAME identity — including the name-arrival chunk — is dropped, so the
+// client never receives a call assembled from a partial argument string (a
+// truncated JSON body could change tool-call semantics). Warned once per
+// poisoning; dropReusedIndexState clears the poison when a NEW valid
+// identity claims the index (NENYA-479).
+func (s *toolCallState) poisonPendingIndex(idx int, bound, tcID string) {
+	evicted := 0
+	if p, ok := s.pending[idx]; ok {
+		evicted = len(p.args)
+		delete(s.pending, idx)
+	}
+	s.overflowed[idx] = true
+	slog.Warn("pending tool_call argument buffer exceeded a bound; dropping the buffered identity",
+		"index", idx,
+		"bound", bound,
+		"evicted_args_len", evicted,
+		"tool_call_id", tcID,
+	)
+	if s.onOverflow != nil {
+		s.onOverflow(bound)
+	}
 }
 
 func extractToolCallName(fn interface{}, hasFn bool, mutated *bool, tcID string) string {

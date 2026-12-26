@@ -46,6 +46,16 @@ func (r *SSETransformingReader) handleScannerDone() {
 			"sawFinishReason", r.sawFinishReason)
 	}
 
+	// NENYA-498: identities dropped over a pending-buffer bound are gone
+	// for the client — surface the loss alongside the unflushed-buffer
+	// hygiene warn above.
+	if o := r.overflowedToolCallCount(); o > 0 {
+		slog.Warn("stream dropped tool_call identities over pending argument bounds",
+			"overflowed", o,
+			"sawDone", r.sawDone,
+			"sawFinishReason", r.sawFinishReason)
+	}
+
 	switch r.scanner.Err() {
 	case nil:
 		r.classifyCleanEOF()
