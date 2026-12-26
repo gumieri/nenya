@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-26
+
+### Fixed
+
+- **`tool_choice` function pins with an empty name no longer ship a guaranteed upstream 400 (NENYA-499)**: an object `tool_choice` whose `function.name` is empty (or whitespace-only) converted to `{type: tool, name: ""}` on the Anthropic wire — and, the mirror the adversarial review caught, an Anthropic-wire tool pin with an empty name converted to `{"type":"function","function":{"name":""}}` on the OpenAI wire. Both directions now omit the pin and fall back to the wire's default: the Anthropic direction drops with a WARN naming the type (the NENYA-497 contract), the reverse direction omits and reports via `X-Nenya-Dropped-Content`. Names outside the provider grammar remain upstream-rejected — the converters do not grammar-validate.
+- **The pending tool-call argument reassembly buffer is bounded (NENYA-498)**: the client-facing buffer that concatenates args-before-name fragments (the NENYA-496 aggregator wire shape) grew without bound — a hostile or buggy upstream could pin memory for the stream's lifetime. Bounds mirror the guard-side assembler: 1 MiB per buffered identity, 8 MiB stream total, 256 concurrently buffered identities. A breach evicts the identity WHOLE — never truncated (a truncated argument string changes tool-call semantics) — and poisons the index for that identity: the call is never forwarded, not even partially, and a new valid identity taking over the index (NENYA-479) starts fresh. Poison state resets with the reader, so a pooled reader never inherits it. Telemetry: a Warn per poisoning, an end-of-stream loss count, and the counter `nenya_stream_tool_args_overflow_total{bound}` (`per_entry` | `total` | `entries`).
+- **Operator note**: legit tool calls exceeding 1 MiB of buffered arguments on args-before-name wires are now dropped (with a Warn) instead of forwarded — aligned with `mcp_guard.max_arg_bytes` (1 MiB), which already refuses that size for managed MCP dispatches. Client-executed tools on those wires are the only affected population.
+
 ## [0.23.0] - 2026-12-26
 
 ### Added
