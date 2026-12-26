@@ -588,10 +588,12 @@ func (a *AnthropicAdapter) convertToolChoice(tc interface{}, anthropic map[strin
 	}
 	if m, ok := tc.(map[string]interface{}); ok {
 		if fn, ok := m["function"].(map[string]interface{}); ok {
-			// NENYA-499: an empty name is as unusable as a missing one —
-			// converting it shipped {type:tool, name:""}, a guaranteed
-			// upstream 400.
-			if name, ok := fn["name"].(string); ok && name != "" {
+			// NENYA-499: an empty (or whitespace-only) name is as unusable
+			// as a missing one — converting it shipped {type:tool,
+			// name:""}, a guaranteed upstream 400. Names outside the
+			// provider grammar are NOT validated here; the upstream
+			// reports them.
+			if name, ok := fn["name"].(string); ok && strings.TrimSpace(name) != "" {
 				anthropic["tool_choice"] = map[string]interface{}{
 					"type": "tool",
 					"name": name,

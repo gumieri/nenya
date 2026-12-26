@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -61,13 +62,57 @@ func TestConvertToolChoice_ObjectForms(t *testing.T) {
 func TestConvertToolChoice_EmptyFunctionNameDrops(t *testing.T) {
 	a := &AnthropicAdapter{}
 
-	anthropic := map[string]interface{}{"tool_choice": "sentinel"}
-	a.convertToolChoice(map[string]interface{}{
-		"type":     "function",
-		"function": map[string]interface{}{"name": ""},
-	}, anthropic)
-	if got, has := anthropic["tool_choice"]; has {
-		t.Fatalf("empty-name tool_choice must be dropped (logged), got %v", got)
+	for _, name := range []string{"", "   "} {
+		anthropic := map[string]interface{}{"tool_choice": "sentinel"}
+		a.convertToolChoice(map[string]interface{}{
+			"type":     "function",
+			"function": map[string]interface{}{"name": name},
+		}, anthropic)
+		if got, has := anthropic["tool_choice"]; has {
+			t.Fatalf("empty-name tool_choice must be dropped (logged), got %v", got)
+		}
+	}
+}
+
+// TestReverseConvertToolChoice_EmptyNameDroppedAndReported pins the NENYA-499
+// mirror on the reverse conversion: an Anthropic-wire tool pin with an
+// empty/missing/whitespace name must NOT become
+// {"type":"function","function":{"name":""}} on the OpenAI wire (a
+// guaranteed upstream 400) — it is omitted and reported (omit-not-400,
+// NENYA-176). A usable name still converts.
+func TestReverseConvertToolChoice_EmptyNameDroppedAndReported(t *testing.T) {
+	a := &AnthropicAdapter{}
+
+	for _, name := range []string{"", "   "} {
+		report := NewDropReport()
+		openai := map[string]interface{}{"tool_choice": "sentinel"}
+		a.reverseConvertToolChoice(map[string]interface{}{"type": "tool", "name": name}, openai, report)
+		if got, has := openai["tool_choice"]; has {
+			t.Fatalf("empty-name tool pin must be omitted (reported), got %v", got)
+		}
+		if !slices.Contains(report.Kinds(), "tool_choice") {
+			t.Fatalf("omitted tool pin must be reported, kinds = %v", report.Kinds())
+		}
+	}
+
+	report := NewDropReport()
+	openai := map[string]interface{}{}
+	a.reverseConvertToolChoice(map[string]interface{}{"type": "tool"}, openai, report)
+	if _, has := openai["tool_choice"]; has {
+		t.Fatalf("nameless tool pin must be omitted (reported), got %v", openai["tool_choice"])
+	}
+	if !slices.Contains(report.Kinds(), "tool_choice") {
+		t.Fatalf("omitted nameless tool pin must be reported, kinds = %v", report.Kinds())
+	}
+
+	a.reverseConvertToolChoice(map[string]interface{}{"type": "tool", "name": "f"}, openai, report)
+	tc, _ := openai["tool_choice"].(map[string]interface{})
+	if tc == nil || tc["type"] != "function" {
+		t.Fatalf("usable tool pin must convert, got %v", openai["tool_choice"])
+	}
+	fn, _ := tc["function"].(map[string]interface{})
+	if fn["name"] != "f" {
+		t.Fatalf("converted pin name = %v, want f", fn["name"])
 	}
 }
 
