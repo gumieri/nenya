@@ -424,6 +424,13 @@ type toolCallState struct {
 	maxEntryBytes int
 	maxTotalBytes int
 	maxEntries    int
+	// pendingBytes is the running total of buffered argument bytes across
+	// pending entries (assembler a.total precedent, toolargs.go): the
+	// stream-total bound is checked on every append, so the total is
+	// maintained at the mutation sites (create/append/poison/merge/takeover)
+	// instead of being recomputed per fragment. Written under mu (the whole
+	// normalizeToolCalls path holds it).
+	pendingBytes int
 	// overflowed holds indices whose buffered identity breached a bound:
 	// every later fragment for the poisoned identity — including the
 	// name-arrival chunk — is dropped, so the client never receives a call
@@ -471,7 +478,8 @@ func newToolCallState() toolCallState {
 // tool-call argument buffer bound breach (NENYA-498). bound names the
 // breached limit: per_entry | total | entries. Called from the reader
 // goroutine; the callback must be safe for concurrent use with respect to
-// its own state.
+// its own state. The hook is cleared by ResetCounters like the one-shot
+// first-output hook: a caller that reuses this reader must re-register it.
 func (r *SSETransformingReader) SetToolCallOverflowCallback(cb func(bound string)) {
 	r.tcState.mu.Lock()
 	defer r.tcState.mu.Unlock()
@@ -741,7 +749,9 @@ func (r *SSETransformingReader) ResetCounters() {
 	r.tcState.mu.Lock()
 	r.tcState.seenIndices = make(map[int]bool)
 	r.tcState.pending = make(map[int]*pendingToolCall)
+	r.tcState.pendingBytes = 0
 	r.tcState.seenIDs = make(map[string]bool)
+	r.tcState.overflowed = make(map[int]bool)
 	r.tcState.mu.Unlock()
 	// Terminal bookkeeping that must never leak into a reused stream either:
 	// a stale err would fail the next Read immediately, a stale closed flag
@@ -755,8 +765,12 @@ func (r *SSETransformingReader) ResetCounters() {
 	// Clear the one-shot first-output hook (NENYA-178): a caller that reuses
 	// this reader must re-register it to measure a further stream. The
 	// reasoning-inclusion flag is configuration, not stream state, so it
-	// survives the reset.
+	// survives the reset. The NENYA-498 overflow hook follows the same
+	// convention (cleared here, re-registered at the stream build site).
 	r.onFirstOutput = nil
+	r.tcState.mu.Lock()
+	r.tcState.onOverflow = nil
+	r.tcState.mu.Unlock()
 	if r.pos >= len(r.buffer) {
 		r.releaseLineBuffer()
 	}

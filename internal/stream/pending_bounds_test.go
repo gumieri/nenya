@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -33,7 +34,7 @@ func newBoundedReader(t *testing.T, maxEntry, maxTotal, maxEntries int, lines []
 func forwardedChunks(t *testing.T, r *SSETransformingReader) []map[string]interface{} {
 	t.Helper()
 	out, err := io.ReadAll(r)
-	if err != nil && err != io.EOF {
+	if err != nil {
 		t.Fatalf("unexpected read error: %v", err)
 	}
 	var chunks []map[string]interface{}
@@ -52,7 +53,7 @@ func forwardedChunks(t *testing.T, r *SSETransformingReader) []map[string]interf
 }
 
 func argsFragment(idx int, id, args string) string {
-	tc := `"index":` + itoa(idx) + `,"function":{"arguments":"` + args + `"}`
+	tc := `"index":` + strconv.Itoa(idx) + `,"function":{"arguments":"` + args + `"}`
 	if id != "" {
 		tc = `"id":"` + id + `",` + tc
 	}
@@ -60,20 +61,11 @@ func argsFragment(idx int, id, args string) string {
 }
 
 func nameChunk(idx int, id, name, args string) string {
-	tc := `"index":` + itoa(idx) + `,"function":{"name":"` + name + `","arguments":"` + args + `"}`
+	tc := `"index":` + strconv.Itoa(idx) + `,"function":{"name":"` + name + `","arguments":"` + args + `"}`
 	if id != "" {
 		tc = `"id":"` + id + `",` + tc
 	}
 	return `data: {"choices":[{"delta":{"tool_calls":[{` + tc + `}]}}]}`
-}
-
-func itoa(n int) string {
-	return json.Number(jsonInt(n)).String()
-}
-
-func jsonInt(n int) string {
-	b, _ := json.Marshal(n)
-	return string(b)
 }
 
 // TestPendingToolCallArgsBoundPerEntry is the NENYA-498 pin: fragments whose
@@ -203,5 +195,89 @@ func TestPendingToolCallOverflowCallback(t *testing.T) {
 		if bound != "per_entry" {
 			t.Fatalf("bound = %q, want per_entry", bound)
 		}
+	}
+}
+
+// TestPendingToolCallOverflowTelemetryMatrix covers the full bound label
+// vocabulary (per_entry | total | entries) plus the end-of-stream loss
+// telemetry: every poisoned identity is counted by overflowedToolCallCount
+// after the drain (NENYA-498 review round 1, finding 4).
+func TestPendingToolCallOverflowTelemetryMatrix(t *testing.T) {
+	cases := []struct {
+		name       string
+		maxEntry   int
+		maxTotal   int
+		maxEntries int
+		lines      []string
+		wantBound  string
+		wantCount  int
+	}{
+		{
+			name:     "per_entry via append over cap",
+			maxEntry: 16, maxTotal: 1 << 20, maxEntries: 256,
+			lines: []string{
+				argsFragment(0, "up_a", strings.Repeat("x", 40)),
+				nameChunk(0, "", "a", ""),
+			},
+			wantBound: "per_entry", wantCount: 1,
+		},
+		{
+			name:     "total via a second identity",
+			maxEntry: 1 << 20, maxTotal: 64, maxEntries: 256,
+			lines: []string{
+				argsFragment(0, "up_a", strings.Repeat("x", 40)),
+				argsFragment(1, "up_b", strings.Repeat("y", 40)),
+			},
+			wantBound: "total", wantCount: 1,
+		},
+		{
+			name:     "entries via a saturated table",
+			maxEntry: 1 << 20, maxTotal: 1 << 20, maxEntries: 1,
+			lines: []string{
+				argsFragment(0, "up_a", "aaaa"),
+				argsFragment(1, "up_b", "bbbb"),
+			},
+			wantBound: "entries", wantCount: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newBoundedReader(t, tc.maxEntry, tc.maxTotal, tc.maxEntries, tc.lines)
+			var bounds []string
+			r.SetToolCallOverflowCallback(func(bound string) { bounds = append(bounds, bound) })
+			forwardedChunks(t, r)
+			if len(bounds) != 1 || bounds[0] != tc.wantBound {
+				t.Fatalf("callback bounds = %v, want [%s]", bounds, tc.wantBound)
+			}
+			if got := r.overflowedToolCallCount(); got != tc.wantCount {
+				t.Fatalf("overflowedToolCallCount() = %d, want %d (end-of-stream telemetry)", got, tc.wantCount)
+			}
+		})
+	}
+}
+
+// TestPendingToolCallOverflowResetWithCounters pins the pooled-reader reset
+// contract (NENYA-498 review round 1, finding 1): ResetCounters clears the
+// poison map (and the byte accounting) so a reused reader never inherits the
+// prior stream's poisoned indexes — and the overflow hook follows the
+// one-shot convention (cleared; the stream build site re-registers it).
+func TestPendingToolCallOverflowResetWithCounters(t *testing.T) {
+	r := newBoundedReader(t, 16, 1<<20, 256, []string{
+		argsFragment(0, "up_a", strings.Repeat("x", 40)),
+		nameChunk(0, "", "a", ""),
+	})
+	forwardedChunks(t, r)
+	if got := r.overflowedToolCallCount(); got != 1 {
+		t.Fatalf("pre-reset overflowedToolCallCount() = %d, want 1", got)
+	}
+	r.ResetCounters()
+	if got := r.overflowedToolCallCount(); got != 0 {
+		t.Fatalf("post-reset overflowedToolCallCount() = %d, want 0 (pooled reader must not inherit poison)", got)
+	}
+	r.tcState.mu.RLock()
+	cleared := r.tcState.onOverflow == nil && r.tcState.pendingBytes == 0
+	r.tcState.mu.RUnlock()
+	if !cleared {
+		t.Fatal("post-reset onOverflow must be cleared (re-register convention) and pendingBytes zeroed")
 	}
 }

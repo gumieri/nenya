@@ -1044,7 +1044,7 @@ func normalizeToolCallID(tc map[string]interface{}, idx int, state *toolCallStat
 // claimed pending id can never equal an unclaimed one.
 func dropReusedIndexState(idx int, tcID string, state *toolCallState) {
 	if p, ok := state.pending[idx]; ok && p.id != tcID && !util.IsSyntheticToolCallID(p.id) {
-		delete(state.pending, idx)
+		state.deletePendingEntry(idx)
 	}
 	delete(state.seenIndices, idx)
 	// NENYA-498: a new valid identity starts fresh — clear any bound poison
@@ -1055,7 +1055,7 @@ func dropReusedIndexState(idx int, tcID string, state *toolCallState) {
 func handleToolCallWithName(tc map[string]interface{}, idx int, tcID string, fnArgsStr string, state *toolCallState, mutated *bool) {
 	if p, ok := state.pending[idx]; ok {
 		mergePendingToolCall(tc, idx, tcID, fnArgsStr, p, mutated)
-		delete(state.pending, idx)
+		state.deletePendingEntry(idx)
 		slog.Debug("merged pending tool_call data on name arrival",
 			"index", idx,
 			"pending_args_len", len(p.args),
@@ -1104,24 +1104,22 @@ func bufferPendingToolCall(idx int, tcID string, fnArgsStr string, state *toolCa
 	// poisons the identity before any byte is buffered (a mid-stream buffer
 	// start would assemble broken JSON).
 	if len(fnArgsStr) > state.maxEntryBytes {
-		state.poisonPendingIndex(idx, "per_entry", tcID)
-		*mutated = true
+		state.poisonPendingIndex(idx, "per_entry", tcID, len(fnArgsStr))
 		return
 	}
 	if state.pendingTotalBytes()+len(fnArgsStr) > state.maxTotalBytes {
-		state.poisonPendingIndex(idx, "total", tcID)
-		*mutated = true
+		state.poisonPendingIndex(idx, "total", tcID, len(fnArgsStr))
 		return
 	}
 	if len(state.pending) >= state.maxEntries {
-		state.poisonPendingIndex(idx, "entries", tcID)
-		*mutated = true
+		state.poisonPendingIndex(idx, "entries", tcID, len(fnArgsStr))
 		return
 	}
 	state.pending[idx] = &pendingToolCall{
 		id:   tcID,
 		args: fnArgsStr,
 	}
+	state.pendingBytes += len(fnArgsStr)
 	*mutated = true
 	slog.Debug("buffered tool_call entry missing name, waiting for name chunk",
 		"index", idx,
@@ -1138,25 +1136,32 @@ func bufferPendingToolCall(idx int, tcID string, fnArgsStr string, state *toolCa
 // entries.
 func appendPendingArgs(p *pendingToolCall, idx int, fnArgsStr string, state *toolCallState) {
 	if len(p.args)+len(fnArgsStr) > state.maxEntryBytes {
-		state.poisonPendingIndex(idx, "per_entry", p.id)
+		state.poisonPendingIndex(idx, "per_entry", p.id, len(fnArgsStr))
 		return
 	}
 	if state.pendingTotalBytes()+len(fnArgsStr) > state.maxTotalBytes {
-		state.poisonPendingIndex(idx, "total", p.id)
+		state.poisonPendingIndex(idx, "total", p.id, len(fnArgsStr))
 		return
 	}
 	p.args += fnArgsStr
+	state.pendingBytes += len(fnArgsStr)
 }
 
-// pendingTotalBytes sums the buffered argument bytes across all pending
-// entries (NENYA-498). Called only from the transform (writer) path — the
-// mu-protected accessors are for cross-goroutine readers.
-func (s *toolCallState) pendingTotalBytes() int {
-	total := 0
-	for _, p := range s.pending {
-		total += len(p.args)
+// pendingTotalBytes returns the running total of buffered argument bytes
+// across pending entries (NENYA-498; assembler a.total precedent,
+// toolargs.go). Maintained at the mutation sites — create/append increments,
+// and poison/merge/takeover deletions all route through deletePendingEntry —
+// never recomputed per fragment.
+func (s *toolCallState) pendingTotalBytes() int { return s.pendingBytes }
+
+// deletePendingEntry removes a pending entry and its byte accounting
+// (NENYA-498). All pending-map deletions route through here so the running
+// total stays exact.
+func (s *toolCallState) deletePendingEntry(idx int) {
+	if p, ok := s.pending[idx]; ok {
+		s.pendingBytes -= len(p.args)
+		delete(s.pending, idx)
 	}
-	return total
 }
 
 // poisonPendingIndex evicts a pending identity that breached a pending-
@@ -1165,18 +1170,21 @@ func (s *toolCallState) pendingTotalBytes() int {
 // client never receives a call assembled from a partial argument string (a
 // truncated JSON body could change tool-call semantics). Warned once per
 // poisoning; dropReusedIndexState clears the poison when a NEW valid
-// identity claims the index (NENYA-479).
-func (s *toolCallState) poisonPendingIndex(idx int, bound, tcID string) {
+// identity claims the index (NENYA-479). fragLen is the triggering
+// fragment's length (0 when the breach was detected on merge of previously
+// buffered bytes alone).
+func (s *toolCallState) poisonPendingIndex(idx int, bound, tcID string, fragLen int) {
 	evicted := 0
 	if p, ok := s.pending[idx]; ok {
 		evicted = len(p.args)
-		delete(s.pending, idx)
 	}
+	s.deletePendingEntry(idx)
 	s.overflowed[idx] = true
 	slog.Warn("pending tool_call argument buffer exceeded a bound; dropping the buffered identity",
 		"index", idx,
 		"bound", bound,
-		"evicted_args_len", evicted,
+		"evicted_buffered_args_len", evicted,
+		"fragment_len", fragLen,
 		"tool_call_id", tcID,
 	)
 	if s.onOverflow != nil {
