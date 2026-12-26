@@ -54,6 +54,23 @@ func TestConvertToolChoice_ObjectForms(t *testing.T) {
 	}
 }
 
+// TestConvertToolChoice_EmptyFunctionNameDrops pins NENYA-499: a function
+// object whose name is the EMPTY string resolves through the same
+// drop-with-log contract as a missing/non-string name — the pre-fix
+// conversion emitted {type:tool, name:""}, a guaranteed upstream 400.
+func TestConvertToolChoice_EmptyFunctionNameDrops(t *testing.T) {
+	a := &AnthropicAdapter{}
+
+	anthropic := map[string]interface{}{"tool_choice": "sentinel"}
+	a.convertToolChoice(map[string]interface{}{
+		"type":     "function",
+		"function": map[string]interface{}{"name": ""},
+	}, anthropic)
+	if got, has := anthropic["tool_choice"]; has {
+		t.Fatalf("empty-name tool_choice must be dropped (logged), got %v", got)
+	}
+}
+
 // TestConvertToolChoice_RequiredMapsToAny pins the tool_choice spelling
 // translation: the Anthropic wire has no "required" type (auto / any /
 // tool), so the OpenAI spelling must map to "any" — forwarding it verbatim
