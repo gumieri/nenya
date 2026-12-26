@@ -178,6 +178,29 @@ func TestPendingToolCallArgsBoundNewIDClearsPoison(t *testing.T) {
 	}
 }
 
+// TestPendingToolCallArgsBoundTakeoverByteAccounting pins the round-2
+// exactness fix: a new valid id taking over an index whose pending entry
+// carries a synthetic id (the shape dropReusedIndexState deliberately
+// keeps) discards the old entry's BYTE ACCOUNTING when the create
+// overwrites it — repeated takeovers must not pump the stream-total budget
+// with ghost bytes.
+func TestPendingToolCallArgsBoundTakeoverByteAccounting(t *testing.T) {
+	r := newBoundedReader(t, 1<<20, 1<<20, 256, []string{
+		argsFragment(0, "", strings.Repeat("x", 64)),
+		argsFragment(0, "up_a", strings.Repeat("y", 64)),
+		argsFragment(0, "up_b", strings.Repeat("z", 64)),
+	})
+	forwardedChunks(t, r)
+	r.tcState.mu.RLock()
+	got := r.tcState.pendingTotalBytes()
+	r.tcState.mu.RUnlock()
+	// Only the LAST identity's fragment is buffered: each takeover
+	// overwrites the accumulator wholesale.
+	if got != 64 {
+		t.Fatalf("pendingTotalBytes() = %d, want 64 (ghost bytes from overwritten entries must not accumulate)", got)
+	}
+}
+
 // TestPendingToolCallOverflowCallback: each bound breach fires the overflow
 // callback with the breached bound's name — the counter's wiring path.
 func TestPendingToolCallOverflowCallback(t *testing.T) {
@@ -213,7 +236,7 @@ func TestPendingToolCallOverflowTelemetryMatrix(t *testing.T) {
 		wantCount  int
 	}{
 		{
-			name:     "per_entry via append over cap",
+			name:     "per_entry via a single oversized fragment",
 			maxEntry: 16, maxTotal: 1 << 20, maxEntries: 256,
 			lines: []string{
 				argsFragment(0, "up_a", strings.Repeat("x", 40)),

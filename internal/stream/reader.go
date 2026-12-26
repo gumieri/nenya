@@ -437,6 +437,20 @@ type toolCallState struct {
 	// assembled from a partial argument string. Cleared by
 	// dropReusedIndexState when a NEW valid identity claims the index
 	// (NENYA-479).
+	//
+	// Deliberately UNCAPPED (review round 1 finding 2, declined; round 2
+	// upheld): capping is unsound — poison is the only thing suppressing a
+	// fragmented identity's later fragments AND its name-arrival chunk, so
+	// an index poisoned but untracked whose entry-table slot later frees
+	// would re-buffer mid-stream fragments as a fresh accumulator and
+	// forward a partial argument string, the exact failure the bound
+	// exists to prevent. Cost model: int-key map entries, dwarfed by the
+	// per-fragment SSE line parse + JSON decode the same upstream already
+	// pays; the cardinality shape matches the pre-existing seenIDs map
+	// (bounded only by distinct valid upstream ids). The sound alternative
+	// recorded in review — cap poison EVENTS and terminate the stream
+	// through the structured-error machinery — is an explicit operator
+	// policy decision, deliberately not taken silently.
 	overflowed map[int]bool
 	// onOverflow, when set, is invoked once per bound breach with the
 	// breached bound's name (per_entry | total | entries). Called from the

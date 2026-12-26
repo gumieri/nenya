@@ -1115,6 +1115,11 @@ func bufferPendingToolCall(idx int, tcID string, fnArgsStr string, state *toolCa
 		state.poisonPendingIndex(idx, "entries", tcID, len(fnArgsStr))
 		return
 	}
+	// NENYA-498 r2: the overwrite discards any kept entry (the synthetic-id
+	// takeover shape dropReusedIndexState deliberately keeps) — route the
+	// discard through deletePendingEntry so the byte accounting stays exact
+	// (a ghost entry would pump the stream-total budget).
+	state.deletePendingEntry(idx)
 	state.pending[idx] = &pendingToolCall{
 		id:   tcID,
 		args: fnArgsStr,
