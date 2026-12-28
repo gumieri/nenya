@@ -67,11 +67,11 @@ func ValidateConfigurationWithPing(ctx context.Context, cfg *Config, secrets *Se
 
 	errors := collectValidationErrors(ctx, cfg, providers, pingProviders, logger)
 	errors = append(errors, validateKeyLimits(cfg, secrets)...)
-	// NENYA-490 review r1: a plan_groups account name that matches no
-	// provider_keys entry silently degrades to account-level cooling (the
-	// operator's grouping intent fails open) — usually a typo. WARN, do
-	// not refuse: the entry may be provisioned after boot, and a cosmetic
-	// misgrouping must not turn into a load refusal.
+	// NENYA-490 review r2: a plan_groups account name matching no
+	// providers.<name>.accounts[].id silently degrades to account-level
+	// cooling (the operator's grouping intent fails open) — usually a
+	// typo. WARN, do not refuse: the entry may be provisioned after boot,
+	// and a cosmetic misgrouping must not turn into a load refusal.
 	warnUnmappedPlanGroups(logger, cfg, secrets)
 	// Issue d2e00e40: exchanged-credential config is validated here so that
 	// -validate and the SIGHUP reload reject an unsafe exchange document.
@@ -1795,19 +1795,32 @@ func validateProviderRateLimits(cfg *Config) []string {
 }
 
 // warnUnmappedPlanGroups logs a load-time WARN for providers.<name>.
-// plan_groups entries whose account name matches no provider_keys entry
-// (NENYA-490 review r1): the member can never resolve, so its plan grouping
-// silently never engages. A warning, not a validation error — the entry may
-// be provisioned after boot, and a cosmetic misgrouping must not become a
-// load refusal.
+// plan_groups entries whose name matches no providers.<name>.accounts[].id
+// (NENYA-490 review r2 — the namespace target.AccountName actually
+// resolves from): such an entry can never engage its plan grouping, which
+// silently degrades the member to account-level cooling — usually a typo.
+// Providers with no accounts[] entries resolve no AccountName at all (the
+// legacy provider-key path returns an empty account id, which the charge
+// guard rejects), so ANY plan_groups entry there is dead — warned the same
+// way. A warning, not a validation error — the account may be provisioned
+// after boot, and a cosmetic misgrouping must not become a load refusal.
 func warnUnmappedPlanGroups(logger *slog.Logger, cfg *Config, secrets *SecretsConfig) {
-	if logger == nil || secrets == nil || len(secrets.ProviderKeys) == 0 {
+	if logger == nil || cfg == nil {
 		return
 	}
 	for name, p := range cfg.Providers {
+		if len(p.PlanGroups) == 0 {
+			continue
+		}
+		known := make(map[string]bool, len(p.Accounts))
+		for _, acct := range p.Accounts {
+			if acct.ID != "" {
+				known[acct.ID] = true
+			}
+		}
 		for account := range p.PlanGroups {
-			if _, ok := secrets.ProviderKeys[account]; !ok {
-				logger.Warn("plan_groups account name matches no provider_keys entry (plan grouping will not engage for it)",
+			if !known[account] {
+				logger.Warn("plan_groups account name matches no providers.<name>.accounts[].id (plan grouping will not engage for it)",
 					"provider", name, "account", account)
 			}
 		}

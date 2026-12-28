@@ -163,12 +163,12 @@ func TestBreakerGate_AccountSkipStopsAfterCooldownExpires(t *testing.T) {
 		CoolKey: "agent:prov:modelA", Provider: "prov", Model: "modelA",
 		AccountName: "acct1", Credential: "sk-shared-credential",
 	}
-	gw.AgentState.CB.ForceOpen(routing.AccountCoolKeyFor(t1), 40*time.Millisecond)
+	gw.AgentState.CB.ForceOpen(routing.AccountCoolKeyFor(t1), 200*time.Millisecond)
 
 	if gate := breakerGate(gw, logger, t1); gate == nil || gate.SkipReason != "account_cooldown" {
 		t.Fatalf("open account cooldown must skip, got %+v", gate)
 	}
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 	if gate := breakerGate(gw, logger, t1); gate != nil {
 		t.Fatalf("expired account cooldown must stop skipping, got %+v", gate)
 	}
@@ -189,19 +189,27 @@ func TestBreakerGate_AccountSkipDoesNotConsumeProbeSlot(t *testing.T) {
 		CoolKey: "agent:prov:modelA", Provider: "prov", Model: "modelA",
 		AccountName: "acct1", Credential: "sk-shared-credential",
 	}
-	// Drive the TARGET circuit into half-open (one probe slot available).
+	// Drive the TARGET circuit into half-open and consume TWO of the three
+	// default probe slots, so the discrimination is exact: after the
+	// account-axis skip, the LAST slot must still be available — a gate
+	// that consumed a probe slot would make the final Allow fail.
 	gw.AgentState.CB.ForceOpen(t1.CoolKey, 30*time.Millisecond)
 	time.Sleep(45 * time.Millisecond)
 	if got := gw.AgentState.CB.State(t1.CoolKey); got != resilience.StateHalfOpen {
 		t.Fatalf("target circuit must be half-open before the gate, got %v", got)
 	}
+	first := gw.AgentState.CB.Allow(t1.CoolKey)
+	second := gw.AgentState.CB.Allow(t1.CoolKey)
+	if !first || !second {
+		t.Fatal("fixture broken: the two pre-consumed probes must succeed")
+	}
 	// The ACCOUNT sibling is open: skip must fire on the account axis and
-	// leave the target's probe slot intact.
+	// leave the target's last probe slot intact.
 	gw.AgentState.CB.ForceOpen(routing.AccountCoolKeyFor(t1), time.Minute)
 	if gate := breakerGate(gw, logger, t1); gate == nil || gate.SkipReason != "account_cooldown" {
 		t.Fatalf("open account sibling must skip, got %+v", gate)
 	}
 	if !gw.AgentState.CB.Allow(t1.CoolKey) {
-		t.Fatal("the account skip must not consume the target circuit's half-open probe slot")
+		t.Fatal("the account skip must not consume the target circuit's half-open probe slot (last of three was taken)")
 	}
 }

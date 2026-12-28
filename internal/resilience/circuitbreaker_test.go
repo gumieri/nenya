@@ -748,6 +748,9 @@ func TestCircuitBreaker_ExpiredOpenEvictsAtCapacity(t *testing.T) {
 	cb.SetRegistryLimits(3, time.Hour)
 
 	cb.ForceOpen("account:prov:deadbeef", 5*time.Millisecond)
+	// The negative case (review r2): an ACTIVE (unexpired) ForceOpen circuit
+	// must survive the same sweep — the carve-out is expiry-gated.
+	cb.ForceOpen("account:prov:livebeef", time.Hour)
 	time.Sleep(15 * time.Millisecond)
 
 	// Fill the registry past the cap: the third getOrCreate triggers the
@@ -758,8 +761,12 @@ func TestCircuitBreaker_ExpiredOpenEvictsAtCapacity(t *testing.T) {
 
 	cb.mu.Lock()
 	_, alive := cb.circuits["account:prov:deadbeef"]
+	_, activeAlive := cb.circuits["account:prov:livebeef"]
 	cb.mu.Unlock()
 	if alive {
 		t.Fatal("an expired ForceOpen-only circuit must be eviction-eligible at capacity (NENYA-490 review r1)")
+	}
+	if !activeAlive {
+		t.Fatal("an ACTIVE (unexpired) ForceOpen circuit must survive the sweep (review r2 negative case)")
 	}
 }
