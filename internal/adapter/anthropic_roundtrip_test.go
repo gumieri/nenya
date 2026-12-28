@@ -223,8 +223,7 @@ func TestThinkingRoundtrip_ReadRedactedPassesThrough(t *testing.T) {
 	}
 }
 
-func TestThinkingRoundtrip_ReadBounds(t *testing.T) {
-	a := NewAnthropicAdapter()
+func TestThinkingRoundtrip_ReadBounds(t *testing.T) {	a := NewAnthropicAdapter()
 	tbs := make([]interface{}, 0, 70)
 	for i := 0; i < 70; i++ {
 		tbs = append(tbs, map[string]interface{}{
@@ -255,5 +254,89 @@ func TestThinkingRoundtrip_ReadAbsentFieldUnchanged(t *testing.T) {
 	blocks := mustForward(t, a, body)
 	if len(blocks) != 1 || blocks[0].(map[string]interface{})["text"] != "plain" {
 		t.Fatalf("no thinking_blocks field must convert exactly as before, got %v", blocks)
+	}
+}
+
+// TestThinkingRoundtrip_ReadEmptySignatureDropped pins the review r2 MUST
+// FIX: a signature-only entry with an EMPTY signature must never re-bind
+// into an unsigned thinking block (the guaranteed-400 shape that persists in
+// the client's history) — it drops with the empty-signature Warn.
+func TestThinkingRoundtrip_ReadEmptySignatureDropped(t *testing.T) {
+	var logBuf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	a := NewAnthropicAdapter()
+	tbs := []interface{}{
+		map[string]interface{}{"type": "thinking", "signature": ""},
+	}
+	blocks := mustForward(t, a, roundtripOpenAIBody(tbs, map[string]interface{}{
+		"reasoning_content": "would-be rebound text",
+	}))
+
+	for _, b := range blocks {
+		if b.(map[string]interface{})["type"] == "thinking" {
+			t.Fatalf("empty-signature entry must never ride as a thinking block, got %v", blocks)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "empty signature") {
+		t.Fatalf("empty-signature drop must Warn, log = %q", logBuf.String())
+	}
+}
+
+// TestThinkingRoundtrip_ReadRoleGated pins the review r2 role gate: a
+// NON-assistant message carrying thinking_blocks ships exactly the
+// pre-roundtrip body — thinking blocks on a system/user message are an
+// Anthropic-rejected shape.
+func TestThinkingRoundtrip_ReadRoleGated(t *testing.T) {
+	a := NewAnthropicAdapter()
+	// The USER role proves the gate: a head system message is hoisted into
+	// the top-level system prompt before buildContentBlocks ever runs, so
+	// the field is unreachable there by construction.
+	body := map[string]interface{}{
+		"model": "claude-sonnet-5",
+		"messages": []interface{}{
+			map[string]interface{}{
+				"role":    "user",
+				"content": "plain",
+				"thinking_blocks": []interface{}{
+					map[string]interface{}{"type": "thinking", "thinking": "t", "signature": "s"},
+				},
+			},
+		},
+	}
+	blocks := mustForward(t, a, body)
+	for _, b := range blocks {
+		if b.(map[string]interface{})["type"] == "thinking" {
+			t.Fatalf("non-assistant message must never carry thinking blocks, got %v", blocks)
+		}
+	}
+	if len(blocks) != 1 || blocks[0].(map[string]interface{})["text"] != "plain" {
+		t.Fatalf("non-assistant message body must be unchanged, got %v", blocks)
+	}
+}
+
+// TestThinkingRoundtrip_ReadSignedShipsVerbatim pins the review r2 trim
+// boundary: the SIGNED block ships the ORIGINAL text — the signature was
+// computed over it, and replaying a trimmed text under that signature is an
+// upstream signature-integrity 400. The [reasoning] fallback carries the
+// trimmed rendering.
+func TestThinkingRoundtrip_ReadSignedShipsVerbatim(t *testing.T) {
+	a := NewAnthropicAdapter()
+	tbs := []interface{}{
+		map[string]interface{}{"type": "thinking", "thinking": "  padded reasoning  ", "signature": "sig-pad"},
+	}
+	blocks := mustForward(t, a, roundtripOpenAIBody(tbs, nil))
+
+	if len(blocks) != 2 {
+		t.Fatalf("expected signed block + text, got %v", blocks)
+	}
+	tb := blocks[0].(map[string]interface{})
+	if tb["type"] != "thinking" || tb["thinking"] != "  padded reasoning  " {
+		t.Fatalf("signed block must ship the ORIGINAL text verbatim, got %v", tb)
+	}
+	if tb["signature"] != "sig-pad" {
+		t.Fatalf("signed block signature = %v, want sig-pad", tb["signature"])
 	}
 }
