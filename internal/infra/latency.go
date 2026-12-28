@@ -19,11 +19,12 @@ const (
 	latencyEvictInterval = latencyStaleTimeout / 12
 )
 
-// ModelLatency is a per-(model, provider) latency record with two dimensions:
-// the upstream response-header latency (MedianMs/SampleSize) and the
-// time-to-first-effective-output of streaming requests
-// (MedianTTFT/TTFTSampleSize, NENYA-178). Entries are immutable once published
-// by the tracker.
+// ModelLatency is a per-(model, provider) latency record with three
+// dimensions: the upstream response-header latency (MedianMs/SampleSize),
+// the time-to-first-effective-output of streaming requests
+// (MedianTTFT/TTFTSampleSize, NENYA-178), and the decode-time-per-output-
+// token (MedianTPOT/TPOTSampleSize, NENYA-492). Entries are immutable once
+// published by the tracker.
 type ModelLatency struct {
 	Model    string
 	Provider string
@@ -60,10 +61,11 @@ type ModelLatency struct {
 	TPOTSampleSize int
 }
 
-// LatencyTracker maintains two per-(model, provider) sample buffers with
+// LatencyTracker maintains three per-(model, provider) sample buffers with
 // incremental sorted insertion and median computation: the upstream
-// response-header latency (Record) and the time-to-first-effective-output of
-// streaming requests (RecordTTFT, NENYA-178), used for latency-based target
+// response-header latency (Record), the time-to-first-effective-output of
+// streaming requests (RecordTTFT, NENYA-178), and the decode-time-per-
+// output-token (RecordTPOT, NENYA-492), used for latency-based target
 // reordering and for the slow-call circuit breaker. Entries are immutable once
 // published: neither Record nor RecordTTFT mutates an entry in place, so values
 // returned by Get and Snapshot are stable for reading without holding the
