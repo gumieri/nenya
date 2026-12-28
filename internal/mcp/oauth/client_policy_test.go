@@ -53,8 +53,12 @@ func foreignTokenServer(t *testing.T) (*httptest.Server, *int64) {
 	return srv, &hits
 }
 
-func metadataBody(authorizationEndpoint, tokenEndpoint string) string {
-	return `{"authorization_endpoint":"` + authorizationEndpoint +
+func metadataBody(issuer, authorizationEndpoint, tokenEndpoint string) string {
+	// The issuer is EXPLICIT (RFC 8414 §4.3): probeCandidates validates it
+	// against the discovery anchor, so tests whose metadata points the
+	// token endpoint at ANOTHER host pass the SERVING origin here — the
+	// refusal under test is the endpoint host, never the issuer.
+	return `{"issuer":"` + issuer + `","authorization_endpoint":"` + authorizationEndpoint +
 		`","token_endpoint":"` + tokenEndpoint + `"}`
 }
 
@@ -92,7 +96,7 @@ func TestPolicyClientRefusesForeignTokenEndpointHost(t *testing.T) {
 	foreign, hits := foreignTokenServer(t)
 	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(metadataBody(foreign.URL+"/auth", foreign.URL+"/token")))
+		_, _ = w.Write([]byte(metadataBody("http://"+r.Host, foreign.URL+"/auth", foreign.URL+"/token")))
 	}))
 	t.Cleanup(home.Close)
 
@@ -135,7 +139,7 @@ func TestPolicyClientRefusesCrossHostTokenRedirect(t *testing.T) {
 		switch r.URL.Path {
 		case "/.well-known/oauth-authorization-server":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(metadataBody(home.URL+"/auth", home.URL+"/token")))
+			_, _ = w.Write([]byte(metadataBody(home.URL, home.URL+"/auth", home.URL+"/token")))
 		case "/token":
 			http.Redirect(w, r, foreign.URL+"/token", http.StatusTemporaryRedirect)
 		default:
@@ -169,7 +173,7 @@ func TestPolicyClientFollowsSameHostRedirect(t *testing.T) {
 		switch r.URL.Path {
 		case "/.well-known/oauth-authorization-server":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(metadataBody(home.URL+"/auth", home.URL+"/token")))
+			_, _ = w.Write([]byte(metadataBody(home.URL, home.URL+"/auth", home.URL+"/token")))
 		case "/token":
 			http.Redirect(w, r, home.URL+"/token2", http.StatusTemporaryRedirect)
 		case "/token2":
