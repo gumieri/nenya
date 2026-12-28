@@ -61,7 +61,12 @@ func ResourceWellKnownURLs(serverURL string) ([]string, error) {
 }
 
 // ParseResourceMetadata decodes RFC 9728 §3 metadata, requiring the
-// resource field (§3.3 REQUIRED).
+// resource field (§3.3 REQUIRED). The resource identifier is NOT validated
+// against the serverURL by design (review r2 [L], documented tradeoff):
+// the document is fetched from the SERVER'S OWN origin under the origin
+// policy, so the origin already attests the identity binding; a stricter
+// resource≈serverURL comparison would reject legitimate deployments that
+// publish their resource under a different but alias-URI spelling.
 func ParseResourceMetadata(body []byte) (*ResourceMetadata, error) {
 	var m ResourceMetadata
 	if err := json.Unmarshal(body, &m); err != nil {

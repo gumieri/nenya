@@ -3,12 +3,16 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/nenya/internal/netutil"
+	"github.com/nenya/internal/util"
 )
 
 // Well-known path suffixes: the RFC 8414 §3 authorization-server
@@ -109,14 +113,21 @@ func FetchServerMetadata(ctx context.Context, client *http.Client, serverURL str
 		if perr == nil {
 			return m, nil
 		}
+		var pe *util.PermanentError
+		if errors.As(perr, &pe) {
+			// Deterministic refusal (the origin policy): a second pass
+			// would burn the budget for the identical answer (review r2 —
+			// this loop sits on the NENYA-470 fallback's hot path).
+			return nil, fmt.Errorf("authorization-server discovery failed for %q: %w", serverURL, perr)
+		}
 		lastErr = perr
 	}
 	return nil, fmt.Errorf("authorization-server discovery failed for %q: %w", serverURL, lastErr)
 }
 
-// resourceMetadataIssuers bounds the RFC 9728 authorization_servers
-// entries consulted per discovery (NENYA-470): a hostile metadata
-// document must not turn one discovery into an unbounded fetch campaign.
+// resourceMetadataIssuers is the bound on authorization_servers entries
+// consulted per discovery (NENYA-470): a hostile metadata document must
+// not turn one discovery into an unbounded fetch campaign.
 const resourceMetadataIssuers = 4
 
 // FetchServerMetadataForResource resolves the authorization-server
@@ -124,10 +135,21 @@ const resourceMetadataIssuers = 4
 // server assumption first (RFC 8414 against the server's own scheme+host),
 // and on failure the RFC 9728 §5 protected-resource metadata — its
 // authorization_servers list names the issuer(s) that can issue tokens
-// for the resource when the AS is NOT colocated; each listed issuer
-// (bounded) gets an RFC 8414 fetch, and the first parseable document wins.
-// Failure names BOTH axes so the operator sees the whole picture. A nil
-// client is rejected — the caller owns its timeouts.
+// for the resource when the AS is NOT colocated. Each listed issuer
+// (bounded) gets an RFC 8414 fetch, and the first parseable document wins;
+// per-issuer errors are carried into the summary so a policy refusal
+// never masquerades as a 404. Before any cross-origin fetch the client's
+// origin pin is widened to the listed issuers (AllowIssuers — per-issuer
+// allowlist, never a blanket second origin); a client that cannot widen
+// fails closed.
+//
+// Latency composition (review r2): the failure path is bounded only by
+// the caller's context — colocated probes + resource-metadata retries +
+// up to resourceMetadataIssuers issuer fetches (each with its own pass
+// retries) can sum to minutes. Callers with a tight deadline (the 30s
+// refresh window) time out on the non-colocated path: fail-closed, never
+// a partial answer. A nil client is rejected — the caller owns its
+// timeouts.
 func FetchServerMetadataForResource(ctx context.Context, client *http.Client, serverURL string) (*ServerMetadata, error) {
 	if client == nil {
 		return nil, fmt.Errorf("discovery requires an HTTP client with explicit timeouts")
@@ -147,23 +169,55 @@ func FetchServerMetadataForResource(ctx context.Context, client *http.Client, se
 	if len(issuers) > resourceMetadataIssuers {
 		issuers = issuers[:resourceMetadataIssuers]
 	}
+	// Widen BEFORE the first cross-origin fetch: without this the pinned
+	// client refuses every issuer probe and the fallback is dead in
+	// production (review r2 [H]).
+	if aerr := AllowIssuers(client, issuers); aerr != nil {
+		return nil, fmt.Errorf("issuer allowlist widening refused for %q: %v (colocated discovery error: %w)", serverURL, aerr, err)
+	}
+	var issuerErrs []string
+	attempted := 0
 	for _, issuer := range issuers {
 		if issuer == "" {
 			continue
 		}
-		if _, perr := url.Parse(issuer); perr != nil {
-			continue
+		attempted++
+		im, aerr := FetchServerMetadata(ctx, client, issuer)
+		if aerr == nil {
+			return im, nil
 		}
-		if am, aerr := FetchServerMetadata(ctx, client, issuer); aerr == nil {
-			return am, nil
+		issuerErrs = append(issuerErrs, fmt.Sprintf("%s: %v", netutil.SafeURL(issuer), aerr))
+		var pe *util.PermanentError
+		if errors.As(aerr, &pe) {
+			// Deterministic refusal (origin policy): the remaining listed
+			// issuers would be refused identically.
+			break
 		}
 	}
-	return nil, fmt.Errorf("none of %d RFC 9728-listed authorization servers serves metadata for %q: %w", len(issuers), serverURL, err)
+	if len(issuerErrs) > 0 {
+		return nil, fmt.Errorf("none of %d RFC 9728-listed authorization servers serves usable metadata for %q (colocated error: %v; per-issuer: %s)",
+			attempted, serverURL, err, strings.Join(issuerErrs, "; "))
+	}
+	return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, err)
+}
+
+// issuerFromWellKnownURL derives the RFC 8414 issuer identifier for a
+// well-known metadata URL: everything before the well-known path suffix
+// (the path-inserted, root, and OIDC-fallback forms share the rule;
+// trailing-slash normalized).
+func issuerFromWellKnownURL(u string) string {
+	for _, suffix := range []string{wellKnownRoot, oidcWellKnown} {
+		if idx := strings.Index(u, suffix); idx >= 0 {
+			return strings.TrimSuffix(u[:idx], "/")
+		}
+	}
+	return u
 }
 
 // probeCandidates runs one pass over the well-known candidates.
 func probeCandidates(ctx context.Context, client *http.Client, urls []string) (*ServerMetadata, error) {
 	var lastErr error
+	var mismatchErr error
 	for _, u := range urls {
 		cctx, cancel := context.WithTimeout(ctx, metadataFetchTimeout)
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
@@ -198,7 +252,22 @@ func probeCandidates(ctx context.Context, client *http.Client, urls []string) (*
 			lastErr = perr
 			continue
 		}
+		// RFC 8414 §4.3: the metadata issuer MUST match the discovery
+		// anchor. NENYA-470 makes the anchor metadata-chosen (the RFC 9728
+		// fallback fetches from a listed issuer), so a mismatching document
+		// is rejected, not trusted (review r2). Trailing-slash normalized.
+		expected := issuerFromWellKnownURL(u)
+		if strings.TrimSuffix(m.Issuer, "/") != strings.TrimSuffix(expected, "/") {
+			mismatchErr = fmt.Errorf("metadata issuer %q does not match the discovery anchor %q", netutil.SafeURL(m.Issuer), netutil.SafeURL(expected))
+			continue
+		}
 		return m, nil
+	}
+	if mismatchErr != nil {
+		// An issuer mismatch is more diagnostic than the transport/404
+		// noise of later candidates — surface it instead of letting the
+		// OIDC fallback's 404 overwrite the rejection reason (review r2).
+		return nil, mismatchErr
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no metadata candidates")

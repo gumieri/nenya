@@ -359,9 +359,13 @@ func TestOpenSealedTokenStoreRejectsShortKeys(t *testing.T) {
 }
 
 func TestFetchServerMetadataCandidates(t *testing.T) {
-	metadata := []byte(`{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/a","token_endpoint":"https://auth.example.com/t"}`)
+	// The metadata issuer is the SERVED origin (RFC 8414 §4.3 — probeCandidates
+	// validates the match).
+	var metadata []byte
 	var hits []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "http://" + r.Host
+		metadata = []byte(fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, base, base+"/a", base+"/t"))
 		hits = append(hits, r.URL.Path)
 		switch r.URL.Path {
 		case "/.well-known/oauth-authorization-server/mcp/v1":
@@ -379,7 +383,7 @@ func TestFetchServerMetadataCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if m.TokenEndpoint != "https://auth.example.com/t" {
+	if m.TokenEndpoint != srv.URL+"/t" {
 		t.Fatalf("metadata: %+v", m)
 	}
 	if len(hits) != 1 || hits[0] != "/.well-known/oauth-authorization-server/mcp/v1" {
@@ -388,16 +392,18 @@ func TestFetchServerMetadataCandidates(t *testing.T) {
 
 	// Fall-through to SUCCESS: the path-inserted candidate 404s and the
 	// root form carries the metadata — the first candidate's failure
-	// must not poison the fetch.
+	// must not poison the fetch. The metadata issuer is THIS server's
+	// origin (RFC 8414 §4.3 validation).
 	splits := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/oauth-authorization-server/mcp/v1" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write(metadata)
+		base := "http://" + r.Host
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, base, base+"/a", base+"/t")
 	}))
 	defer splits.Close()
-	if m, err := FetchServerMetadata(context.Background(), splits.Client(), splits.URL+"/mcp/v1"); err != nil || m.TokenEndpoint != "https://auth.example.com/t" {
+	if m, err := FetchServerMetadata(context.Background(), splits.Client(), splits.URL+"/mcp/v1"); err != nil || m.TokenEndpoint != splits.URL+"/t" {
 		t.Fatalf("fall-through to success: %v %+v", err, m)
 	}
 

@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,13 +13,17 @@ import (
 
 // NENYA-470 pins: authorization-server discovery resolves the NON-colocated
 // case through RFC 9728 protected-resource metadata (failure-driven — the
-// colocated path never consults it), and fails closed when neither axis
-// yields a usable document.
+// colocated path never consults it), the fallback runs through the POLICY
+// client with the per-issuer allowlist widening (review r2 [H]: the
+// production session client is origin-pinned, so the round-1 plain-client
+// fixtures could not see the refusals), listed-issuer metadata is issuer-
+// validated (RFC 8414 §4.3), and every failure mode fails closed.
 
 const asMetadataBody = `{"issuer":"ISSUER","authorization_endpoint":"ISSUER/authorize","token_endpoint":"ISSUER/token"}`
 
 // asOriginWithMetadata serves the RFC 8414 document at both the
-// path-inserted and root well-known forms.
+// path-inserted and root well-known forms, issuer-identifying as its own
+// origin.
 func asOriginWithMetadata(t *testing.T) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,11 +36,29 @@ func asOriginWithMetadata(t *testing.T) *httptest.Server {
 	}))
 }
 
+// policyClientFor wraps a fixture origin in the production policy client —
+// the exact construction the session uses (gateway.go NewPolicyClient), so
+// the pins exercise the same origin pin the fallback must widen.
+func policyClientFor(t *testing.T, serverURL string) *http.Client {
+	t.Helper()
+	c, err := NewPolicyClient(serverURL, &http.Client{Timeout: 5 * time.Second}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("policy client construction: %v", err)
+	}
+	return c
+}
+
+func resourceIdentifier(r *http.Request) string {
+	return "http://" + r.Host + "/mcp"
+}
+
 // TestFetchServerMetadataForResource_NonColocated pins the RFC 9728
-// fallback: the MCP server origin serves NO authorization-server metadata
-// (the colocated discovery fails) but its protected-resource metadata
-// names a second origin as the issuing AS — discovery must resolve against
-// the LISTED issuer's RFC 8414 document.
+// fallback through the POLICY client: the MCP server origin serves NO
+// authorization-server metadata (the colocated discovery fails) but its
+// protected-resource metadata names a second origin as the issuing AS —
+// the pin widens to the LISTED issuer and discovery resolves against its
+// RFC 8414 document (review r2 [H]: unwidened, this is refused as
+// "different origin refused" and the fallback is dead in production).
 func TestFetchServerMetadataForResource_NonColocated(t *testing.T) {
 	as := asOriginWithMetadata(t)
 	defer as.Close()
@@ -46,26 +69,20 @@ func TestFetchServerMetadataForResource_NonColocated(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound) // no colocated AS here
 		case "/.well-known/oauth-protected-resource":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["%s"]}`, mcpURL(t, r), as.URL)
+			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["%s"]}`, resourceIdentifier(r), as.URL)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer mcp.Close()
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	meta, err := FetchServerMetadataForResource(context.Background(), client, mcp.URL)
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
 	if err != nil {
 		t.Fatalf("non-colocated discovery must resolve via RFC 9728: %v", err)
 	}
 	if meta.TokenEndpoint != as.URL+"/token" || meta.AuthorizationEndpoint != as.URL+"/authorize" {
 		t.Fatalf("discovered endpoints must come from the LISTED issuer, got %+v", meta)
 	}
-}
-
-func mcpURL(t *testing.T, r *http.Request) string {
-	t.Helper()
-	return "http://" + r.Host + "/mcp"
 }
 
 // TestFetchServerMetadataForResource_ColocatedNeverProbes pins the
@@ -88,8 +105,7 @@ func TestFetchServerMetadataForResource_ColocatedNeverProbes(t *testing.T) {
 	}))
 	defer mcp.Close()
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	meta, err := FetchServerMetadataForResource(context.Background(), client, mcp.URL)
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
 	if err != nil {
 		t.Fatalf("colocated discovery must succeed unchanged: %v", err)
 	}
@@ -111,13 +127,11 @@ func TestFetchServerMetadataForResource_NothingUsableFailsClosed(t *testing.T) {
 	}))
 	defer mcp.Close()
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	meta, err := FetchServerMetadataForResource(context.Background(), client, mcp.URL)
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
 	if err == nil {
 		t.Fatalf("nothing usable must fail closed, got %+v", meta)
 	}
-	joined := err.Error()
-	if !strings.Contains(joined, "protected-resource metadata also unusable") {
+	if !strings.Contains(err.Error(), "protected-resource metadata also unusable") {
 		t.Fatalf("failure must name the RFC 9728 axis too, got: %v", err)
 	}
 }
@@ -139,12 +153,143 @@ func TestFetchServerMetadataForResource_ListsNoIssuersFailsClosed(t *testing.T) 
 	}))
 	defer mcp.Close()
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	meta, err := FetchServerMetadataForResource(context.Background(), client, mcp.URL)
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
 	if err == nil {
 		t.Fatalf("resource metadata without authorization_servers must fail closed, got %+v", meta)
 	}
 	if !strings.Contains(err.Error(), "lists no authorization_servers") {
 		t.Fatalf("failure must name the empty list, got: %v", err)
+	}
+}
+
+// TestFetchServerMetadataForResource_BoundToFourIssuers pins the consult
+// bound: a metadata document listing FIVE issuers gets only the first four
+// fetched — a working fifth issuer must NOT rescue the discovery (a
+// hostile document cannot turn one discovery into an unbounded campaign).
+func TestFetchServerMetadataForResource_BoundToFourIssuers(t *testing.T) {
+	fifth := asOriginWithMetadata(t) // never consulted
+	defer fifth.Close()
+
+	dead := []string{"http://127.0.0.1:1", "http://127.0.0.1:2", "http://127.0.0.1:3", "http://127.0.0.1:4"}
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-protected-resource":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["%s","%s","%s","%s","%s"]}`,
+				resourceIdentifier(r), dead[0], dead[1], dead[2], dead[3], fifth.URL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mcp.Close()
+
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
+	if err == nil {
+		t.Fatalf("the bound must hold: a working fifth issuer must not be consulted, got %+v", meta)
+	}
+	if !strings.Contains(err.Error(), "none of 4") {
+		t.Fatalf("failure must report the attempted-issuer count, got: %v", err)
+	}
+}
+
+// TestFetchServerMetadataForResource_FirstParseableWins pins the ordering:
+// with two working issuers listed, the FIRST listed one's document is
+// returned.
+func TestFetchServerMetadataForResource_FirstParseableWins(t *testing.T) {
+	as1 := asOriginWithMetadata(t)
+	defer as1.Close()
+	as2 := asOriginWithMetadata(t)
+	defer as2.Close()
+
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-protected-resource":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["%s","%s"]}`,
+				resourceIdentifier(r), as1.URL, as2.URL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mcp.Close()
+
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
+	if err != nil {
+		t.Fatalf("discovery must resolve via the first listed issuer: %v", err)
+	}
+	if meta.TokenEndpoint != as1.URL+"/token" {
+		t.Fatalf("first-parseable-wins violated: got endpoints from %+v", meta)
+	}
+}
+
+// TestFetchServerMetadataForResource_GarbageIssuersSkipped pins the skip
+// semantics: empty and malformed issuer entries are skipped (widening and
+// fetch loop) and a valid trailing entry still resolves.
+func TestFetchServerMetadataForResource_GarbageIssuersSkipped(t *testing.T) {
+	as := asOriginWithMetadata(t)
+	defer as.Close()
+
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-protected-resource":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["","not a url","%s"]}`,
+				resourceIdentifier(r), as.URL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mcp.Close()
+
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
+	if err != nil {
+		t.Fatalf("garbage entries must be skipped, discovery resolves via the valid issuer: %v", err)
+	}
+	if meta.TokenEndpoint != as.URL+"/token" {
+		t.Fatalf("endpoints must come from the valid issuer, got %+v", meta)
+	}
+}
+
+// TestFetchServerMetadata_IssuerMismatchRejected pins the RFC 8414 §4.3
+// validation: a metadata document whose issuer does not match the
+// discovery anchor is rejected (NENYA-470 makes the anchor
+// metadata-chosen, so the match is the only identity attestation).
+func TestFetchServerMetadata_IssuerMismatchRejected(t *testing.T) {
+	as := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"issuer":"https://elsewhere.example","authorization_endpoint":"https://elsewhere.example/authorize","token_endpoint":"https://elsewhere.example/token"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer as.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	meta, err := FetchServerMetadata(context.Background(), client, as.URL)
+	if err == nil {
+		t.Fatalf("a mismatching issuer document must be rejected, got %+v", meta)
+	}
+	if !strings.Contains(err.Error(), "does not match the discovery anchor") {
+		t.Fatalf("failure must name the issuer mismatch, got: %v", err)
+	}
+}
+
+// TestAllowIssuersRejectsPlainClients pins the widening's fail-closed
+// contract: a client that is not policy-pinned cannot be widened (the
+// production value of the fallback depends on the pin actually governing
+// the issuer fetches).
+func TestAllowIssuersRejectsPlainClients(t *testing.T) {
+	if err := AllowIssuers(&http.Client{Timeout: time.Second}, []string{"https://as.example"}); err == nil {
+		t.Fatal("widening a plain (unpinned) client must be refused")
+	}
+	if err := AllowIssuers(nil, []string{"https://as.example"}); err == nil {
+		t.Fatal("widening a nil client must be refused")
 	}
 }

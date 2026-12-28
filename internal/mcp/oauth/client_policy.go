@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/nenya/internal/netutil"
 	"github.com/nenya/internal/util"
@@ -26,9 +27,10 @@ import (
 // AGENTS §4) and an unparseable serverURL refuses every request rather
 // than falling back to net/http's permissive default. The pin is
 // single-origin by design — it matches the documented support envelope
-// (colocated authorization server, discovery.go's WellKnownURLs); when
-// RFC 9728 protected-resource discovery lands (b5288a01 part 2) the pin
-// widens into a per-issuer allowlist, not a blanket second origin.
+// (colocated authorization server, discovery.go's WellKnownURLs); RFC
+// 9728 protected-resource discovery (NENYA-470) widens it via
+// AllowIssuers into a per-issuer allowlist, never a blanket second
+// origin.
 //
 // base's fields carry over EXCEPT Transport and CheckRedirect, which are
 // replaced by the policy (a pre-set CheckRedirect is discarded); a
@@ -87,19 +89,84 @@ type originPinnedTransport struct {
 	allow  func(*url.URL) error
 	logger *slog.Logger
 	origin string
+
+	// extra is the per-issuer allowlist widening (NENYA-470, review r2):
+	// origins the RFC 9728 protected-resource metadata listed as issuing
+	// ASes — the widening the single-origin design note promised, never a
+	// blanket second origin. Guarded by mu: widened once per discovery,
+	// consulted on every request.
+	mu    sync.Mutex
+	extra []*url.URL
+}
+
+// maxIssuerAllowlist bounds the widening budget (NENYA-470): a hostile
+// metadata document must not grow the policy surface without bound.
+const maxIssuerAllowlist = 8
+
+// AllowIssuers widens a policy-pinned client with a PER-ISSUER allowlist
+// (NENYA-470 review r2): after this call the client also accepts requests
+// whose origin matches one of the listed issuers, each under the same
+// secure-origin rules the pin applies relative to that issuer
+// (netutil.SameOriginSecure). Unparseable, host-less, or non-http(s)
+// entries are skipped (the discovery loop counts real attempts). A client
+// that is not policy-pinned is REJECTED — widening is only meaningful on
+// the pinned transport; everything else fails closed.
+func AllowIssuers(c *http.Client, issuers []string) error {
+	if c == nil || c.Transport == nil {
+		return fmt.Errorf("issuer widening requires a policy-pinned client")
+	}
+	pt, ok := c.Transport.(*originPinnedTransport)
+	if !ok {
+		return fmt.Errorf("issuer widening requires a policy-pinned client, transport is %T", c.Transport)
+	}
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if len(pt.extra)+len(issuers) > maxIssuerAllowlist {
+		return fmt.Errorf("issuer allowlist budget exhausted (%d held + %d requested > %d)", len(pt.extra), len(issuers), maxIssuerAllowlist)
+	}
+	for _, issuer := range issuers {
+		if issuer == "" {
+			continue
+		}
+		u, err := url.Parse(issuer)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		pt.extra = append(pt.extra, u)
+	}
+	return nil
+}
+
+// allowExtra consults the widened per-issuer anchors (NENYA-470): each
+// listed issuer origin admits targets under the same secure-origin rules
+// the pin applies relative to that issuer. Nil when any anchor matches.
+func (t *originPinnedTransport) allowExtra(target *url.URL) error {
+	t.mu.Lock()
+	anchors := make([]*url.URL, len(t.extra))
+	copy(anchors, t.extra)
+	t.mu.Unlock()
+	for _, anchor := range anchors {
+		if netutil.SameOriginSecure(anchor, target) == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("origin not in the pinned or issuer-allowlisted set")
 }
 
 func (t *originPinnedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.allow(req.URL); err != nil {
-		if t.logger != nil {
-			t.logger.Warn("oauth origin policy refused request",
-				"origin", t.origin,
-				"target", netutil.SafeURL(req.URL.String()),
-				"err", err)
+	err := t.allow(req.URL)
+	if err != nil {
+		if aerr := t.allowExtra(req.URL); aerr != nil {
+			if t.logger != nil {
+				t.logger.Warn("oauth origin policy refused request",
+					"origin", t.origin,
+					"target", netutil.SafeURL(req.URL.String()),
+					"err", err)
+			}
+			// Deterministic refusal: stop the caller's retry budget at the
+			// first answer instead of burning tokenExchangeAttempts on it.
+			return nil, &util.PermanentError{Err: fmt.Errorf("origin policy: %w", err)}
 		}
-		// Deterministic refusal: stop the caller's retry budget at the
-		// first answer instead of burning tokenExchangeAttempts on it.
-		return nil, &util.PermanentError{Err: fmt.Errorf("origin policy: %w", err)}
 	}
 	return t.inner.RoundTrip(req)
 }
