@@ -592,9 +592,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// paths below) are not measured, mirroring the TTFT rules. The
 		// post-drain instant is the stream end: the terminal usage frame has
 		// arrived by now (NENYA-484).
-		if !isStreamCut(cont, transformingReader, copyErr) {
-			flushStreamTPOT(gw, decodeClock, target, opts.agentName)
-		}
+		p.flushTPOTIfCompleted(gw, cont, transformingReader, copyErr, decodeClock, target, opts.agentName)
 
 		if isStreamCut(cont, transformingReader, copyErr) && attempt+1 < maxAttempts {
 			status, newAction, newTarget := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
