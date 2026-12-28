@@ -178,7 +178,11 @@ func buildProviderClients(baseTransport *http.Transport, providers map[string]*c
 		poolFloor := provider.EffectiveMaxIdleConnsPerHost()
 		policy := providerEffectivePolicy(name, provider, network)
 		hasExplicitOverrides := provider.CABundle != "" || provider.ProxyURL != ""
-		if !hasExplicitOverrides &&
+		// NENYA-493: an http1 pin always earns a dedicated clone — the
+		// fleet transport attempts HTTP/2 and must not be mutated for one
+		// provider.
+		http1Pin := provider.HTTPVersion == config.HTTPVersionHTTP1
+		if !http1Pin && !hasExplicitOverrides &&
 			providerUsesFleetDefaults(headerTimeout, idleTimeout, h2Ping, poolFloor) &&
 			policy.caBundlePath == global.caBundlePath && policy.proxyURL == global.proxyURL {
 			continue
@@ -208,6 +212,9 @@ func buildProviderClients(baseTransport *http.Transport, providers map[string]*c
 			transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: h2Ping}
 		}
 		policy.apply(transport)
+		// NENYA-493: pin the protocol AFTER the security policy (which
+		// re-enables the h2 attempt) — an "http1" pin must win.
+		netutil.ApplyHTTPVersionPin(transport, provider.HTTPVersion)
 		clients[name] = &http.Client{Transport: transport}
 	}
 	return clients

@@ -1854,6 +1854,12 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 		if !ValidPeakRouting(p.PeakRouting) {
 			errs = append(errs, fmt.Sprintf("providers[%q].peak_routing must be %q, %q or empty, got %q", name, PeakRoutingDeprioritize, PeakRoutingOff, p.PeakRouting))
 		}
+		// NENYA-493: the transport protocol pin is a closed set — a typo
+		// would silently keep HTTP/2 (fail-open) where the operator wanted
+		// HTTP/1.1; refuse the load instead.
+		if !ValidHTTPVersion(p.HTTPVersion) {
+			errs = append(errs, fmt.Sprintf("providers[%q].http_version must be %q, %q or empty, got %q", name, HTTPVersionAuto, HTTPVersionHTTP1, p.HTTPVersion))
+		}
 		// A policy without effective windows can never trigger: that is a
 		// misconfiguration, not a default — refuse the load. The built-in
 		// window inheritance in applyBuiltInProviders has already run by
