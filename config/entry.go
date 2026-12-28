@@ -35,6 +35,34 @@ func ValidPeakRouting(v string) bool {
 	}
 }
 
+// Per-provider transport protocol values for ProviderConfig.HTTPVersion and
+// Provider.HTTPVersion (NENYA-493). The empty default keeps the fleet
+// behavior — HTTP/2 attempted.
+const (
+	// HTTPVersionAuto keeps the fleet default: HTTP/2 attempted, HTTP/1.1
+	// negotiated where h2 is unavailable. Same as the empty value.
+	HTTPVersionAuto = "auto"
+
+	// HTTPVersionHTTP1 forces HTTP/1.1 only: the transport's HTTP/2
+	// attempt is disabled and the TLS ALPN h2 bundle removed. For
+	// aggregators/edge paths whose h2 handling misbehaves (truncated
+	// streams, stalled keepalives).
+	HTTPVersionHTTP1 = "http1"
+)
+
+// ValidHTTPVersion reports whether v is an accepted http_version value
+// (NENYA-493; the empty string is the default and always valid). Load and
+// reload reject anything else, so a typo can never silently change the
+// transport protocol.
+func ValidHTTPVersion(v string) bool {
+	switch v {
+	case "", HTTPVersionAuto, HTTPVersionHTTP1:
+		return true
+	default:
+		return false
+	}
+}
+
 // validPlanGroupID reports whether s is an accepted plan_groups group id
 // (NENYA-490): [A-Za-z0-9_.-]{1,64}. Load and reload reject anything else,
 // so a malformed id can never enter the cooldown key space.

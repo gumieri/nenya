@@ -34,6 +34,21 @@ func ApplyTransportSecurity(t *http.Transport) {
 	t.ForceAttemptHTTP2 = true
 }
 
+// ApplyHTTPVersionPin pins a transport's HTTP protocol version (NENYA-493):
+// only "http1" changes anything — it disables the HTTP/2 attempt and swaps
+// in an empty TLSNextProto map (the standard-library supported way to
+// remove the h2 ALPN bundle entirely; ForceAttemptHTTP2=false alone does
+// not undo an already-configured h2 path). "" and "auto" keep the fleet
+// default (HTTP/2 attempted). Must run AFTER ApplyTransportSecurity, which
+// sets ForceAttemptHTTP2=true.
+func ApplyHTTPVersionPin(t *http.Transport, version string) {
+	if t == nil || version != "http1" {
+		return
+	}
+	t.ForceAttemptHTTP2 = false
+	t.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+}
+
 // LoadCABundle reads a PEM-encoded certificate bundle from path and returns
 // a cert pool containing the system roots plus the bundled certificates, so
 // a private CA grants trust without disabling system trust.

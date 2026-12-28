@@ -1012,6 +1012,7 @@ func ResolveProviders(cfg *Config, secrets *SecretsConfig) map[string]*Provider 
 			PeakWindows:                  pc.PeakWindows,
 			PeakRouting:                  pc.PeakRouting,
 			PlanGroups:                   pc.PlanGroups,
+			HTTPVersion:                  pc.HTTPVersion,
 			MaxConcurrentRequests:        pc.MaxConcurrentRequests,
 			ModelConcurrency:             pc.ModelConcurrency,
 			ModelAliases:                 pc.ModelAliases,

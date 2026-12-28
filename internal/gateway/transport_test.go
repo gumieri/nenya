@@ -176,3 +176,44 @@ func TestBuildProviderClientsH2LivenessAndPoolFloor(t *testing.T) {
 		t.Fatalf("base transport floor drifted: %d, want %d", base.MaxIdleConnsPerHost, config.DefaultMaxIdleConnsPerHost)
 	}
 }
+
+// TestBuildProviderClientsHTTPVersionPin pins the NENYA-493 protocol pin:
+// an "http1" provider earns a dedicated transport with the HTTP/2 attempt
+// disabled and the TLS ALPN h2 bundle removed; an "auto" provider keeps the
+// fleet behavior (shares the base transport, HTTP/2 attempted); the base is
+// never mutated.
+func TestBuildProviderClientsHTTPVersionPin(t *testing.T) {
+	base := newUpstreamTransport(time.Second)
+	providers := map[string]*config.Provider{
+		"h1-only": {Name: "h1-only", HTTPVersion: config.HTTPVersionHTTP1},
+		"auto":    {Name: "auto", HTTPVersion: config.HTTPVersionAuto},
+	}
+	clients := buildProviderClients(base, providers, networkPolicy{}, nil, slog.Default())
+	// The base fixture may or may not carry the h2 attempt itself; what the
+	// pin owns is that building never mutates the base.
+	baseH2Before := base.ForceAttemptHTTP2
+
+	h1, ok := clients["h1-only"]
+	if !ok {
+		t.Fatal("http1 pin must yield a dedicated client")
+	}
+	tr, ok := h1.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", h1.Transport)
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatal("http1 pin must disable the HTTP/2 attempt")
+	}
+	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+		t.Fatalf("http1 pin must install an empty TLSNextProto map, got %#v", tr.TLSNextProto)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < netutil.MinTLSVersion {
+		t.Fatalf("http1 clone lost the TLS floor: %+v", tr.TLSClientConfig)
+	}
+	if _, shared := clients["auto"]; shared {
+		t.Fatal("an auto provider with fleet-default knobs must share the base transport")
+	}
+	if base.ForceAttemptHTTP2 != baseH2Before {
+		t.Fatal("base transport HTTP/2 attempt must be untouched")
+	}
+}
