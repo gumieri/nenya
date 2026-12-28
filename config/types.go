@@ -1690,6 +1690,12 @@ type GovernanceConfig struct {
 	// where the request would otherwise fail, so healthy traffic pays
 	// nothing.
 	AutoRecoverMediaLimits *bool `json:"auto_recover_media_limits,omitempty"`
+	// ThinkingRoundtrip enables the thinking_blocks interop field on
+	// buffered Anthropic→OpenAI conversions (NENYA-489): signed thinking
+	// blocks ride alongside reasoning_content so a client can replay them
+	// as valid signed history. Default OFF — the read side is
+	// presence-driven and needs no knob.
+	ThinkingRoundtrip *bool `json:"thinking_roundtrip,omitempty"`
 	// TokenCalibration configures the cl100k drift-correction loop
 	// (NENYA-135): the gateway learns a per-model actual/estimated token
 	// ratio from real upstream usage payloads and applies it to
@@ -1975,6 +1981,15 @@ func (g *GovernanceConfig) AutoRetryOnContextLimitEnabled() bool {
 // where the request would otherwise fail, so healthy traffic pays nothing.
 func (g *GovernanceConfig) MediaBudgetRecoveryEnabled() bool {
 	return g.AutoRecoverMediaLimits == nil || *g.AutoRecoverMediaLimits
+}
+
+// ThinkingRoundtripEnabled reports whether buffered Anthropic→OpenAI
+// conversions emit the thinking_blocks interop field (NENYA-489). Default
+// OFF: the pre-roundtrip behavior (reasoning_content only + the
+// thinking_signature drop report) is preserved until the operator opts in.
+// The read side is presence-driven and ignores this knob.
+func (g *GovernanceConfig) ThinkingRoundtripEnabled() bool {
+	return g.ThinkingRoundtrip != nil && *g.ThinkingRoundtrip
 }
 
 // ParamCompatRule declares parameter-compatibility sanitization for model

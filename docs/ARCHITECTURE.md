@@ -1314,6 +1314,62 @@ Metrics: `nenya_concurrency_inflight{provider,model}`, `nenya_concurrency_wait_s
 
 The RPM/TPM limiter itself is a token-bucket per provider (`infra.RateLimiter`). The token estimate it checks is refreshed **after** the interceptor chain/trim (NENYA-70), so guards judge the payload actually dispatched. A request whose estimate meets or exceeds the bucket's entire TPM capacity is **admitted and drains the bucket** rather than rejected: the bucket refills to at most `maxTPM`, so rejecting such a request could never be undone by refilling and would permanently starve big-context sessions (`all upstream targets exhausted` with `attempts: 0`). The oversize bypass is TPM-only — RPM rejection still applies. Rate-limit rejections are logged with the dimension (`rpm`/`tpm`), configured limit, remaining bucket, and the request's token count. Per-provider limits resolve per dimension: explicit config value (including `0`, which disables the dimension for that provider) → the provider's built-in default → the governance global. The built-in `zai-coding-plan` entry ships with RPM/TPM disabled because the GLM Coding Plan enforces per-model concurrency and a quota instead.
 
+## Thinking Round-Trip via thinking_blocks (NENYA-489)
+
+Interoperability field for signed-thinking round-trips, following the
+LiteLLM-convention `thinking_blocks` shape the agent-router line emits
+(blocks `{type: "thinking", thinking, signature}`) and reads back
+(`nil`/string tolerated). It closes the fidelity gap NENYA-176 records:
+Anthropic `thinking` signatures are an opaque upstream-required blob with no
+native OpenAI-shape home, so a reasoning exchange relayed through the
+OpenAI shape loses the signature and the NEXT turn's history replay can no
+longer carry a valid signed thinking block (an unsigned one is a guaranteed
+Anthropic 400 — the reasoning rides as `[reasoning]` text instead).
+
+**Emit (Anthropic upstream → OpenAI client, buffered paths).** With
+`governance.thinking_roundtrip` enabled (default OFF), the buffered
+conversion emits `message.thinking_blocks` (and the streaming-shape
+`delta.thinking_blocks`) alongside the existing `reasoning_content` text:
+one entry per `thinking` block carrying a signature. With the knob on, a
+carried signature is no longer an unsendable blob — the
+`thinking_signature` drop report fires only when a signature could NOT be
+carried (knob off, or the streaming path, whose per-delta surface stays
+text-only; that recorded NENYA-176 limitation stands). Unsigned thinking
+and `redacted_thinking` behave exactly as before (text surfaced / reported).
+
+**Read (OpenAI client → Anthropic upstream, request history).**
+Presence-driven, not knob-gated: a client that sends `thinking_blocks`
+opts that conversation in; a client that never sends the field sees zero
+change. Per assistant message, `thinking_blocks` entries convert ahead of
+text/tool_use blocks (Anthropic orders reasoning first):
+
+- `type: "thinking"` with text AND signature → a real signed `thinking`
+  block (round-trip intact).
+- text WITHOUT signature → unsigned; a signed replay would be a guaranteed
+  400, so the text surfaces as a visible `[reasoning]` text block (the
+  same fallback `reasoning_content` uses).
+- signature-only entry → re-binds a same-message `reasoning_content`
+  string as the block's thinking text (the agent-router pairing rule); an
+  orphan signature with nothing to pair is dropped with a Warn (an opaque
+  blob has no representable form; this direction has no drop-report
+  channel — consistent with the forward conversion's other skips).
+- `type: "redacted_thinking"` → passes through verbatim (native shape).
+- Malformed entries, non-map items, and overflow beyond 64 entries or 1 MiB
+  total are skipped (client-controlled input is bounded defensively).
+
+**Interactions.** `X-Nenya-Dropped-Content` (NENYA-176) keeps reporting the
+residual loss: with the knob off nothing changes; with it on, carried
+signatures stop being reported and only uncarried ones do. The response
+cache: the knob joins the NENYA-154 policy scope (a flip re-keys every
+fingerprint), while `thinking_blocks` inside a client payload is covered by
+the existing canonical-payload hash (NENYA-486) with no key change. No
+converted-body reuse is introduced (NENYA-177: the conversion cache design
+remains deliberately deferred). The capability question is deliberately an
+operator contract: replaying signed blocks to a reasoning-less Anthropic
+model is an upstream-rejected request that surfaces as the client's own
+input error — model-ID heuristics are not evidence about a target executor
+(NENYA-179 precedent).
+
 ## Provider Adapter Pattern
 
 The `internal/adapter` package implements the Adapter Pattern to manage provider-specific wire format differences. See [`ADAPTERS.md`](ADAPTERS.md) for full details.

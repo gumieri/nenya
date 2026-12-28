@@ -103,7 +103,7 @@ func (a *AnthropicAdapter) ConvertOpenAIToAnthropicBody(openai map[string]interf
 // ConvertAnthropicToOpenAIBody converts an Anthropic-format response
 // (as a parsed map) to the OpenAI chat completions format.
 func (a *AnthropicAdapter) ConvertAnthropicToOpenAIBody(anthropic map[string]interface{}, stream bool) map[string]interface{} {
-	return a.convertAnthropicToOpenAI(anthropic, stream, nil)
+	return a.convertAnthropicToOpenAI(anthropic, stream, nil, false)
 }
 
 // ConvertAnthropicToOpenAIBodyReported is ConvertAnthropicToOpenAIBody with a
@@ -112,7 +112,16 @@ func (a *AnthropicAdapter) ConvertAnthropicToOpenAIBody(anthropic map[string]int
 // the report instead of being dropped silently (NENYA-176). Nil report
 // behaves exactly like the unreported variant.
 func (a *AnthropicAdapter) ConvertAnthropicToOpenAIBodyReported(anthropic map[string]interface{}, stream bool, report *DropReport) map[string]interface{} {
-	return a.convertAnthropicToOpenAI(anthropic, stream, report)
+	return a.convertAnthropicToOpenAI(anthropic, stream, report, false)
+}
+
+// ConvertAnthropicToOpenAIBodyRoundtripped is ConvertAnthropicToOpenAIBodyReported
+// with the thinking_blocks interop field enabled (NENYA-489): signed thinking
+// blocks ride alongside reasoning_content so the client can replay them as
+// valid signed history. Gated by governance.thinking_roundtrip at the call
+// site; the default conversions keep the pre-roundtrip behavior.
+func (a *AnthropicAdapter) ConvertAnthropicToOpenAIBodyRoundtripped(anthropic map[string]interface{}, stream bool, report *DropReport) map[string]interface{} {
+	return a.convertAnthropicToOpenAI(anthropic, stream, report, true)
 }
 
 // ConvertAnthropicRequestToOpenAIBody converts an Anthropic-format request body
@@ -204,7 +213,7 @@ func (a *AnthropicAdapter) MutateResponse(body []byte) ([]byte, error) {
 		return body, nil
 	}
 
-	openai := a.convertAnthropicToOpenAI(anthropic, true, nil)
+	openai := a.convertAnthropicToOpenAI(anthropic, true, nil, false)
 
 	out, err := json.Marshal(openai)
 	if err != nil {

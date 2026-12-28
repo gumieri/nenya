@@ -12,7 +12,7 @@ import (
 	"github.com/nenya/internal/util"
 )
 
-func (a *AnthropicAdapter) convertAnthropicToOpenAI(anthropic map[string]interface{}, stream bool, report *DropReport) map[string]interface{} {
+func (a *AnthropicAdapter) convertAnthropicToOpenAI(anthropic map[string]interface{}, stream bool, report *DropReport, roundtrip bool) map[string]interface{} {
 	openai := map[string]interface{}{
 		"id":      "anthropic-" + util.GenerateID(),
 		"object":  "chat.completion",
@@ -26,7 +26,7 @@ func (a *AnthropicAdapter) convertAnthropicToOpenAI(anthropic map[string]interfa
 
 	if stream {
 		delta := map[string]interface{}{}
-		a.processAnthropicContent(anthropic, delta, choice, report)
+		a.processAnthropicContent(anthropic, delta, choice, report, roundtrip)
 		a.processStopReason(anthropic, choice)
 		choice["delta"] = delta
 		openai["object"] = "chat.completion.chunk"
@@ -34,7 +34,7 @@ func (a *AnthropicAdapter) convertAnthropicToOpenAI(anthropic map[string]interfa
 		message := map[string]interface{}{
 			"role": "assistant",
 		}
-		a.processAnthropicContent(anthropic, message, choice, report)
+		a.processAnthropicContent(anthropic, message, choice, report, roundtrip)
 		a.processStopReason(anthropic, choice)
 		choice["message"] = message
 	}
@@ -48,14 +48,61 @@ func (a *AnthropicAdapter) convertAnthropicToOpenAI(anthropic map[string]interfa
 // reportThinkingBlock classifies one thinking-family block in a reverse
 // translation (NENYA-176): its reasoning text is the surfaced
 // representation, the opaque signature blob and redacted thinking are
-// recorded by kind on the report (never dropped silently).
-func reportThinkingBlock(block map[string]interface{}, report *DropReport) (string, bool) {
+// recorded by kind on the report (never dropped silently). carried marks
+// that the signature rides the thinking_blocks interop field
+// (NENYA-489) — a carried signature is no longer an unsendable blob and is
+// not reported.
+func reportThinkingBlock(block map[string]interface{}, report *DropReport, carried bool) (string, bool) {
 	reason, _ := block["thinking"].(string)
-	if sig, _ := block["signature"].(string); sig != "" {
+	if sig, _ := block["signature"].(string); sig != "" && !carried {
 		report.Add("thinking_signature")
 	}
 	return reason, reason != ""
 }
+
+// extractSignedThinkingBlocks collects the signed thinking blocks a
+// buffered reverse translation can carry on the thinking_blocks interop
+// field (NENYA-489): one entry per thinking block with a non-empty
+// signature, bounded defensively at 64 entries (the blocks mirror upstream
+// content, but the field is still client-facing output — bounded like every
+// other repeated structure). Unsigned blocks are skipped: their text is
+// already surfaced as reasoning_content and an unsigned replay would be a
+// guaranteed Anthropic 400.
+func extractSignedThinkingBlocks(blocks []interface{}) []interface{} {
+	var out []interface{}
+	for _, block := range blocks {
+		bm, ok := block.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if t, _ := bm["type"].(string); t != "thinking" {
+			continue
+		}
+		sig, _ := bm["signature"].(string)
+		if sig == "" {
+			continue
+		}
+		reason, _ := bm["thinking"].(string)
+		// Review r1: an empty-text entry carries a signature with nothing
+		// to replay — the client's next turn would 400 on it. Skip.
+		if reason == "" {
+			continue
+		}
+		if len(out) >= maxThinkingRoundtripBlocks {
+			return out
+		}
+		out = append(out, map[string]interface{}{
+			"type":      "thinking",
+			"thinking":  reason,
+			"signature": sig,
+		})
+	}
+	return out
+}
+
+// maxThinkingRoundtripBlocks bounds the thinking_blocks interop field
+// emitted on a single buffered conversion (NENYA-489).
+const maxThinkingRoundtripBlocks = 64
 
 // untypedBlockKind names a block whose type is missing, non-string, or
 // empty, so it is still reported instead of vanishing silently.
@@ -100,7 +147,7 @@ func deferredToolMarker(block map[string]interface{}) (marker, kind string) {
 // recorded on the report (nil-safe) rather than dropped silently (NENYA-176):
 // text-bearing reasoning blocks surface as reasoning_content, redacted
 // thinking and unknown block types are counted by kind.
-func (a *AnthropicAdapter) extractContentBlocks(blocks []interface{}, report *DropReport) ([]string, []interface{}, []string) {
+func (a *AnthropicAdapter) extractContentBlocks(blocks []interface{}, report *DropReport, carried bool) ([]string, []interface{}, []string) {
 	var textParts []string
 	var toolCalls []interface{}
 	var reasonParts []string
@@ -131,7 +178,7 @@ func (a *AnthropicAdapter) extractContentBlocks(blocks []interface{}, report *Dr
 				report.Add("tool_result")
 			}
 		case "thinking":
-			if reason, ok := reportThinkingBlock(bm, report); ok {
+			if reason, ok := reportThinkingBlock(bm, report, carried); ok {
 				reasonParts = append(reasonParts, reason)
 			} else if _, has := bm["signature"]; !has {
 				// Empty thinking text with no signature: nothing was
@@ -158,7 +205,7 @@ func (a *AnthropicAdapter) extractContentBlocks(blocks []interface{}, report *Dr
 	return textParts, toolCalls, reasonParts
 }
 
-func (a *AnthropicAdapter) processAnthropicContent(anthropic, delta, choice map[string]interface{}, report *DropReport) {
+func (a *AnthropicAdapter) processAnthropicContent(anthropic, delta, choice map[string]interface{}, report *DropReport, roundtrip bool) {
 	content, ok := anthropic["content"]
 	if !ok {
 		return
@@ -169,12 +216,21 @@ func (a *AnthropicAdapter) processAnthropicContent(anthropic, delta, choice map[
 		delta["content"] = c
 		choice["finish_reason"] = "stop"
 	case []interface{}:
-		textParts, toolCalls, reasonParts := a.extractContentBlocks(c, report)
+		// carried = roundtrip: with the thinking_blocks interop field
+		// enabled (NENYA-489) a signed thinking block's signature rides the
+		// emitted field instead of being an unsendable blob, so it is not
+		// reported as a drop.
+		textParts, toolCalls, reasonParts := a.extractContentBlocks(c, report, roundtrip)
 		if len(textParts) > 0 {
 			delta["content"] = strings.Join(textParts, "")
 		}
 		if len(reasonParts) > 0 {
 			delta["reasoning_content"] = strings.Join(reasonParts, "\n\n")
+		}
+		if roundtrip {
+			if tbs := extractSignedThinkingBlocks(c); len(tbs) > 0 {
+				delta["thinking_blocks"] = tbs
+			}
 		}
 		if len(toolCalls) > 0 {
 			delta["tool_calls"] = toolCalls
@@ -858,7 +914,7 @@ func (a *AnthropicAdapter) extractAssistantContent(content interface{}, report *
 				toolCalls = append(toolCalls, tc)
 			}
 		case "thinking":
-			if reason, ok := reportThinkingBlock(block, report); ok {
+			if reason, ok := reportThinkingBlock(block, report, false); ok {
 				reasonParts = append(reasonParts, reason)
 			} else if _, has := block["signature"]; !has {
 				report.Add("thinking")
