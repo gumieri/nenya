@@ -1111,28 +1111,29 @@ func (a *AnthropicAdapter) roundtripThinkingEntry(msg, em map[string]interface{}
 	typ, _ := em["type"].(string)
 	switch typ {
 	case "thinking":
-		text, _ := em["thinking"].(string)
+		raw, _ := em["thinking"].(string)
 		sig, _ := em["signature"].(string)
-		// NENYA-481 precedent: whitespace-only text is skipped, not
-		// forwarded as a guaranteed-400 shape; the [reasoning] prefix
-		// counts toward the byte bound (review r1).
-		text = strings.TrimSpace(text)
+		// Review r2: the trim decides emptiness and the [reasoning] branch
+		// only (NENYA-481 precedent). The SIGNED block ships the ORIGINAL
+		// string — the signature was computed over it, and replaying a
+		// trimmed text under that signature is an upstream
+		// signature-integrity 400 that breaks the conversation. The
+		// [reasoning] fallback carries the trimmed rendering; its byte cost
+		// includes the prefix (review r1).
+		trimmed := strings.TrimSpace(raw)
 		switch {
-		case text != "" && sig != "":
+		case trimmed != "" && sig != "":
 			return map[string]interface{}{
 				"type":      "thinking",
-				"thinking":  text,
+				"thinking":  raw,
 				"signature": sig,
-			}, len(text) + len(sig), true
-		case text != "":
-			// Unsigned thinking: cannot ride as a thinking block.
-			// Surface the text — visible and sendable — instead of a
-			// guaranteed-400 block or a silent drop.
+			}, len(raw) + len(sig), true
+		case trimmed != "":
 			const reasoningPrefix = "[reasoning] "
 			return map[string]interface{}{
 				"type": "text",
-				"text": reasoningPrefix + text,
-			}, len(reasoningPrefix) + len(text), true
+				"text": reasoningPrefix + trimmed,
+			}, len(reasoningPrefix) + len(trimmed), true
 		default:
 			if *reboundReasoning {
 				return nil, 0, false

@@ -1344,15 +1344,23 @@ change. Per assistant message, `thinking_blocks` entries convert ahead of
 text/tool_use blocks (Anthropic orders reasoning first):
 
 - `type: "thinking"` with text AND signature → a real signed `thinking`
-  block (round-trip intact).
+  block (round-trip intact). The SIGNED text ships VERBATIM: the signature
+  was computed over the original string, so the read side never trims it —
+  trimming is the emptiness decision only (whitespace-only text takes the
+  unsigned path; NENYA-481 precedent applies to plain text, which has no
+  signature to invalidate).
 - text WITHOUT signature → unsigned; a signed replay would be a guaranteed
   400, so the text surfaces as a visible `[reasoning]` text block (the
   same fallback `reasoning_content` uses).
 - signature-only entry → re-binds a same-message `reasoning_content`
   string as the block's thinking text (the agent-router pairing rule); an
-  orphan signature with nothing to pair is dropped with a Warn (an opaque
-  blob has no representable form; this direction has no drop-report
-  channel — consistent with the forward conversion's other skips).
+  orphan signature with nothing to pair — or an EMPTY signature, which
+  would re-bind into an unsigned (guaranteed-400) block that persists in
+  the client's history — is dropped with a Warn (an opaque blob has no
+  representable form; this direction has no drop-report channel —
+  consistent with the forward conversion's other skips). The conversion is
+  role-gated to assistant messages: thinking blocks on a system/user
+  message are an Anthropic-rejected shape and the field is ignored there.
 - `type: "redacted_thinking"` → passes through verbatim (native shape).
 - Malformed entries, non-map items, and overflow beyond 64 entries or 1 MiB
   total are skipped (client-controlled input is bounded defensively).
