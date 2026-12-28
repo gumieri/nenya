@@ -223,7 +223,8 @@ func TestThinkingRoundtrip_ReadRedactedPassesThrough(t *testing.T) {
 	}
 }
 
-func TestThinkingRoundtrip_ReadBounds(t *testing.T) {	a := NewAnthropicAdapter()
+func TestThinkingRoundtrip_ReadBounds(t *testing.T) {
+	a := NewAnthropicAdapter()
 	tbs := make([]interface{}, 0, 70)
 	for i := 0; i < 70; i++ {
 		tbs = append(tbs, map[string]interface{}{

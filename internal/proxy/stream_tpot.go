@@ -6,6 +6,7 @@ import (
 
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/routing"
+	"github.com/nenya/internal/stream"
 )
 
 // streamDecodeClock carries the first-effective-output instant from the TTFT
@@ -95,4 +96,14 @@ func flushStreamTPOT(gw *gateway.NenyaGateway, clock *streamDecodeClock, target 
 		gw.Logger.Debug("recorded decode time per output token",
 			"model", target.Model, "provider", target.Provider, "tpot_ms", d.Milliseconds())
 	}
+}
+
+// flushTPOTIfCompleted flushes the TPOT observation only when this attempt
+// completed WITHOUT a continuation cut (NENYA-492) — extracted so the
+// attempt loop stays under the complexity gate.
+func (p *Proxy) flushTPOTIfCompleted(gw *gateway.NenyaGateway, cont *streamContinuation, r *stream.SSETransformingReader, copyErr error, clock *streamDecodeClock, target routing.UpstreamTarget, agentName string) {
+	if isStreamCut(cont, r, copyErr) {
+		return
+	}
+	flushStreamTPOT(gw, clock, target, agentName)
 }

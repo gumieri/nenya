@@ -77,15 +77,15 @@ type ModelLatency struct {
 // the retained window skews toward slower observations and the median is
 // conservatively biased for reordering.
 type LatencyTracker struct {
-	mu        sync.RWMutex
-	latency   map[string]*ModelLatency
-	sorted    map[string][]time.Duration
-	ttft      map[string][]time.Duration
+	mu      sync.RWMutex
+	latency map[string]*ModelLatency
+	sorted  map[string][]time.Duration
+	ttft    map[string][]time.Duration
 	// tpot mirrors the ttft dimension for decode-time-per-output-token
 	// observations (NENYA-492): (stream end − first effective output) divided
 	// by the accumulated completion count, recorded once per completed
 	// streaming attempt that reported usage.
-	tpot map[string][]time.Duration
+	tpot      map[string][]time.Duration
 	lastEvict time.Time
 }
 
