@@ -2069,6 +2069,28 @@ func (p *Proxy) recordNetworkError(ctxLogger *slog.Logger, gw *gateway.NenyaGate
 	gw.AgentState.RecordFailureFreshAt(target, dispatchedAt, cooldownDuration)
 }
 
+// accountStandDownKey returns the target's account cooldown key
+// (NENYA-490): the precomputed AccountCoolKey when the builder populated
+// it, derived lazily otherwise (literal-built fixtures and any pre-490
+// construction path). The lazy path re-derives the hash; the built path is
+// allocation-free on the dispatch hot path (NENYA-177, review r1).
+func accountStandDownKey(target routing.UpstreamTarget) string {
+	if target.AccountCoolKey != "" {
+		return target.AccountCoolKey
+	}
+	return routing.AccountCoolKeyFor(target)
+}
+
+// planStandDownKey is accountStandDownKey for the plan-group axis; the
+// lazy path needs the provider table to resolve the operator-declared
+// group mapping.
+func planStandDownKey(gw *gateway.NenyaGateway, target routing.UpstreamTarget) string {
+	if target.PlanCoolKey != "" {
+		return target.PlanCoolKey
+	}
+	return routing.PlanCoolKeyFor(target, gw.Providers)
+}
+
 // breakerGate applies the shared circuit-breaker gate to a target, returning
 // the skip action when the breaker is open. A caller-funded target consults no
 // shared breaker: the shared account's health is not evidence about the
@@ -2083,12 +2105,12 @@ func breakerGate(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, target routin
 	// being spent on a target that cannot dispatch anyway. An open account
 	// key (or declared plan-group key) means a shared-quota sibling was
 	// charged; this target would 429 identically.
-	if key := routing.AccountCoolKeyFor(target); key != "" && gw.AgentState.CB.State(key) == resilience.StateOpen {
+	if key := accountStandDownKey(target); key != "" && gw.AgentState.CB.State(key) == resilience.StateOpen {
 		ctxLogger.Warn("target skipped: account cooldown open (shared-quota sibling)",
 			"provider", target.Provider, "account", target.AccountName)
 		return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "account_cooldown"})
 	}
-	if key := routing.PlanCoolKeyFor(target, gw.Providers); key != "" && gw.AgentState.CB.State(key) == resilience.StateOpen {
+	if key := planStandDownKey(gw, target); key != "" && gw.AgentState.CB.State(key) == resilience.StateOpen {
 		ctxLogger.Warn("target skipped: plan cooldown open (shared-quota sibling)",
 			"provider", target.Provider, "account", target.AccountName)
 		return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "plan_cooldown"})
@@ -2218,7 +2240,7 @@ func logRetryableError(ctxLogger *slog.Logger, errorBody []byte, gw *gateway.Nen
 	}
 }
 
-func handleAdapterRetryableError(ctxLogger *slog.Logger, target routing.UpstreamTarget, action upstreamAction, cooldownDuration time.Duration, gw *gateway.NenyaGateway) (bool, bool) {
+func handleAdapterRetryableError(ctxLogger *slog.Logger, target routing.UpstreamTarget, action upstreamAction, gw *gateway.NenyaGateway) (bool, bool) {
 	a := adapter.ForProvider(target.Provider)
 	errClass := a.NormalizeError(action.Resp.StatusCode, action.Body)
 	if (errClass == adapter.ErrorRetryable || errClass == adapter.ErrorQuotaExhausted) && action.Resp.StatusCode >= 400 && action.Resp.StatusCode < 500 {
@@ -2297,7 +2319,7 @@ func (p *Proxy) handleUpstreamError(gw *gateway.NenyaGateway,
 		return retrySignalRetry, 0, false
 	}
 
-	if retryable, isQuota := handleAdapterRetryableError(ctxLogger, target, action, cooldownDuration, gw); retryable {
+	if retryable, isQuota := handleAdapterRetryableError(ctxLogger, target, action, gw); retryable {
 		return retrySignalRetry, 0, isQuota
 	}
 

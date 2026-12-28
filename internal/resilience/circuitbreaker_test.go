@@ -737,3 +737,29 @@ func TestCircuitBreaker_MinQuotaCooldown(t *testing.T) {
 		t.Fatalf("disabled floor still applied: %v", d.Cooldown)
 	}
 }
+
+// TestCircuitBreaker_ExpiredOpenEvictsAtCapacity pins the NENYA-490 review
+// r1 carve-out: a ForceOpen-only key (account/plan cooldown — nobody ever
+// calls Allow on it) whose cooldown has EXPIRED is eviction-eligible at
+// registry capacity. Without the carve-out, dormant expired-open circuits
+// persist forever and pin capacity against the NENYA-31 bound.
+func TestCircuitBreaker_ExpiredOpenEvictsAtCapacity(t *testing.T) {
+	cb := NewCircuitBreaker(1, 1, 1, time.Minute, nil)
+	cb.SetRegistryLimits(3, time.Hour)
+
+	cb.ForceOpen("account:prov:deadbeef", 5*time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
+
+	// Fill the registry past the cap: the third getOrCreate triggers the
+	// eviction pass, which must shed the expired-open account key.
+	for i := 0; i < 3; i++ {
+		cb.Allow("agent:prov:model" + string(rune('a'+i)))
+	}
+
+	cb.mu.Lock()
+	_, alive := cb.circuits["account:prov:deadbeef"]
+	cb.mu.Unlock()
+	if alive {
+		t.Fatal("an expired ForceOpen-only circuit must be eviction-eligible at capacity (NENYA-490 review r1)")
+	}
+}

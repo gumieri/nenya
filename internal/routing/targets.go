@@ -826,6 +826,12 @@ func (a *AgentState) buildTarget(ctx context.Context, opts TargetBuildOpts, m co
 	}
 
 	applyAccountCredential(ctx, t, opts.AccountSelector, m, resolvePreferredAccount(opts.Preferred, providers, m.Provider))
+	// NENYA-490 review r1: precompute the sibling stand-down keys at build
+	// time (NENYA-177 hot-path discipline) — breakerGate consults them per
+	// target per attempt, and per-check credential hashing was two
+	// allocations on the dispatch hot path.
+	t.AccountCoolKey = AccountCoolKeyFor(*t)
+	t.PlanCoolKey = PlanCoolKeyFor(*t, providers)
 
 	return t, true
 }

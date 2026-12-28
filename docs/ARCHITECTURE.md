@@ -1411,9 +1411,12 @@ account/credential charges nothing (a provider-level fault stays
 target-level). The dispatch-fence (NENYA-483) governs target-circuit
 failure/success evidence; a plan-level charge is a NEW event on a separate
 axis keyed at the charge instant and needs no fencing. Peak-routing
-demotion (NENYA-466) is ordering-only and orthogonal: a demoted target
-that is also account-cooled is skipped by the health gate before ordering
-ever sees it, and sticky pin migration semantics are unchanged.
+demotion (NENYA-466) is ordering-only and orthogonal to account cooldown:
+the demoted position is assigned in the agent target builder
+(buildTargetList, NENYA-466) and the account skip happens later, at
+dispatch time (breakerGate's sibling stand-down) — a demoted target that is
+also account-cooled occupies its demoted slot in the build order and is
+skipped at dispatch, and sticky pin migration semantics are unchanged.
 
 **Consultation.** `breakerGate` extends with non-consuming sibling checks
 (`CB.State`, never `Allow` — sibling circuits must not spend half-open
