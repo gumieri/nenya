@@ -1178,11 +1178,11 @@ func (g *NenyaGateway) EvictIdleConnections(providerName string) {
 
 // ClientFor returns the HTTP client for dispatching requests to the named
 // provider: a dedicated per-provider client (built when the provider's
-// effective response-header timeout, idle-connection timeout, or network
-// policy differs from the fleet defaults, or it declares explicit
-// ca_bundle/proxy_url) takes precedence; ollama-format providers without a
-// dedicated client fall back to the shared OllamaClient; everything else
-// shares the fleet client. Never nil.
+// effective response-header timeout, idle-connection timeout, network
+// policy, or http_version protocol pin (NENYA-493) differs from the fleet
+// defaults, or it declares explicit ca_bundle/proxy_url) takes precedence;
+// ollama-format providers without a dedicated client fall back to the
+// shared OllamaClient; everything else shares the fleet client. Never nil.
 func (g *NenyaGateway) ClientFor(providerName string) *http.Client {
 	// Dedicated per-provider clients (timeout or network-policy overrides,
 	// NENYA-137) take precedence — including for ollama-format providers,
@@ -1211,9 +1211,9 @@ func (g *NenyaGateway) ClientFor(providerName string) *http.Client {
 // Dedicated per-provider clients always win — an explicit operator value is
 // never silently overridden by a model-class default. Dedicated clients
 // arise from ANY explicit transport override (response_header_timeout_seconds,
-// timeout_seconds, idle_conn_timeout_seconds, ca_bundle, proxy_url — see
-// buildProviderClients), so such providers keep their operator value even
-// for reasoning models. Ollama-format providers dispatch via the ollama
+// timeout_seconds, idle_conn_timeout_seconds, ca_bundle, proxy_url,
+// http_version — see buildProviderClients), so such providers keep their
+// operator value even for reasoning models. Ollama-format providers dispatch via the ollama
 // transport and are likewise outside the knob — use
 // providers.<name>.timeout_seconds there.
 func (g *NenyaGateway) ClientForTarget(target routing.UpstreamTarget) *http.Client {

@@ -152,8 +152,11 @@ func providerUsesFleetDefaults(headerTimeout, idleTimeout, h2Ping time.Duration,
 
 // buildProviderClients clones the base upstream transport for every provider
 // whose effective response-header timeout, idle-connection timeout, HTTP/2
-// liveness window, idle-connection pool floor, or network policy (NENYA-137:
-// CA bundle / egress proxy) differs from the fleet defaults, yielding one
+// liveness window, idle-connection pool floor, network policy (NENYA-137:
+// CA bundle / egress proxy), or http_version protocol pin (NENYA-493: an
+// http1-pinned provider ALWAYS clones — the fleet transport attempts h2
+// and is never mutated for one provider) differs from the fleet defaults,
+// yielding one
 // dedicated client per provider name. Providers
 // sharing all defaults reuse the base transport's connection pool via the
 // shared client. A provider whose CA bundle cannot load loses its dedicated
