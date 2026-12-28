@@ -166,6 +166,16 @@ func FetchServerMetadataForResource(ctx context.Context, client *http.Client, se
 		return nil, fmt.Errorf("protected-resource metadata for %q lists no authorization_servers: %w", serverURL, err)
 	}
 	issuers := rmeta.AuthorizationServers
+	return resolveViaIssuers(ctx, client, serverURL, issuers, err)
+}
+
+// resolveViaIssuers runs the RFC 9728 issuer phase (NENYA-470): bound the
+// listed issuers, filter to fetchable anchors (pre-network failures are
+// not attempts — review r3 [C]), widen the client's pin to them, and probe
+// each until one serves a §4.3-valid document. colocatedErr is carried
+// into every failure summary so the operator sees both axes.
+func resolveViaIssuers(ctx context.Context, client *http.Client, serverURL string, listed []string, colocatedErr error) (*ServerMetadata, error) {
+	issuers := listed
 	if len(issuers) > resourceMetadataIssuers {
 		issuers = issuers[:resourceMetadataIssuers]
 	}
@@ -184,13 +194,13 @@ func FetchServerMetadataForResource(ctx context.Context, client *http.Client, se
 		fetchable = append(fetchable, issuer)
 	}
 	if len(fetchable) == 0 {
-		return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, err)
+		return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, colocatedErr)
 	}
 	// Widen BEFORE the first cross-origin fetch: without this the pinned
 	// client refuses every issuer probe and the fallback is dead in
 	// production (review r2 [H]).
 	if aerr := AllowIssuers(client, fetchable); aerr != nil {
-		return nil, fmt.Errorf("issuer allowlist widening refused for %q: %v (colocated discovery error: %w)", serverURL, aerr, err)
+		return nil, fmt.Errorf("issuer allowlist widening refused for %q: %v (colocated discovery error: %w)", serverURL, aerr, colocatedErr)
 	}
 	var issuerErrs []string
 	attempted := 0
@@ -210,9 +220,9 @@ func FetchServerMetadataForResource(ctx context.Context, client *http.Client, se
 	}
 	if len(issuerErrs) > 0 {
 		return nil, fmt.Errorf("none of %d RFC 9728-listed authorization servers serves usable metadata for %q (colocated error: %v; per-issuer: %s)",
-			attempted, serverURL, err, strings.Join(issuerErrs, "; "))
+			attempted, serverURL, colocatedErr, strings.Join(issuerErrs, "; "))
 	}
-	return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, err)
+	return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, colocatedErr)
 }
 
 // issuerFromWellKnownURL derives the RFC 8414 §3.1 issuer identifier for a
