@@ -522,3 +522,94 @@ func TestOpenAIToAnthropicTransformer_UnnamedToolCallFlush(t *testing.T) {
 		t.Fatalf("finish events %v: want 1 deferred start + 2 stops, got %d starts/%d stops", types, starts, stops)
 	}
 }
+
+// TestOpenAIToAnthropicTransformer_EmptyArgsDeltaDefersStart pins the
+// NENYA-501 review r1 MUST FIX: an empty-string "arguments" fragment on a
+// not-yet-started call must NOT emit an orphan input_json_delta — the
+// pre-review code emitted the delta live on the bare type assertion, leaving
+// a delta for a block whose start is still deferred (invalid Anthropic
+// sequence). The empty fragment is buffered and rides the start's flush.
+func TestOpenAIToAnthropicTransformer_EmptyArgsDeltaDefersStart(t *testing.T) {
+	ctx := context.Background()
+
+	// Variant A: id + empty-string args in one chunk — start deferred, no
+	// delta emitted.
+	trA := NewOpenAIToAnthropicTransformer()
+	outA, err := trA.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"arguments":""}}]}}]}`))
+	if err != nil {
+		t.Fatalf("variant A: %v", err)
+	}
+	for _, line := range splitSSEEvents(outA) {
+		var evt map[string]interface{}
+		if err := json.Unmarshal(line, &evt); err != nil {
+			t.Fatalf("variant A bad event %q: %v", line, err)
+		}
+		if evt["type"] == "content_block_delta" {
+			t.Fatalf("variant A: orphan input_json_delta before the block start: %v", evt)
+		}
+	}
+
+	// Variant B: a FRESH transformer — id-only chunk, then an empty-string
+	// args chunk — still no orphan delta.
+	trB := NewOpenAIToAnthropicTransformer()
+	if _, err := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b"}]}}]}`)); err != nil {
+		t.Fatalf("variant B chunk 1: %v", err)
+	}
+	outB, err := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]}`))
+	if err != nil {
+		t.Fatalf("variant B chunk 2: %v", err)
+	}
+	for _, line := range splitSSEEvents(outB) {
+		var evt map[string]interface{}
+		if err := json.Unmarshal(line, &evt); err != nil {
+			t.Fatalf("variant B bad event %q: %v", line, err)
+		}
+		if evt["type"] == "content_block_delta" {
+			t.Fatalf("variant B: orphan input_json_delta before the block start: %v", evt)
+		}
+	}
+
+	// The name flushes the start; the buffered (empty) prefix is not
+	// re-emitted; a real args fragment then rides live.
+	outName, err := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"pick"}}]}}]}`))
+	if err != nil {
+		t.Fatalf("name chunk: %v", err)
+	}
+	sawStart := false
+	sawDelta := false
+	for _, line := range splitSSEEvents(outName) {
+		var evt map[string]interface{}
+		if err := json.Unmarshal(line, &evt); err != nil {
+			t.Fatalf("name chunk bad event %q: %v", line, err)
+		}
+		switch evt["type"] {
+		case "content_block_start":
+			sawStart = true
+			cb := evt["content_block"].(map[string]interface{})
+			if cb["name"] != "pick" || cb["id"] != "call_b" {
+				t.Fatalf("flushed start = %v, want name pick id call_b", cb)
+			}
+		case "content_block_delta":
+			sawDelta = true
+		}
+	}
+	if !sawStart || sawDelta {
+		t.Fatalf("name flush: want exactly the start (no buffered-prefix delta for an empty prefix), got start=%v delta=%v", sawStart, sawDelta)
+	}
+
+	outArgs, err := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":2}"}}]}}]}`))
+	if err != nil {
+		t.Fatalf("args chunk: %v", err)
+	}
+	evts := splitSSEEvents(outArgs)
+	if len(evts) == 0 {
+		t.Fatal("args chunk emitted nothing")
+	}
+	var first map[string]interface{}
+	if err := json.Unmarshal(evts[0], &first); err != nil {
+		t.Fatalf("args chunk bad event: %v", err)
+	}
+	if first["type"] != "content_block_delta" {
+		t.Fatalf("post-flush args must ride live, got %v", first["type"])
+	}
+}

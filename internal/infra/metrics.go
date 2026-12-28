@@ -1036,6 +1036,9 @@ var dropKindsAllowlist = map[string]struct{}{
 	// generic malformed-entry labels the responses/adapter converters emit.
 	"tool_call": {}, "content": {}, "content_part": {}, "tool": {},
 	"message": {}, "output_item": {},
+	// Empty-name tool declarations dropped by the reverse converter
+	// (NENYA-501) — a fixed gateway-emitted kind, never wire data.
+	"empty_name_tool_declaration": {},
 }
 
 // RecordUnsendableContent records that a format translation reported

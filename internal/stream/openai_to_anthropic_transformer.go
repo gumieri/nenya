@@ -285,12 +285,20 @@ func (t *OpenAIToAnthropicTransformer) processToolCall(tc map[string]interface{}
 	if fn, ok := tc["function"].(map[string]interface{}); ok {
 		if args, ok := fn["arguments"].(string); ok {
 			otc.args.WriteString(args)
-
-			deltaEvent := t.makeContentBlockDelta(blockIdx, map[string]interface{}{
-				"type":         "input_json_delta",
-				"partial_json": args,
-			})
-			events = append(events, deltaEvent...)
+			// While the start is deferred the accumulated prefix is
+			// buffered WITHOUT live emission — a delta may never precede
+			// its block's start (review r1: an empty-string fragment like
+			// "arguments": "" leaves the start deferred, and the pre-fix
+			// code emitted an orphan delta here). The buffered prefix rides
+			// the start's flush as one delta (captureToolIdentity /
+			// buildStreamStops).
+			if otc.started {
+				deltaEvent := t.makeContentBlockDelta(blockIdx, map[string]interface{}{
+					"type":         "input_json_delta",
+					"partial_json": args,
+				})
+				events = append(events, deltaEvent...)
+			}
 		}
 	}
 
@@ -323,7 +331,17 @@ func (t *OpenAIToAnthropicTransformer) captureToolIdentity(otc *openaiToolCall, 
 	}
 	startEvent := t.emitToolCallStart(otc)
 	otc.started = true
-	return startEvent
+	// Review r1: any prefix buffered while the start was deferred rides the
+	// flush as ONE delta — buildStreamStops will not re-emit it once
+	// started is set, so the prefix would otherwise be lost.
+	out := startEvent
+	if otc.args.Len() > 0 {
+		out = append(out, t.makeContentBlockDelta(otc.index+1, map[string]interface{}{
+			"type":         "input_json_delta",
+			"partial_json": otc.args.String(),
+		})...)
+	}
+	return out
 }
 
 // chunkHasArgs reports whether the delta carries a non-empty arguments
@@ -383,8 +401,10 @@ func (t *OpenAIToAnthropicTransformer) buildStreamStops() []byte {
 		// content_block_start before the stop — a stop for a block that
 		// never started is an invalid Anthropic sequence. Any args it
 		// buffered ride along as one final delta. An accumulator that never
-		// materialized (no id at all) emitted nothing client-visible and
-		// gets neither start nor stop.
+		// materialized (no id at all) emitted nothing client-visible while
+		// its start was deferred (args were buffered, not emitted), so it
+		// gets neither start nor stop; any args it buffered are dropped
+		// with it — there is no id to attach them to (review r1).
 		if otc.id == "" && !otc.started {
 			continue
 		}
@@ -548,4 +568,9 @@ func (t *OpenAIToAnthropicTransformer) Reset() {
 	t.cacheReadTokens = 0
 	t.cacheCreationTokens = 0
 	t.usageSeen = false
+	// Review r1 (NENYA-501, pre-existing): a stream abandoned between the
+	// finish chunk and the tail flush must not leave a stale tail behind —
+	// the next stream's [DONE]/trailing-usage path would emit the previous
+	// stream's stop reason + message_stop mid-stream.
+	t.pendingFinish = ""
 }
