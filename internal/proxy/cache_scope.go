@@ -66,6 +66,11 @@ type cachePolicyScope struct {
 	// rewrite or block served output bytes.
 	BlockedPatterns string `json:"blocked_patterns"`
 
+	// Thinking round-trip knob (NENYA-489): changes which fields buffered
+	// Anthropic→OpenAI conversions emit, so the served bytes differ — a
+	// flip re-keys every response-cache fingerprint via the policy scope.
+	ThinkingRoundtrip bool `json:"thinking_roundtrip"`
+
 	// Prefix-cache enabled state shapes which history-wide rewrites the
 	// payload undergoes; the remaining prefix-cache knobs shape the
 	// upstream prefix, not the served policy.
@@ -138,6 +143,7 @@ func resolveCachePolicyScope(agentName string, agent config.AgentConfig, sourceF
 	scope.EntropyMinToken = cfg.Bouncer.EntropyMinToken
 
 	scope.BlockedPatterns = digestStringList(cfg.Governance.BlockedExecutionPatterns)
+	scope.ThinkingRoundtrip = cfg.Governance.ThinkingRoundtripEnabled()
 	scope.PrefixCacheEnabled = cfg.PrefixCache.Enabled
 
 	scope.Injection = cfg.Governance.Injection

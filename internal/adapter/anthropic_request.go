@@ -1016,10 +1016,166 @@ func (a *AnthropicAdapter) buildContentBlocks(msg map[string]interface{}) []inte
 		}
 	}
 
+	// NENYA-489: thinking_blocks entries convert ahead of text/tool_use
+	// (Anthropic orders reasoning first). Presence-driven — no field, no
+	// change to the converted body.
+	blocks = a.prependThinkingBlocks(msg, blocks)
 	if len(blocks) == 0 {
 		blocks = []interface{}{emptyTextBlock}
 	}
 	return blocks
+}
+
+// prependThinkingBlocks converts a message's thinking_blocks interop entries
+// (NENYA-489) and orders them ahead of the already-built blocks; no field,
+// no change. ASSISTANT messages only (review r1): thinking blocks on a
+// system/user message are an Anthropic-rejected shape — buildContentBlocks
+// also serves those roles, so the roundtrip conversion is role-gated here.
+func (a *AnthropicAdapter) prependThinkingBlocks(msg map[string]interface{}, blocks []interface{}) []interface{} {
+	if role, _ := msg["role"].(string); role != "assistant" {
+		return blocks
+	}
+	tbs := a.appendThinkingBlocks(msg)
+	if len(tbs) == 0 {
+		return blocks
+	}
+	return append(tbs, blocks...)
+}
+
+// maxRoundtripThinkingBlocks bounds the thinking_blocks entries honored per
+// assistant message on the read path (NENYA-489); maxRoundtripThinkingBytes
+// bounds their combined thinking+signature payload. Client-controlled input
+// is bounded defensively like every other repeated structure.
+const (
+	maxRoundtripThinkingBlocks = 64
+	maxRoundtripThinkingBytes  = 1 << 20
+)
+
+// appendThinkingBlocks converts a message's thinking_blocks interop entries
+// (NENYA-489) into Anthropic content blocks, which the caller prepends ahead
+// of text/tool_use (Anthropic orders reasoning first). Presence-driven: a
+// client that never sends the field sees zero change. Bounds are enforced
+// defensively (client-controlled input): 64 entries / 1 MiB total payload.
+func (a *AnthropicAdapter) appendThinkingBlocks(msg map[string]interface{}) []interface{} {
+	raw, ok := msg["thinking_blocks"].([]interface{})
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+
+	var out []interface{}
+	totalBytes := 0
+	reboundReasoning := false
+	for _, entry := range raw {
+		em, ok := entry.(map[string]interface{})
+		if !ok {
+			slog.Debug("dropping non-object thinking_blocks entry")
+			continue
+		}
+		if len(out) >= maxRoundtripThinkingBlocks || totalBytes >= maxRoundtripThinkingBytes {
+			slog.Warn("dropping thinking_blocks entries beyond the round-trip bound",
+				"kept", len(out), "bound_blocks", maxRoundtripThinkingBlocks,
+				"total_bytes", totalBytes)
+			break
+		}
+		block, cost, keep := a.roundtripThinkingEntry(msg, em, &reboundReasoning)
+		if !keep {
+			continue
+		}
+		// Review r1: the bound is checked PER ENTRY against the entry's own
+		// cost, so a single over-bound entry (up to the request-body cap)
+		// cannot ship in full under the loop-top check.
+		if len(out) >= maxRoundtripThinkingBlocks || totalBytes+cost > maxRoundtripThinkingBytes {
+			slog.Warn("dropping thinking_blocks entry beyond the round-trip bound",
+				"bound", "bytes", "total_bytes", totalBytes, "entry_cost", cost)
+			continue
+		}
+		out = append(out, block)
+		totalBytes += cost
+	}
+	return out
+}
+
+// roundtripThinkingEntry converts ONE thinking_blocks entry (NENYA-489):
+// returns the Anthropic block (nil = drop), its payload byte cost, and
+// whether the entry survives. A signed, text-bearing entry becomes a REAL
+// thinking block; an unsigned one cannot ride (a signed replay is required
+// and an unsigned block is a guaranteed 400) so its text surfaces as a
+// visible [reasoning] block; a signature-only entry re-binds the message's
+// reasoning_content string as its thinking text (the agent-router pairing
+// rule) — the first signature-only entry consumes it, later ones drop
+// silently; an orphan signature (nothing to pair) is dropped with a Warn
+// (this direction has no drop-report channel — consistent with the forward
+// conversion's other skips); redacted_thinking passes through verbatim
+// (native shape).
+func (a *AnthropicAdapter) roundtripThinkingEntry(msg, em map[string]interface{}, reboundReasoning *bool) (map[string]interface{}, int, bool) {
+	typ, _ := em["type"].(string)
+	switch typ {
+	case "thinking":
+		text, _ := em["thinking"].(string)
+		sig, _ := em["signature"].(string)
+		// NENYA-481 precedent: whitespace-only text is skipped, not
+		// forwarded as a guaranteed-400 shape; the [reasoning] prefix
+		// counts toward the byte bound (review r1).
+		text = strings.TrimSpace(text)
+		switch {
+		case text != "" && sig != "":
+			return map[string]interface{}{
+				"type":      "thinking",
+				"thinking":  text,
+				"signature": sig,
+			}, len(text) + len(sig), true
+		case text != "":
+			// Unsigned thinking: cannot ride as a thinking block.
+			// Surface the text — visible and sendable — instead of a
+			// guaranteed-400 block or a silent drop.
+			const reasoningPrefix = "[reasoning] "
+			return map[string]interface{}{
+				"type": "text",
+				"text": reasoningPrefix + text,
+			}, len(reasoningPrefix) + len(text), true
+		default:
+			if *reboundReasoning {
+				return nil, 0, false
+			}
+			reason, _ := msg["reasoning_content"].(string)
+			// Review r1 MUST FIX: a malformed signature-only entry (empty
+			// signature) must never re-bind into an unsigned thinking block
+			// — that is the guaranteed-Anthropic-400 shape, and the entry
+			// persists in the client's history (every later turn would 400).
+			// A rebind requires BOTH texts; an empty signature takes the
+			// orphan drop path.
+			if sig == "" {
+				slog.Warn("dropping signature-only thinking_blocks entry (empty signature, no reasoning to pair)",
+					"reasoning_len", len(reason))
+				return nil, 0, false
+			}
+			if reason != "" {
+				*reboundReasoning = true
+				return map[string]interface{}{
+					"type":      "thinking",
+					"thinking":  reason,
+					"signature": sig,
+				}, len(reason) + len(sig), true
+			}
+			slog.Warn("dropping signature-only thinking_blocks entry (no reasoning_content to pair)",
+				"signature_len", len(sig))
+			return nil, 0, false
+		}
+	case "redacted_thinking":
+		// Native Anthropic shape: project to {type, data} — arbitrary extra
+		// client fields would ride into the upstream block (Anthropic
+		// rejects unknown block fields), and an entry without non-empty
+		// data ships an invalid block. Review r1.
+		data, _ := em["data"].(string)
+		if data == "" {
+			slog.Warn("dropping redacted_thinking entry with no data")
+			return nil, 0, false
+		}
+		return map[string]interface{}{"type": "redacted_thinking", "data": data}, len(data), true
+	default:
+		slog.Debug("dropping unknown thinking_blocks entry type", "type", typ)
+		return nil, 0, false
+	}
 }
 
 // convertToolCallToUse converts a single OpenAI tool_call object to an Anthropic

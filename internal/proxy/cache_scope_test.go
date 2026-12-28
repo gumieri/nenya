@@ -266,6 +266,9 @@ func TestCachePolicyScope_FieldSetIsPinned(t *testing.T) {
 		"agent_injection", "agent_spotlight", "agent_exfil_guard",
 		"agent_system_prompt", "agent_system_prompt_file", "agent_force_system_prompt",
 		"agent_cache_aware", "agent_cache_salt",
+		// NENYA-489: the thinking_blocks emit knob changes which fields
+		// buffered conversions produce — a flip re-keys every fingerprint.
+		"thinking_roundtrip",
 	}
 
 	serialized := resolveCachePolicyScope("chat", scopeBaseAgent(), "openai", scopeBaseConfig())

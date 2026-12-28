@@ -30,7 +30,7 @@ func TestExtractContentBlocksServerToolUseDegradesToText(t *testing.T) {
 			},
 		},
 	}
-	textParts, toolCalls, _ := a.extractContentBlocks(blocks, report)
+	textParts, toolCalls, _ := a.extractContentBlocks(blocks, report, false)
 
 	if len(textParts) != 1 {
 		t.Fatalf("textParts = %v, want one degraded marker", textParts)
@@ -59,7 +59,7 @@ func TestExtractContentBlocksToolSearchResultDegradesToText(t *testing.T) {
 			},
 		},
 	}
-	textParts, _, _ := a.extractContentBlocks(blocks, report)
+	textParts, _, _ := a.extractContentBlocks(blocks, report, false)
 
 	if len(textParts) != 1 {
 		t.Fatalf("textParts = %v, want one degraded marker", textParts)

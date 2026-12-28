@@ -2115,7 +2115,15 @@ func (p *Proxy) convertBufferedResponseForClient(gw *gateway.NenyaGateway, w htt
 	if target.Format == "anthropic" && sourceFormat != "anthropic" {
 		a := adapter.GetAnthropicAdapter()
 		report := adapter.NewDropReport()
-		responseMap = a.ConvertAnthropicToOpenAIBodyReported(responseMap, false, report)
+		// NENYA-489: with governance.thinking_roundtrip the conversion
+		// carries signed thinking blocks on the thinking_blocks interop
+		// field (the report then only records signatures that could NOT be
+		// carried); the default path keeps the pre-roundtrip behavior.
+		if gw.Config.Governance.ThinkingRoundtripEnabled() {
+			responseMap = a.ConvertAnthropicToOpenAIBodyRoundtripped(responseMap, false, report)
+		} else {
+			responseMap = a.ConvertAnthropicToOpenAIBodyReported(responseMap, false, report)
+		}
 		p.reportUnsendableContent(gw, w, r, report)
 	}
 	return responseMap
