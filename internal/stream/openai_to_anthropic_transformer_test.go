@@ -541,8 +541,8 @@ func TestOpenAIToAnthropicTransformer_EmptyArgsDeltaDefersStart(t *testing.T) {
 	}
 	for _, line := range splitSSEEvents(outA) {
 		var evt map[string]interface{}
-		if err := json.Unmarshal(line, &evt); err != nil {
-			t.Fatalf("variant A bad event %q: %v", line, err)
+		if uerr := json.Unmarshal(line, &evt); uerr != nil {
+			t.Fatalf("variant A bad event %q: %v", line, uerr)
 		}
 		if evt["type"] == "content_block_delta" {
 			t.Fatalf("variant A: orphan input_json_delta before the block start: %v", evt)
@@ -552,8 +552,8 @@ func TestOpenAIToAnthropicTransformer_EmptyArgsDeltaDefersStart(t *testing.T) {
 	// Variant B: a FRESH transformer — id-only chunk, then an empty-string
 	// args chunk — still no orphan delta.
 	trB := NewOpenAIToAnthropicTransformer()
-	if _, err := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b"}]}}]}`)); err != nil {
-		t.Fatalf("variant B chunk 1: %v", err)
+	if _, serr := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b"}]}}]}`)); serr != nil {
+		t.Fatalf("variant B chunk 1: %v", serr)
 	}
 	outB, err := trB.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]}`))
 	if err != nil {
@@ -561,8 +561,8 @@ func TestOpenAIToAnthropicTransformer_EmptyArgsDeltaDefersStart(t *testing.T) {
 	}
 	for _, line := range splitSSEEvents(outB) {
 		var evt map[string]interface{}
-		if err := json.Unmarshal(line, &evt); err != nil {
-			t.Fatalf("variant B bad event %q: %v", line, err)
+		if uerr := json.Unmarshal(line, &evt); uerr != nil {
+			t.Fatalf("variant B bad event %q: %v", line, uerr)
 		}
 		if evt["type"] == "content_block_delta" {
 			t.Fatalf("variant B: orphan input_json_delta before the block start: %v", evt)
@@ -579,8 +579,8 @@ func TestOpenAIToAnthropicTransformer_EmptyArgsDeltaDefersStart(t *testing.T) {
 	sawDelta := false
 	for _, line := range splitSSEEvents(outName) {
 		var evt map[string]interface{}
-		if err := json.Unmarshal(line, &evt); err != nil {
-			t.Fatalf("name chunk bad event %q: %v", line, err)
+		if uerr := json.Unmarshal(line, &evt); uerr != nil {
+			t.Fatalf("name chunk bad event %q: %v", line, uerr)
 		}
 		switch evt["type"] {
 		case "content_block_start":
