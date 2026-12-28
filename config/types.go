@@ -818,7 +818,7 @@ type ProviderConfig struct {
 	// HTTPVersion pins the provider's transport protocol: "" or "auto"
 	// keeps the fleet default (HTTP/2 attempted), "http1" forces HTTP/1.1
 	// only (NENYA-493) — some aggregators/edge paths misbehave on h2.
-	// Validated at load: the closed set is enforced fail-closed.
+	// Validated at load and reload: the closed set is enforced fail-closed.
 	HTTPVersion string `json:"http_version,omitempty"`
 	// PlanGroups maps account names (provider_keys entries) to a billing
 	// plan group id for NENYA-490: a shared-quota fault charged to one
@@ -1101,7 +1101,8 @@ type Provider struct {
 	// (account name → group id). Copied from ProviderConfig.PlanGroups.
 	PlanGroups map[string]string
 	// HTTPVersion is the resolved per-provider transport protocol pin
-	// (NENYA-493): "" (fleet default, HTTP/2 attempted) or "http1".
+	// (NENYA-493): "" (fleet default, HTTP/2 attempted), "auto" (same as
+	// empty) or "http1" (HTTP/1.1 only).
 	// Copied from ProviderConfig.HTTPVersion.
 	HTTPVersion string
 	// MaxConcurrentRequests caps the number of in-flight requests dispatched

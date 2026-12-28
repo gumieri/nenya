@@ -35,18 +35,36 @@ func ApplyTransportSecurity(t *http.Transport) {
 }
 
 // ApplyHTTPVersionPin pins a transport's HTTP protocol version (NENYA-493):
-// only "http1" changes anything — it disables the HTTP/2 attempt and swaps
-// in an empty TLSNextProto map (the standard-library supported way to
-// remove the h2 ALPN bundle entirely; ForceAttemptHTTP2=false alone does
-// not undo an already-configured h2 path). "" and "auto" keep the fleet
-// default (HTTP/2 attempted). Must run AFTER ApplyTransportSecurity, which
-// sets ForceAttemptHTTP2=true.
+// only "http1" changes anything — it disables the HTTP/2 attempt, removes
+// the h2 entry from the TLS ALPN offer, and swaps in an empty TLSNextProto
+// map. The ALPN strip is the load-bearing part: base.Clone() fires the
+// base's h2 auto-configure BEFORE deep-copying TLSClientConfig, so a clone
+// inherits NextProtos ["h2","http/1.1"] — an h2-capable server then
+// negotiates h2 and the HTTP/1.1-only transport breaks on every request
+// (review r1 repro). The strip allocates a FRESH slice: tls.Config.Clone
+// copies NextProtos by slice header, so an in-place filter would corrupt
+// the FLEET BASE's ALPN list through the shared backing array (review r1
+// [H] hazard). "" and "auto" keep the fleet default (HTTP/2 attempted).
+// Must run AFTER ApplyTransportSecurity, which sets ForceAttemptHTTP2=true.
 func ApplyHTTPVersionPin(t *http.Transport, version string) {
+	// version == "http1" is config.HTTPVersionHTTP1 (NENYA-493): netutil
+	// sits below the config package in the import graph, so the literal is
+	// spelled here; config's closed-set validation and the gateway pin test
+	// pin both spellings together.
 	if t == nil || version != "http1" {
 		return
 	}
 	t.ForceAttemptHTTP2 = false
 	t.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	if t.TLSClientConfig != nil {
+		kept := make([]string, 0, len(t.TLSClientConfig.NextProtos))
+		for _, proto := range t.TLSClientConfig.NextProtos {
+			if proto != "h2" {
+				kept = append(kept, proto)
+			}
+		}
+		t.TLSClientConfig.NextProtos = kept
+	}
 }
 
 // LoadCABundle reads a PEM-encoded certificate bundle from path and returns

@@ -184,6 +184,12 @@ func TestBuildProviderClientsH2LivenessAndPoolFloor(t *testing.T) {
 // never mutated.
 func TestBuildProviderClientsHTTPVersionPin(t *testing.T) {
 	base := newUpstreamTransport(time.Second)
+	// Production builds the fleet base through ApplyTransportSecurity
+	// (TLS floor + the HTTP/2 attempt) — the pin must hold on THAT base:
+	// Clone() fires the h2 auto-configure only on a configured transport,
+	// and that configure is what mutates the base's NextProtos before the
+	// deep copy (review r1 repro).
+	netutil.ApplyTransportSecurity(base)
 	providers := map[string]*config.Provider{
 		"h1-only": {Name: "h1-only", HTTPVersion: config.HTTPVersionHTTP1},
 		"auto":    {Name: "auto", HTTPVersion: config.HTTPVersionAuto},
@@ -207,6 +213,18 @@ func TestBuildProviderClientsHTTPVersionPin(t *testing.T) {
 	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("http1 pin must install an empty TLSNextProto map, got %#v", tr.TLSNextProto)
 	}
+	// The ALPN offer must not advertise h2: base.Clone() fires the base's
+	// h2 auto-configure BEFORE deep-copying TLSClientConfig, so an unfixed
+	// pin inherits NextProtos ["h2","http/1.1"] — an h2-capable server then
+	// negotiates h2 and the HTTP/1.1-only transport breaks on every
+	// request (review r1 repro). Strip, with a FRESH slice: tls.Config.
+	// Clone copies NextProtos by slice header, so an in-place filter would
+	// corrupt the base's ALPN list.
+	for _, proto := range tr.TLSClientConfig.NextProtos {
+		if proto == "h2" {
+			t.Fatalf("http1 clone must not offer h2 over ALPN, got %v", tr.TLSClientConfig.NextProtos)
+		}
+	}
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < netutil.MinTLSVersion {
 		t.Fatalf("http1 clone lost the TLS floor: %+v", tr.TLSClientConfig)
 	}
@@ -215,5 +233,17 @@ func TestBuildProviderClientsHTTPVersionPin(t *testing.T) {
 	}
 	if base.ForceAttemptHTTP2 != baseH2Before {
 		t.Fatal("base transport HTTP/2 attempt must be untouched")
+	}
+	// The ALPN strip must allocate a fresh slice: an in-place filter over
+	// the clone's NextProtos writes through the shared backing array and
+	// corrupts the fleet base's offer (review r1 [H] hazard).
+	baseHasH2 := false
+	for _, proto := range base.TLSClientConfig.NextProtos {
+		if proto == "h2" {
+			baseHasH2 = true
+		}
+	}
+	if baseH2Before && !baseHasH2 {
+		t.Fatalf("base ALPN offer corrupted by the clone's pin: %v", base.TLSClientConfig.NextProtos)
 	}
 }
