@@ -1,14 +1,20 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nenya/internal/gateway"
+	"github.com/nenya/internal/routing"
+	"github.com/nenya/internal/stream"
 	"github.com/nenya/internal/testutil"
 )
 
@@ -112,5 +118,130 @@ func TestStreamWithoutUsageRecordsNoTPOT(t *testing.T) {
 	ml, ok := gw.LatencyTracker.Get("test-model", "test-provider")
 	if ok && ml.TPOTSampleSize != 0 {
 		t.Fatalf("usage-less stream must record no TPOT, got %d samples", ml.TPOTSampleSize)
+	}
+}
+
+// tpotFlushReader builds a transforming reader over an SSE payload for the
+// flush-gate pins (modeled on the keepalive fixtures).
+func tpotFlushReader(t *testing.T, p *Proxy, payload string) *stream.SSETransformingReader {
+	t.Helper()
+	gw := p.Gateway()
+	tr, _, _ := p.setupTransformingReader(gw, transformReaderOpts{
+		target:    routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"},
+		agentName: "test-agent",
+		action:    upstreamAction{Resp: &http.Response{Body: io.NopCloser(strings.NewReader(payload))}},
+		ctx:       context.Background(),
+	})
+	return tr
+}
+
+// tpotTPOTSamples returns the TPOT sample count recorded for the pin's
+// (model, provider) pair.
+func tpotTPOTSamples(t *testing.T, gw *gateway.NenyaGateway) int {
+	t.Helper()
+	ml, ok := gw.LatencyTracker.Get("test-model", "test-provider")
+	if !ok {
+		return 0
+	}
+	return ml.TPOTSampleSize
+}
+
+// TestTPOTFlush_CleanCompletionRecords is the positive control for the
+// flush-gate pins: marked clock + observed usage + clean end records
+// exactly one sample.
+func TestTPOTFlush_CleanCompletionRecords(t *testing.T) {
+	p, _ := newTestProxy(t)
+	gw := p.Gateway()
+	tr := tpotFlushReader(t, p, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"+
+		"data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"completion_tokens\":4}}\n\n"+
+		"data: [DONE]\n\n")
+	clock := newStreamDecodeClock()
+	clock.mark()
+	clock.observe(4)
+
+	p.flushTPOTIfCompleted(gw, nil, tr, nil, clock,
+		routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"}, "test-agent")
+	if got := tpotTPOTSamples(t, gw); got != 1 {
+		t.Fatalf("clean completion must record exactly one TPOT sample, got %d", got)
+	}
+}
+
+// TestTPOTFlush_CutContinuationRecordsNothing pins review r2's [M1] gate: a
+// stream cut mid-generation (content seen, no finish_reason, no [DONE], a
+// continuation pending) never flushes, even though its clock was marked —
+// the continuation attempt gets a FRESH clock that never marks, so the
+// split stream records nothing.
+//
+// Fixture note: over an in-memory payload, draining the content-only stream
+// also injects the gateway_error terminal (a live cut has no EOF yet), so
+// suppression here fires through the terminal gate as well — the predicate
+// assertion pins that this shape IS classified as a cut regardless, and the
+// live mid-generation path is covered by the same gate before any EOF.
+func TestTPOTFlush_CutContinuationRecordsNothing(t *testing.T) {
+	p, _ := newTestProxy(t)
+	gw := p.Gateway()
+	tr := tpotFlushReader(t, p, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+	sc := bufio.NewScanner(tr)
+	for sc.Scan() {
+	}
+	if !isStreamCut(&streamContinuation{}, tr, nil) {
+		t.Fatal("fixture broken: drained content-without-[DONE] must classify as a stream cut")
+	}
+	clock := newStreamDecodeClock()
+	clock.mark()
+	clock.observe(4)
+
+	p.flushTPOTIfCompleted(gw, &streamContinuation{}, tr, nil, clock,
+		routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"}, "test-agent")
+	if got := tpotTPOTSamples(t, gw); got != 0 {
+		t.Fatalf("a cut attempt must record no TPOT, got %d samples", got)
+	}
+}
+
+// TestTPOTFlush_AbortedStreamRecordsNothing pins the copyErr gate: a
+// transport error / client disconnect aborts the attempt — no measurement,
+// even with a marked clock and observed usage.
+func TestTPOTFlush_AbortedStreamRecordsNothing(t *testing.T) {
+	p, _ := newTestProxy(t)
+	gw := p.Gateway()
+	tr := tpotFlushReader(t, p, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"+
+		"data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"completion_tokens\":4}}\n\n")
+	clock := newStreamDecodeClock()
+	clock.mark()
+	clock.observe(4)
+
+	p.flushTPOTIfCompleted(gw, nil, tr, io.ErrUnexpectedEOF, clock,
+		routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"}, "test-agent")
+	if got := tpotTPOTSamples(t, gw); got != 0 {
+		t.Fatalf("an aborted stream must record no TPOT, got %d samples", got)
+	}
+}
+
+// TestTPOTFlush_TruncatedCleanEOFRecordsNothing pins review r2's residual
+// hole: a continuation-DISABLED request whose upstream saw content and
+// usage but ended on a clean EOF with no finish_reason/[DONE] — the reader
+// injects the gateway_error terminal, and the flush must treat it as an
+// incomplete attempt (usage usually rides the terminal frame, so this is
+// narrow, but the gate must not depend on that).
+func TestTPOTFlush_TruncatedCleanEOFRecordsNothing(t *testing.T) {
+	p, _ := newTestProxy(t)
+	gw := p.Gateway()
+	tr := tpotFlushReader(t, p, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"+
+		"data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"completion_tokens\":4}}\n\n")
+	// Drain so the reader processes the clean EOF and injects the terminal.
+	sc := bufio.NewScanner(tr)
+	for sc.Scan() {
+	}
+	if !tr.InjectedError() {
+		t.Fatal("fixture broken: clean EOF without [DONE] must inject the gateway_error terminal")
+	}
+	clock := newStreamDecodeClock()
+	clock.mark()
+	clock.observe(4)
+
+	p.flushTPOTIfCompleted(gw, nil, tr, nil, clock,
+		routing.UpstreamTarget{Model: "test-model", Provider: "test-provider"}, "test-agent")
+	if got := tpotTPOTSamples(t, gw); got != 0 {
+		t.Fatalf("a truncated clean-EOF stream must record no TPOT, got %d samples", got)
 	}
 }

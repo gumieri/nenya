@@ -10,10 +10,12 @@ import (
 )
 
 // streamDecodeClock carries the first-effective-output instant from the TTFT
-// hook to the TPOT flush at stream end (NENYA-492). One per logical request
-// (like the slow-call signal): a continuation re-dispatch does not re-arm it,
-// so the decode window stays the FIRST attempt's — and a continuation attempt
-// (zero dispatch instant) never marks at all, mirroring the TTFT rules.
+// hook to the TPOT flush at stream end (NENYA-492). One PER STREAMING ATTEMPT
+// (allocated in the attempt loop, review r1): the clock marks at the first
+// effective output and is taken once at a clean stream end; a continuation
+// attempt (zero dispatch instant) never marks, so a cut-then-continued stream
+// records nothing and decode time never spans a re-dispatch gap or
+// attributes to the wrong target.
 type streamDecodeClock struct {
 	mu      sync.Mutex
 	started bool
@@ -99,12 +101,15 @@ func flushStreamTPOT(gw *gateway.NenyaGateway, clock *streamDecodeClock, target 
 }
 
 // flushTPOTIfCompleted flushes the TPOT observation only when this attempt
-// completed cleanly — no continuation cut AND no transport error
-// (copyErr == nil; a client-disconnect or upstream-error abort does not
-// measure, review r1) — extracted so the attempt loop stays under the
-// complexity gate.
+// completed cleanly — no continuation cut, no transport error (copyErr ==
+// nil; a client-disconnect or upstream-error abort does not measure, review
+// r1), and no error-terminal truncation: a stream that saw content but ended
+// on the reader's injected gateway_error (clean EOF mid-generation with no
+// finish_reason/[DONE], NENYA-484) is NOT a completed attempt either
+// (review r2) — extracted so the attempt loop stays under the complexity
+// gate.
 func (p *Proxy) flushTPOTIfCompleted(gw *gateway.NenyaGateway, cont *streamContinuation, r *stream.SSETransformingReader, copyErr error, clock *streamDecodeClock, target routing.UpstreamTarget, agentName string) {
-	if copyErr != nil || isStreamCut(cont, r, copyErr) {
+	if copyErr != nil || r.EndedOnErrorTerminal() || r.InjectedError() || isStreamCut(cont, r, copyErr) {
 		return
 	}
 	flushStreamTPOT(gw, clock, target, agentName)
