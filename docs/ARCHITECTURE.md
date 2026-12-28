@@ -1330,7 +1330,7 @@ Anthropic 400 — the reasoning rides as `[reasoning]` text instead).
 `governance.thinking_roundtrip` enabled (default OFF), the buffered
 conversion emits `message.thinking_blocks` (and the streaming-shape
 `delta.thinking_blocks`) alongside the existing `reasoning_content` text:
-one entry per `thinking` block carrying a signature. With the knob on, a
+one entry per `thinking` block carrying a signature and non-empty text. With the knob on, a
 carried signature is no longer an unsendable blob — the
 `thinking_signature` drop report fires only when a signature could NOT be
 carried (knob off, or the streaming path, whose per-delta surface stays
@@ -1361,7 +1361,9 @@ text/tool_use blocks (Anthropic orders reasoning first):
   consistent with the forward conversion's other skips). The conversion is
   role-gated to assistant messages: thinking blocks on a system/user
   message are an Anthropic-rejected shape and the field is ignored there.
-- `type: "redacted_thinking"` → passes through verbatim (native shape).
+- `redacted_thinking` entry → projects to `{type, data}` (non-empty data
+  required; extras dropped) — the native shape minus anything a client
+  added that Anthropic would reject.
 - Malformed entries, non-map items, and overflow beyond 64 entries or 1 MiB
   total are skipped (client-controlled input is bounded defensively).
 

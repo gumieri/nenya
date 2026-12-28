@@ -1105,7 +1105,8 @@ func (a *AnthropicAdapter) appendThinkingBlocks(msg map[string]interface{}) []in
 // rule) — the first signature-only entry consumes it, later ones drop
 // silently; an orphan signature (nothing to pair) is dropped with a Warn
 // (this direction has no drop-report channel — consistent with the forward
-// conversion's other skips); redacted_thinking passes through verbatim
+// conversion's other skips); redacted_thinking projects to {type, data}
+// (non-empty data required)
 // (native shape).
 func (a *AnthropicAdapter) roundtripThinkingEntry(msg, em map[string]interface{}, reboundReasoning *bool) (map[string]interface{}, int, bool) {
 	typ, _ := em["type"].(string)
