@@ -310,3 +310,46 @@ func TestConvertOpenAIToAnthropicReadsNewerCapSpelling(t *testing.T) {
 		t.Fatalf("max_tokens = %#v, want the client's 2048 (not the 8192 default)", out["max_tokens"])
 	}
 }
+
+// TestConvertAnthropicToOpenAIDropsEmptyNameToolDeclarations pins NENYA-501:
+// an empty-name tool DECLARATION through the Anthropic-client → OpenAI-upstream
+// tools walker is omitted AND reported on the DropReport (X-Nenya-Dropped-Content)
+// instead of forwarding {"name": ""} — an omission that can never 400 upstream.
+func TestConvertAnthropicToOpenAIDropsEmptyNameToolDeclarations(t *testing.T) {
+	a := NewAnthropicAdapter()
+	anthropic := map[string]interface{}{
+		"model": "claude-test",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+		},
+		"tools": []interface{}{
+			map[string]interface{}{"type": "function", "name": "", "description": "broken", "input_schema": map[string]interface{}{"type": "object"}},
+			map[string]interface{}{"type": "function", "name": "get_weather", "description": "ok", "input_schema": map[string]interface{}{"type": "object"}},
+		},
+	}
+
+	report := NewDropReport()
+	out := a.ConvertAnthropicRequestToOpenAIBodyReported(anthropic, report)
+
+	tools, ok := out["tools"].([]interface{})
+	if !ok {
+		t.Fatalf("missing tools in converted body: %v", out["tools"])
+	}
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 tool (empty-name declaration dropped), got %d: %v", len(tools), tools)
+	}
+	tool := tools[0].(map[string]interface{})
+	fn := tool["function"].(map[string]interface{})
+	if fn["name"] != "get_weather" {
+		t.Fatalf("surviving tool = %v, want get_weather", fn["name"])
+	}
+	reported := false
+	for _, k := range report.Kinds() {
+		if k == "empty_name_tool_declaration" {
+			reported = true
+		}
+	}
+	if !reported {
+		t.Fatalf("kinds = %v, want empty_name_tool_declaration reported", report.Kinds())
+	}
+}

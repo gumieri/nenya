@@ -278,3 +278,40 @@ func TestBuildContentBlocksSkipsEmptyText(t *testing.T) {
 		}
 	})
 }
+
+// TestAnthropicAdapter_MutateRequest_DropsEmptyNameToolDeclarations pins
+// NENYA-501 (the residual class behind NENYA-499): an empty-name tool
+// DECLARATION is a guaranteed upstream 400 on every wire — the forward
+// converter omits it (with a Warn) instead of forwarding {"name": ""}.
+func TestAnthropicAdapter_MutateRequest_DropsEmptyNameToolDeclarations(t *testing.T) {
+	a := NewAnthropicAdapter()
+	body := []byte(`{
+		"model": "claude-sonnet-5",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [
+			{"type": "function", "function": {"name": "", "description": "broken", "parameters": {"type": "object"}}},
+			{"type": "function", "function": {"name": "get_weather", "description": "ok", "parameters": {"type": "object"}}}
+		]
+	}`)
+	out, err := a.MutateRequest(body, "claude-sonnet-5", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var m map[string]interface{}
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("failed to parse output: %v", err)
+	}
+
+	tools, ok := m["tools"].([]interface{})
+	if !ok {
+		t.Fatalf("missing tools in converted body: %v", m["tools"])
+	}
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 tool (empty-name declaration dropped), got %d: %v", len(tools), tools)
+	}
+	tool := tools[0].(map[string]interface{})
+	if tool["name"] != "get_weather" {
+		t.Fatalf("surviving tool = %v, want get_weather", tool["name"])
+	}
+}
