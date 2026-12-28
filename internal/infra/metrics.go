@@ -1530,6 +1530,19 @@ func (m *Metrics) RecordCooldown(agent, provider, model string) {
 	e.value.Add(1)
 }
 
+// RecordAccountCooldown counts a plan/account-level cooldown charge
+// (NENYA-490): axis is "account" (the resolved credential's identity hash)
+// or "plan" (the operator-declared billing plan group). Nil-safe.
+func (m *Metrics) RecordAccountCooldown(provider, axis string) {
+	if m == nil {
+		return
+	}
+	e := getOrCreateEntry(&m.cooldowns, map[string]string{
+		"provider": provider, "axis": axis, "kind": "account_level",
+	})
+	e.value.Add(1)
+}
+
 func (m *Metrics) RecordExhausted(agent string) {
 	if m == nil {
 		return

@@ -1836,6 +1836,22 @@ func validateKeyLimits(cfg *Config, secrets *SecretsConfig) []string {
 		if p.PeakRouting != "" && len(p.PeakWindows) == 0 {
 			errs = append(errs, fmt.Sprintf("providers[%q].peak_routing %q requires peak_windows (none declared and none inherited)", name, p.PeakRouting))
 		}
+		// NENYA-490: plan_groups maps account names to billing plan group
+		// ids for the account-level cooldown axis. Fail closed on shapes
+		// that would silently never match (empty account or group) or that
+		// would pollute the cooldown key space (group ids outside the
+		// bounded grammar), or that could grow without bound.
+		if len(p.PlanGroups) > 64 {
+			errs = append(errs, fmt.Sprintf("providers[%q].plan_groups has %d entries, at most 64 are allowed", name, len(p.PlanGroups)))
+		}
+		for account, group := range p.PlanGroups {
+			if account == "" {
+				errs = append(errs, fmt.Sprintf("providers[%q].plan_groups has an empty account name", name))
+			}
+			if !validPlanGroupID(group) {
+				errs = append(errs, fmt.Sprintf("providers[%q].plan_groups[%q]: group id must match [A-Za-z0-9_.-]{1,64}, got %q", name, account, group))
+			}
+		}
 	}
 	return errs
 }

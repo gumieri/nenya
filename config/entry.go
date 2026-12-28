@@ -35,6 +35,23 @@ func ValidPeakRouting(v string) bool {
 	}
 }
 
+// validPlanGroupID reports whether s is an accepted plan_groups group id
+// (NENYA-490): [A-Za-z0-9_.-]{1,64}. Load and reload reject anything else,
+// so a malformed id can never enter the cooldown key space.
+func validPlanGroupID(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '.', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // PeakWindow declares one peak pricing interval in UTC (see
 // docs/COST_MODEL.md). Start/End are "HH:MM" 24-hour times; the interval is
 // half-open [Start, End) and Start > End wraps midnight. WeekdaysOnly

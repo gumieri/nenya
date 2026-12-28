@@ -96,6 +96,16 @@ func handleRetryableError429(logger *slog.Logger, errorBody []byte, action upstr
 		// down. Called without gateway locks held.
 		gw.EvictIdleConnections(target.Provider)
 		gw.AgentState.ActivateCooldown(target, effectiveCooldown)
+		// NENYA-490: a shared-quota 429 is the ACCOUNT's problem (the
+		// NENYA-42 account-scoped class) — sibling targets serving the same
+		// credential (and, when the operator mapped a plan group, the other
+		// credentials of that plan) would 429 identically. Stand the
+		// account/plan keys down across requests with the same cooldown.
+		// The BYOK stand-down above already returned; non-quota 429s keep
+		// today's target-level behavior.
+		if isQuota {
+			chargeAccountCooldown(gw, target, effectiveCooldown, logger)
+		}
 		// NENYA-398: fold the upstream-declared window (already merged
 		// into effectiveCooldown by derive429Cooldown) into the model
 		// lock — monotonic extend; the classifier's backoff ladder stays
@@ -111,8 +121,36 @@ func handleRetryableError429(logger *slog.Logger, errorBody []byte, action upstr
 	return 0, false
 }
 
-// parseQuotaExhaustion extracts quota cooldown duration from error responses.
-// It checks for ZAI-specific error codes (1308, 1310) with Unix millisecond
+// chargeAccountCooldown stands a target's ACCOUNT — and, when the operator
+// mapped one, its billing plan group — down for the cooldown duration on a
+// shared-quota fault (NENYA-490). Keys live in the SAME circuit registry as
+// target circuits, so recovery rides the same ladder; the BYOK stand-down
+// happened in the caller (NENYA-195), and a target without a resolved
+// account/credential charges nothing (a provider-level fault stays
+// target-level).
+func chargeAccountCooldown(gw *gateway.NenyaGateway, target routing.UpstreamTarget, cooldown time.Duration, logger *slog.Logger) {
+	if target.AccountName == "" || target.Credential == "" {
+		return
+	}
+	accountKey := routing.AccountCoolKeyFor(target)
+	if accountKey == "" {
+		return
+	}
+	gw.AgentState.CB.ForceOpen(accountKey, cooldown)
+	gw.Metrics.RecordAccountCooldown(target.Provider, "account")
+	planKey := routing.PlanCoolKeyFor(target, gw.Providers)
+	planCooled := false
+	if planKey != "" {
+		gw.AgentState.CB.ForceOpen(planKey, cooldown)
+		gw.Metrics.RecordAccountCooldown(target.Provider, "plan")
+		planCooled = true
+	}
+	logger.Warn("account-level cooldown charged (shared-quota fault)",
+		"provider", target.Provider, "account", target.AccountName,
+		"plan_cooled", planCooled, "cooldown_s", cooldown.Seconds())
+}
+
+// parseQuotaExhaustion extracts quota cooldown duration from error responses.// It checks for ZAI-specific error codes (1308, 1310) with Unix millisecond
 // timestamps in the message, and falls back to generic quota pattern matching.
 // Returns 0 if no quota information is found.
 func parseQuotaExhaustion(body []byte, logger *slog.Logger) time.Duration {
