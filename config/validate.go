@@ -1795,15 +1795,16 @@ func validateProviderRateLimits(cfg *Config) []string {
 }
 
 // warnUnmappedPlanGroups logs a load-time WARN for providers.<name>.
-// plan_groups entries whose name matches no providers.<name>.accounts[].id
-// (NENYA-490 review r2 — the namespace target.AccountName actually
-// resolves from): such an entry can never engage its plan grouping, which
-// silently degrades the member to account-level cooling — usually a typo.
-// Providers with no accounts[] entries resolve no AccountName at all (the
-// legacy provider-key path returns an empty account id, which the charge
-// guard rejects), so ANY plan_groups entry there is dead — warned the same
-// way. A warning, not a validation error — the account may be provisioned
-// after boot, and a cosmetic misgrouping must not become a load refusal.
+// plan_groups entries whose name matches no resolvable account
+// (NENYA-490 review r2/r3): the resolvable namespace is
+// providers.<name>.accounts[].id PLUS the implicit "default"
+// pseudo-account that a provider-level key fabricates when the provider
+// declares no accounts[] (ToProviderAccounts builds the
+// {ID: "default", Credential: p.APIKey} pool, so
+// plan_groups: {"default": …} DOES engage). Anything else — usually a
+// typo — silently degrades to account-level cooling. A warning, not a
+// validation error — the account may be provisioned after boot, and a
+// cosmetic misgrouping must not become a load refusal.
 func warnUnmappedPlanGroups(logger *slog.Logger, cfg *Config, secrets *SecretsConfig) {
 	if logger == nil || cfg == nil {
 		return
@@ -1812,15 +1813,23 @@ func warnUnmappedPlanGroups(logger *slog.Logger, cfg *Config, secrets *SecretsCo
 		if len(p.PlanGroups) == 0 {
 			continue
 		}
-		known := make(map[string]bool, len(p.Accounts))
+		known := make(map[string]bool, len(p.Accounts)+1)
 		for _, acct := range p.Accounts {
 			if acct.ID != "" {
 				known[acct.ID] = true
 			}
 		}
+		// The implicit "default" pseudo-account exists when the provider
+		// has a provider-level key and declares no accounts[] entries
+		// (review r3: ToProviderAccounts fabricates the pool entry).
+		if len(p.Accounts) == 0 && secrets != nil {
+			if _, ok := secrets.ProviderKeys[name]; ok {
+				known["default"] = true
+			}
+		}
 		for account := range p.PlanGroups {
 			if !known[account] {
-				logger.Warn("plan_groups account name matches no providers.<name>.accounts[].id (plan grouping will not engage for it)",
+				logger.Warn("plan_groups account name matches no resolvable account (plan grouping will not engage for it)",
 					"provider", name, "account", account)
 			}
 		}
