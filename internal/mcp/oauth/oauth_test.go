@@ -365,7 +365,11 @@ func TestFetchServerMetadataCandidates(t *testing.T) {
 	var hits []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		base := "http://" + r.Host
-		metadata = []byte(fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, base, base+"/a", base+"/t"))
+		// RFC 8414 §3.1: the issuer mirrors the well-known URL minus the
+		// suffix — for the path-inserted form that INCLUDES the path
+		// (probeCandidates validates the match, review r3).
+		issuer := issuerFromWellKnownURL(base + r.URL.Path)
+		metadata = []byte(fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, issuer, base+"/a", base+"/t"))
 		hits = append(hits, r.URL.Path)
 		switch r.URL.Path {
 		case "/.well-known/oauth-authorization-server/mcp/v1":

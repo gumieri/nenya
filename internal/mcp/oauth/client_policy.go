@@ -63,17 +63,24 @@ func NewPolicyClient(serverURL string, base *http.Client, logger *slog.Logger) (
 		inner = base.Transport
 	}
 	out := *base
-	out.Transport = &originPinnedTransport{inner: inner, allow: allow, logger: logger, origin: serverURL}
+	pt := &originPinnedTransport{inner: inner, allow: allow, logger: logger, origin: serverURL}
+	out.Transport = pt
 	basePolicy := netutil.OriginRedirectPolicy(serverURL)
 	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := basePolicy(req, via); err != nil {
-			// Deterministic refusal — the redirect leg is the primary
-			// 307/308 credential-walk threat, and net/http would otherwise
-			// re-classify the error as retryable; stop the caller's retry
-			// budget here too (review round 2).
-			return &util.PermanentError{Err: fmt.Errorf("origin policy: %w", err)}
+		berr := basePolicy(req, via)
+		if berr == nil {
+			return nil
 		}
-		return nil
+		// NENYA-470 review r3: the widened anchors govern redirects in
+		// LOCKSTEP with the transport — a redirect that stays within a
+		// listed issuer's origin and scheme is legal (issuer-side
+		// canonicalization hops happen); anything outside every anchor
+		// keeps the base refusal, which is deterministic and stops the
+		// caller's retry budget.
+		if rerr := pt.redirectAllows(req, via); rerr == nil {
+			return nil
+		}
+		return &util.PermanentError{Err: fmt.Errorf("origin policy: %w", berr)}
 	}
 	return &out, nil
 }
@@ -108,9 +115,14 @@ const maxIssuerAllowlist = 8
 // whose origin matches one of the listed issuers, each under the same
 // secure-origin rules the pin applies relative to that issuer
 // (netutil.SameOriginSecure). Unparseable, host-less, or non-http(s)
-// entries are skipped (the discovery loop counts real attempts). A client
-// that is not policy-pinned is REJECTED — widening is only meaningful on
-// the pinned transport; everything else fails closed.
+// entries are skipped. Anchors are DEDUPLICATED by scheme://host — also
+// against the pinned origin — so repeated fallback discoveries are
+// IDEMPOTENT: the session refresh path widens the same gateway-lifetime
+// client every token cycle, and append-only widening bricked
+// refresh-discovery once the budget filled with duplicates (review r3
+// [H]). The budget counts DISTINCT anchors. A client that is not
+// policy-pinned is REJECTED — widening is only meaningful on the pinned
+// transport; everything else fails closed.
 func AllowIssuers(c *http.Client, issuers []string) error {
 	if c == nil || c.Transport == nil {
 		return fmt.Errorf("issuer widening requires a policy-pinned client")
@@ -121,8 +133,12 @@ func AllowIssuers(c *http.Client, issuers []string) error {
 	}
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	if len(pt.extra)+len(issuers) > maxIssuerAllowlist {
-		return fmt.Errorf("issuer allowlist budget exhausted (%d held + %d requested > %d)", len(pt.extra), len(issuers), maxIssuerAllowlist)
+	held := make(map[string]bool, len(pt.extra)+1)
+	for _, a := range pt.extra {
+		held[a.Scheme+"://"+a.Host] = true
+	}
+	if key := originKey(pt.origin); key != "" {
+		held[key] = true // the pinned origin is never a distinct anchor
 	}
 	for _, issuer := range issuers {
 		if issuer == "" {
@@ -132,9 +148,43 @@ func AllowIssuers(c *http.Client, issuers []string) error {
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			continue
 		}
+		key := u.Scheme + "://" + u.Host
+		if held[key] {
+			continue
+		}
+		if len(pt.extra)+1 > maxIssuerAllowlist {
+			return fmt.Errorf("issuer allowlist budget exhausted (%d distinct anchors held, refusing %q)", len(pt.extra), netutil.SafeURL(issuer))
+		}
+		held[key] = true
 		pt.extra = append(pt.extra, u)
 	}
 	return nil
+}
+
+// originKey derives the scheme://host comparison key for a server URL.
+func originKey(serverURL string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// redirectAllows consults the widened anchors' redirect policies in
+// lockstep with the transport's allowlist (review r3): a redirect that
+// stays within any listed anchor's origin and scheme is legal. Nil when
+// one admits it.
+func (t *originPinnedTransport) redirectAllows(req *http.Request, via []*http.Request) error {
+	t.mu.Lock()
+	anchors := make([]*url.URL, len(t.extra))
+	copy(anchors, t.extra)
+	t.mu.Unlock()
+	for _, anchor := range anchors {
+		if netutil.OriginRedirectPolicy(anchor.String())(req, via) == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("redirect target outside the pinned or issuer-allowlisted set")
 }
 
 // allowExtra consults the widened per-issuer anchors (NENYA-470): each
