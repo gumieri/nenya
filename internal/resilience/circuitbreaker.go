@@ -229,9 +229,10 @@ func (cb *CircuitBreaker) RegistryStats() (size int, evictions uint64) {
 // review r1): an Open circuit past its cooldown is semantically dormant
 // (State already reports HalfOpen read-only) and ForceOpen-only keys
 // (account/plan cooldowns) never receive an Allow probe, so without the
-// carve-out they would persist forever and pin registry capacity.
-// Expired modelLocks are pruned in the same pass. Must be called with cb.mu
-// held.
+// carve-out they would persist forever and pin registry capacity. The
+// carve-out preserves the key's model locks (a live NENYA-398 extension
+// can outlive the cooldown — review r2). Expired modelLocks are pruned
+// in the same pass. Must be called with cb.mu held.
 func (cb *CircuitBreaker) evictForCapacity(now time.Time) {
 	if len(cb.circuits) < cb.maxCircuits {
 		return
@@ -247,7 +248,13 @@ func (cb *CircuitBreaker) evictForCapacity(now time.Time) {
 			delete(cb.circuits, key)
 			cb.evictions++
 			cb.backoff.Reset(key)
-			delete(cb.modelLocks, key)
+			// The key's model lock is deliberately left alone: it may be
+			// LIVE (a monotonic NENYA-398 extension can outlive the
+			// circuit's shorter cooldown — expired-open plus a live lock
+			// is routine for target keys), and pruneExpiredLocksLocked
+			// prunes the expired ones in this same pass. Deleting here
+			// would silently lift an active model bench at capacity
+			// (review r2).
 			continue
 		}
 		if c.state != StateClosed || c.halfOpenInflight != 0 {

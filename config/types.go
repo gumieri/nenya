@@ -820,12 +820,15 @@ type ProviderConfig struct {
 	// only (NENYA-493) — some aggregators/edge paths misbehave on h2.
 	// Validated at load and reload: the closed set is enforced fail-closed.
 	HTTPVersion string `json:"http_version,omitempty"`
-	// PlanGroups maps account names (provider_keys entries) to a billing
-	// plan group id for NENYA-490: a shared-quota fault charged to one
-	// member cools every member of the group. Account names not present
-	// here cool at account granularity only (identity = credential hash).
-	// Group ids are validated at load: [A-Za-z0-9_.-]{1,64}, at most 64
-	// entries.
+	// PlanGroups maps account ids (providers.<name>.accounts[].id — the
+	// namespace target.AccountName resolves from; the legacy
+	// provider-key path yields an empty account id, which the charge guard
+	// rejects, so plan grouping never engages without declared accounts)
+	// to a billing plan group id for NENYA-490: a shared-quota fault
+	// charged to one member cools every member of the group. Account ids
+	// not present here cool at account granularity only (identity =
+	// credential hash). Group ids are validated at load: [A-Za-z0-9_.-]{1,64},
+	// at most 64 entries.
 	PlanGroups map[string]string `json:"plan_groups,omitempty"`
 	// TimeoutSeconds is the total request deadline for this provider.
 	TimeoutSeconds int `json:"timeout_seconds"`
