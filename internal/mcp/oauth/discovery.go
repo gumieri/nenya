@@ -26,10 +26,11 @@ const (
 // form, then the OIDC discovery fallback (several authorization
 // servers serve only openid-configuration). The MCP server URL is the
 // PROTECTED RESOURCE — its scheme and host are the authorization-server
-// issuer candidates. NOTE: the RFC 9728 protected-resource discovery
-// (401 + WWW-Authenticate → /.well-known/oauth-protected-resource) is
-// NOT implemented — the colocated-authorization-server case only
-// (b5288a01 part 2 tracks it).
+// issuer candidates. NENYA-470: the NON-colocated case is covered by
+// FetchServerMetadataForResource — on colocated-discovery failure it
+// consults the RFC 9728 protected-resource metadata (the challenge-
+// header resource_metadata URI pointer is not parsed; the §5 well-known
+// paths are derivable and cover the same document).
 func WellKnownURLs(serverURL string) ([]string, error) {
 	u, err := url.Parse(serverURL)
 	if err != nil {
@@ -111,6 +112,53 @@ func FetchServerMetadata(ctx context.Context, client *http.Client, serverURL str
 		lastErr = perr
 	}
 	return nil, fmt.Errorf("authorization-server discovery failed for %q: %w", serverURL, lastErr)
+}
+
+// resourceMetadataIssuers bounds the RFC 9728 authorization_servers
+// entries consulted per discovery (NENYA-470): a hostile metadata
+// document must not turn one discovery into an unbounded fetch campaign.
+const resourceMetadataIssuers = 4
+
+// FetchServerMetadataForResource resolves the authorization-server
+// metadata for an MCP server (NENYA-470): the colocated-authorization-
+// server assumption first (RFC 8414 against the server's own scheme+host),
+// and on failure the RFC 9728 §5 protected-resource metadata — its
+// authorization_servers list names the issuer(s) that can issue tokens
+// for the resource when the AS is NOT colocated; each listed issuer
+// (bounded) gets an RFC 8414 fetch, and the first parseable document wins.
+// Failure names BOTH axes so the operator sees the whole picture. A nil
+// client is rejected — the caller owns its timeouts.
+func FetchServerMetadataForResource(ctx context.Context, client *http.Client, serverURL string) (*ServerMetadata, error) {
+	if client == nil {
+		return nil, fmt.Errorf("discovery requires an HTTP client with explicit timeouts")
+	}
+	m, err := FetchServerMetadata(ctx, client, serverURL)
+	if err == nil {
+		return m, nil
+	}
+	rmeta, rerr := FetchResourceMetadata(ctx, client, serverURL)
+	if rerr != nil {
+		return nil, fmt.Errorf("authorization-server discovery failed for %q (RFC 9728 protected-resource metadata also unusable: %v): %w", serverURL, rerr, err)
+	}
+	if len(rmeta.AuthorizationServers) == 0 {
+		return nil, fmt.Errorf("protected-resource metadata for %q lists no authorization_servers: %w", serverURL, err)
+	}
+	issuers := rmeta.AuthorizationServers
+	if len(issuers) > resourceMetadataIssuers {
+		issuers = issuers[:resourceMetadataIssuers]
+	}
+	for _, issuer := range issuers {
+		if issuer == "" {
+			continue
+		}
+		if _, perr := url.Parse(issuer); perr != nil {
+			continue
+		}
+		if am, aerr := FetchServerMetadata(ctx, client, issuer); aerr == nil {
+			return am, nil
+		}
+	}
+	return nil, fmt.Errorf("none of %d RFC 9728-listed authorization servers serves metadata for %q: %w", len(issuers), serverURL, err)
 }
 
 // probeCandidates runs one pass over the well-known candidates.
