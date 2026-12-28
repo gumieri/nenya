@@ -132,13 +132,13 @@ func chargeAccountCooldown(gw *gateway.NenyaGateway, target routing.UpstreamTarg
 	if target.AccountName == "" || target.Credential == "" {
 		return
 	}
-	accountKey := routing.AccountCoolKeyFor(target)
+	accountKey := accountStandDownKey(target)
 	if accountKey == "" {
 		return
 	}
 	gw.AgentState.CB.ForceOpen(accountKey, cooldown)
 	gw.Metrics.RecordAccountCooldown(target.Provider, "account")
-	planKey := routing.PlanCoolKeyFor(target, gw.Providers)
+	planKey := planStandDownKey(gw, target)
 	planCooled := false
 	if planKey != "" {
 		gw.AgentState.CB.ForceOpen(planKey, cooldown)
@@ -150,7 +150,8 @@ func chargeAccountCooldown(gw *gateway.NenyaGateway, target routing.UpstreamTarg
 		"plan_cooled", planCooled, "cooldown_s", cooldown.Seconds())
 }
 
-// parseQuotaExhaustion extracts quota cooldown duration from error responses.// It checks for ZAI-specific error codes (1308, 1310) with Unix millisecond
+// parseQuotaExhaustion extracts quota cooldown duration from error responses.
+// It checks for ZAI-specific error codes (1308, 1310) with Unix millisecond
 // timestamps in the message, and falls back to generic quota pattern matching.
 // Returns 0 if no quota information is found.
 func parseQuotaExhaustion(body []byte, logger *slog.Logger) time.Duration {

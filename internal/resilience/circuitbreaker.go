@@ -223,20 +223,33 @@ func (cb *CircuitBreaker) RegistryStats() (size int, evictions uint64) {
 
 // evictForCapacity makes room for one more circuit when the registry is at
 // cap. Eviction order: Closed circuits idle beyond the TTL first (oldest
-// use first), then the least-recently-used Closed circuits. Open/HalfOpen
-// circuits are never evicted — losing an active breaker would hide an
-// in-progress investigation. Expired modelLocks are pruned in the same
-// pass. Must be called with cb.mu held.
+// use first), then the least-recently-used Closed circuits. Active
+// Open/HalfOpen circuits are never evicted — losing an active breaker
+// would hide an in-progress investigation — with ONE carve-out (NENYA-490
+// review r1): an Open circuit past its cooldown is semantically dormant
+// (State already reports HalfOpen read-only) and ForceOpen-only keys
+// (account/plan cooldowns) never receive an Allow probe, so without the
+// carve-out they would persist forever and pin registry capacity.
+// Expired modelLocks are pruned in the same pass. Must be called with cb.mu
+// held.
 func (cb *CircuitBreaker) evictForCapacity(now time.Time) {
 	if len(cb.circuits) < cb.maxCircuits {
 		return
 	}
 	cb.pruneExpiredLocksLocked(now)
 
-	// Pass 1: idle Closed circuits (unused past the TTL).
+	// Pass 1: idle Closed circuits (unused past the TTL), plus Open
+	// circuits whose cooldown has expired (NENYA-490 review r1 carve-out).
 	var oldestClosedKey string
 	var oldestUse time.Time
 	for key, c := range cb.circuits {
+		if c.state == StateOpen && now.After(c.expiry) && c.halfOpenInflight == 0 {
+			delete(cb.circuits, key)
+			cb.evictions++
+			cb.backoff.Reset(key)
+			delete(cb.modelLocks, key)
+			continue
+		}
 		if c.state != StateClosed || c.halfOpenInflight != 0 {
 			continue
 		}

@@ -67,6 +67,12 @@ func ValidateConfigurationWithPing(ctx context.Context, cfg *Config, secrets *Se
 
 	errors := collectValidationErrors(ctx, cfg, providers, pingProviders, logger)
 	errors = append(errors, validateKeyLimits(cfg, secrets)...)
+	// NENYA-490 review r1: a plan_groups account name that matches no
+	// provider_keys entry silently degrades to account-level cooling (the
+	// operator's grouping intent fails open) — usually a typo. WARN, do
+	// not refuse: the entry may be provisioned after boot, and a cosmetic
+	// misgrouping must not turn into a load refusal.
+	warnUnmappedPlanGroups(logger, cfg, secrets)
 	// Issue d2e00e40: exchanged-credential config is validated here so that
 	// -validate and the SIGHUP reload reject an unsafe exchange document.
 	errors = append(errors, validateProviderKeyExchange(secrets)...)
@@ -1786,6 +1792,26 @@ func validateProviderRateLimits(cfg *Config) []string {
 		errs = append(errs, fmt.Sprintf("governance.max_concurrent_requests must be non-negative, got %d", cfg.Governance.MaxConcurrentRequests))
 	}
 	return errs
+}
+
+// warnUnmappedPlanGroups logs a load-time WARN for providers.<name>.
+// plan_groups entries whose account name matches no provider_keys entry
+// (NENYA-490 review r1): the member can never resolve, so its plan grouping
+// silently never engages. A warning, not a validation error — the entry may
+// be provisioned after boot, and a cosmetic misgrouping must not become a
+// load refusal.
+func warnUnmappedPlanGroups(logger *slog.Logger, cfg *Config, secrets *SecretsConfig) {
+	if logger == nil || secrets == nil || len(secrets.ProviderKeys) == 0 {
+		return
+	}
+	for name, p := range cfg.Providers {
+		for account := range p.PlanGroups {
+			if _, ok := secrets.ProviderKeys[account]; !ok {
+				logger.Warn("plan_groups account name matches no provider_keys entry (plan grouping will not engage for it)",
+					"provider", name, "account", account)
+			}
+		}
+	}
 }
 
 // validateProviderModelAliases checks the per-provider model alias maps:

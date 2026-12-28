@@ -44,6 +44,16 @@ type UpstreamTarget struct {
 	// serve it, so charging it would let a caller's failures cool down (or a
 	// caller's successes close) a circuit that has nothing to do with them.
 	BYOK bool
+	// AccountCoolKey is the precomputed NENYA-490 sibling stand-down key
+	// ("account:<provider>:<hash16>", AccountCoolKeyFor at target build
+	// time — NENYA-177 hot-path discipline: breakerGate consults it per
+	// target per attempt). Empty when the target carries no credential;
+	// consumers derive lazily when empty (pre-490 literal-built targets).
+	AccountCoolKey string
+	// PlanCoolKey is the precomputed plan-group stand-down key
+	// ("plan:<provider>:<group>", PlanCoolKeyFor at build time). Empty when
+	// the account is not a member of an operator-declared plan group.
+	PlanCoolKey string
 }
 
 // LogValue implements slog.LogValuer to redact the Credential field when

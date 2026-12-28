@@ -815,6 +815,11 @@ type ProviderConfig struct {
 	// peak_windows — a policy without effective windows (declared or
 	// inherited from the built-in) is rejected at load and reload.
 	PeakRouting string `json:"peak_routing,omitempty"`
+	// HTTPVersion pins the provider's transport protocol: "" or "auto"
+	// keeps the fleet default (HTTP/2 attempted), "http1" forces HTTP/1.1
+	// only (NENYA-493) — some aggregators/edge paths misbehave on h2.
+	// Validated at load: the closed set is enforced fail-closed.
+	HTTPVersion string `json:"http_version,omitempty"`
 	// PlanGroups maps account names (provider_keys entries) to a billing
 	// plan group id for NENYA-490: a shared-quota fault charged to one
 	// member cools every member of the group. Account names not present
@@ -1094,8 +1099,13 @@ type Provider struct {
 	PeakRouting string
 	// PlanGroups is the resolved plan-group mapping for NENYA-490
 	// (account name → group id). Copied from ProviderConfig.PlanGroups.
-	PlanGroups map[string]string // MaxConcurrentRequests caps in-flight requests dispatched to this
-	// provider (0 = unlimited). See ProviderConfig.MaxConcurrentRequests.
+	PlanGroups map[string]string
+	// HTTPVersion is the resolved per-provider transport protocol pin
+	// (NENYA-493): "" (fleet default, HTTP/2 attempted) or "http1".
+	// Copied from ProviderConfig.HTTPVersion.
+	HTTPVersion string
+	// MaxConcurrentRequests caps the number of in-flight requests dispatched
+	// to this provider (0 = unlimited). See ProviderConfig.MaxConcurrentRequests.
 	MaxConcurrentRequests int
 	// ModelConcurrency overrides MaxConcurrentRequests per model ID.
 	ModelConcurrency map[string]int

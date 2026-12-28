@@ -171,6 +171,7 @@ type Metrics struct {
 	rlRejected         sync.Map
 	peakRouting        sync.Map
 	cooldowns          sync.Map
+	accountCooldowns   sync.Map
 	exhausted          sync.Map
 	streamBlocked      sync.Map
 	streamStalled      sync.Map
@@ -1538,14 +1539,18 @@ func (m *Metrics) RecordCooldown(agent, provider, model string) {
 }
 
 // RecordAccountCooldown counts a plan/account-level cooldown charge
-// (NENYA-490): axis is "account" (the resolved credential's identity hash)
-// or "plan" (the operator-declared billing plan group). Nil-safe.
+// (NENYA-490) in the DEDICATED nenya_account_cooldowns_total family
+// (review r1: the shared cooldowns map would export an agent-labeled
+// series with a permanently empty agent label, and the documented family
+// name would not exist — alerts wired to the docs would silently fire
+// nothing). axis is "account" (the resolved credential's identity hash) or
+// "plan" (the operator-declared billing plan group). Nil-safe.
 func (m *Metrics) RecordAccountCooldown(provider, axis string) {
 	if m == nil {
 		return
 	}
-	e := getOrCreateEntry(&m.cooldowns, map[string]string{
-		"provider": provider, "axis": axis, "kind": "account_level",
+	e := getOrCreateEntry(&m.accountCooldowns, map[string]string{
+		"provider": provider, "axis": axis,
 	})
 	e.value.Add(1)
 }
@@ -2708,6 +2713,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Total upstream concurrency-limit rejections observed despite admission control.", &m.concurrencyLimited)
 	m.writeCounterMap(w, "nenya_agent_cooldowns_total",
 		"Total agent model cooldowns activated.", &m.cooldowns)
+	m.writeCounterMap(w, "nenya_account_cooldowns_total",
+		"Total plan/account-level cooldown charges (NENYA-490): a shared-quota fault stands the whole account — and, when mapped, its plan group — down across requests.", &m.accountCooldowns)
 	m.writeCounterMap(w, "nenya_agent_targets_exhausted_total",
 		"Total times all agent targets were exhausted.", &m.exhausted)
 	m.writeCounterMap(w, "nenya_stream_blocked_total",
