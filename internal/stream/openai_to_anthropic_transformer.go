@@ -15,6 +15,12 @@ type openaiToolCall struct {
 	id    string
 	name  string
 	args  strings.Builder
+	// started records whether this call's content_block_start has been
+	// emitted (NENYA-501). The start carries the tool_use identity (id +
+	// name), so it is DEFERRED until the name is known: an id-only delta
+	// followed by a name in a later delta must not ship "name": "" to the
+	// Anthropic client.
+	started bool
 }
 
 // OpenAIToAnthropicTransformer converts OpenAI-format SSE chunks into Anthropic
@@ -272,21 +278,9 @@ func (t *OpenAIToAnthropicTransformer) processToolCall(tc map[string]interface{}
 	blockIdx := index + 1
 	var events []byte
 
-	if id, ok := tc["id"].(string); ok && id != "" && otc.id == "" {
-		otc.id = id
-
-		if fn, ok := tc["function"].(map[string]interface{}); ok {
-			if fnName, _ := fn["name"].(string); fnName != "" {
-				otc.name = fnName
-			}
-		}
-
-		startEvent := t.makeContentBlockStart(blockIdx, "tool_use", map[string]interface{}{
-			"id":   otc.id,
-			"name": otc.name,
-		})
-		events = append(events, startEvent...)
-	}
+	// Identity capture + the deferred content_block_start (NENYA-501),
+	// extracted so the per-delta path stays under the complexity gate.
+	events = append(events, t.captureToolIdentity(otc, tc)...)
 
 	if fn, ok := tc["function"].(map[string]interface{}); ok {
 		if args, ok := fn["arguments"].(string); ok {
@@ -301,6 +295,58 @@ func (t *OpenAIToAnthropicTransformer) processToolCall(tc map[string]interface{}
 	}
 
 	return events
+}
+
+// captureToolIdentity merges this delta's tool-call identity fragments into
+// the accumulator and emits the call's content_block_start when it becomes
+// shippable (NENYA-501). The id merges only from the first id-bearing delta;
+// the name merges from ANY delta (the != "" guard keeps an empty-string name
+// from clobbering a captured one). The start carries the tool_use identity,
+// so it is emitted once the id and the name are BOTH known; an args fragment
+// in the same chunk flushes the start first — deltas may never precede their
+// block's start — which bounds the deferral by the next same-block event. A
+// name-less flush ships the best-known state.
+func (t *OpenAIToAnthropicTransformer) captureToolIdentity(otc *openaiToolCall, tc map[string]interface{}) []byte {
+	if id, ok := tc["id"].(string); ok && id != "" && otc.id == "" {
+		otc.id = id
+	}
+	if fn, ok := tc["function"].(map[string]interface{}); ok {
+		if fnName, _ := fn["name"].(string); fnName != "" {
+			otc.name = fnName
+		}
+	}
+	if otc.started || otc.id == "" {
+		return nil
+	}
+	if otc.name == "" && !chunkHasArgs(tc) {
+		return nil
+	}
+	startEvent := t.emitToolCallStart(otc)
+	otc.started = true
+	return startEvent
+}
+
+// chunkHasArgs reports whether the delta carries a non-empty arguments
+// fragment for the call — the flush trigger that keeps the content_block_start
+// deferral bounded (NENYA-501).
+func chunkHasArgs(tc map[string]interface{}) bool {
+	fn, ok := tc["function"].(map[string]interface{})
+	if !ok {
+		return false
+	}
+	args, _ := fn["arguments"].(string)
+	return args != ""
+}
+
+// emitToolCallStart marshals this call's (possibly deferred)
+// content_block_start and marks it started. Callers own the emission order:
+// the start must precede any input_json_delta and the block's stop
+// (NENYA-501).
+func (t *OpenAIToAnthropicTransformer) emitToolCallStart(otc *openaiToolCall) []byte {
+	return t.makeContentBlockStart(otc.index+1, "tool_use", map[string]interface{}{
+		"id":   otc.id,
+		"name": otc.name,
+	})
 }
 
 // FinishTail flushes the held message_delta/message_stop tail, or nil when
@@ -331,6 +377,29 @@ func (t *OpenAIToAnthropicTransformer) buildStreamStops() []byte {
 	}
 
 	for i := range t.toolCalls {
+		otc := t.toolCalls[i]
+		// NENYA-501: an id-bearing call whose start is still deferred (its
+		// name never arrived and no args flushed it) must emit its
+		// content_block_start before the stop — a stop for a block that
+		// never started is an invalid Anthropic sequence. Any args it
+		// buffered ride along as one final delta. An accumulator that never
+		// materialized (no id at all) emitted nothing client-visible and
+		// gets neither start nor stop.
+		if otc.id == "" && !otc.started {
+			continue
+		}
+		if !otc.started {
+			startEvent := t.emitToolCallStart(otc)
+			events = append(events, startEvent...)
+			otc.started = true
+			if otc.args.Len() > 0 {
+				deltaEvent := t.makeContentBlockDelta(i+1, map[string]interface{}{
+					"type":         "input_json_delta",
+					"partial_json": otc.args.String(),
+				})
+				events = append(events, deltaEvent...)
+			}
+		}
 		stopEvent := t.makeContentBlockStop(i + 1)
 		events = append(events, stopEvent...)
 	}

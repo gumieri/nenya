@@ -1065,6 +1065,17 @@ func handleToolCallWithName(tc map[string]interface{}, idx int, tcID string, fnA
 }
 
 func mergePendingToolCall(tc map[string]interface{}, idx int, tcID string, fnArgsStr string, pending *pendingToolCall, mutated *bool) {
+	// Review residual (NENYA-498 r1 F7, decided in NENYA-501): the
+	// pending.args + fnArgsStr concatenation below creates a short-lived
+	// transient of pending.args (≤ DefaultToolArgsMaxBytes = 1 MiB) plus
+	// the name-bearing fragment (≤ the same per-entry bound) — ≲ ~2 MiB at
+	// the merge instant. This is deliberately DOCUMENTED, not further
+	// bounded: every fragment was already admitted under the NENYA-498
+	// bounds individually, so the merge assembles a legitimate call —
+	// truncating it would change tool-call semantics and poisoning it here
+	// would drop calls assembled entirely from in-bounds fragments. The
+	// transient is a single string allocation, freed once the merged chunk
+	// is marshaled downstream.
 	if (tcID == "" || util.IsSyntheticToolCallID(tcID)) && pending.id != "" {
 		tc["id"] = pending.id
 	}

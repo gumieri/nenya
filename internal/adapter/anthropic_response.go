@@ -937,7 +937,16 @@ func (a *AnthropicAdapter) reverseConvertTools(tools []interface{}, report *Drop
 			continue
 		}
 
+		// NENYA-501: an empty-name declaration is a guaranteed upstream 400
+		// on every wire — omit it and report the kind (NENYA-176 surfaces
+		// it via X-Nenya-Dropped-Content) instead of forwarding
+		// {"name": ""}. Names outside the provider grammar remain
+		// upstream-rejected by design: converters do not grammar-validate.
 		name, _ := tool["name"].(string)
+		if name == "" {
+			report.Add("empty_name_tool_declaration")
+			continue
+		}
 		desc, _ := tool["description"].(string)
 
 		result = append(result, map[string]interface{}{

@@ -391,3 +391,134 @@ func TestOpenAIToAnthropicTransformer_UsageEstimateFallback(t *testing.T) {
 		t.Errorf("input_tokens = %v, want 0 when the stream carried no usage", usage["input_tokens"])
 	}
 }
+
+// TestOpenAIToAnthropicTransformer_LaterDeltaToolNameMerged pins NENYA-501:
+// a function.name arriving in a LATER delta than the id-bearing chunk must
+// merge into the accumulator and ride content_block_start. The pre-fix
+// transformer captured the name only inside the first id-bearing delta, so
+// the Anthropic client received a tool_use block with "name": "".
+func TestOpenAIToAnthropicTransformer_LaterDeltaToolNameMerged(t *testing.T) {
+	tr := NewOpenAIToAnthropicTransformer()
+	ctx := context.Background()
+
+	chunk := func(inner string) []byte {
+		return []byte(`{"choices":[{"delta":{"tool_calls":[` + inner + `]},"finish_reason":null}]}`)
+	}
+	events := func(t *testing.T, data []byte) []map[string]interface{} {
+		t.Helper()
+		var out []map[string]interface{}
+		for _, line := range splitSSEEvents(data) {
+			var evt map[string]interface{}
+			if err := json.Unmarshal(line, &evt); err != nil {
+				t.Fatalf("bad event %q: %v", line, err)
+			}
+			out = append(out, evt)
+		}
+		return out
+	}
+	startsOf := func(evts []map[string]interface{}) []map[string]interface{} {
+		var s []map[string]interface{}
+		for _, e := range evts {
+			if e["type"] == "content_block_start" {
+				s = append(s, e)
+			}
+		}
+		return s
+	}
+
+	// 1. id-only delta: the start must be DEFERRED — no name is known yet,
+	// and content_block_start carries the tool_use identity.
+	out1, err := tr.TransformSSEChunk(ctx, chunk(`{"index":0,"id":"call_1"}`))
+	if err != nil {
+		t.Fatalf("chunk 1: %v", err)
+	}
+	if got := startsOf(events(t, out1)); len(got) != 0 {
+		t.Fatalf("id-only delta must defer content_block_start, got %v", got)
+	}
+
+	// 2. the name arrives in a later delta: start ships WITH the name.
+	out2, err := tr.TransformSSEChunk(ctx, chunk(`{"index":0,"function":{"name":"get_weather"}}`))
+	if err != nil {
+		t.Fatalf("chunk 2: %v", err)
+	}
+	starts := startsOf(events(t, out2))
+	if len(starts) != 1 {
+		t.Fatalf("expected exactly 1 content_block_start, got %d: %v", len(starts), starts)
+	}
+	cb := starts[0]["content_block"].(map[string]interface{})
+	if cb["name"] != "get_weather" || cb["id"] != "call_1" {
+		t.Fatalf("content_block = %v, want name get_weather + id call_1", cb)
+	}
+
+	// 3. args deltas ride as input_json_delta after the start.
+	out3, err := tr.TransformSSEChunk(ctx, chunk(`{"index":0,"function":{"arguments":"{\"city\":\"SF\"}"}}`))
+	if err != nil {
+		t.Fatalf("chunk 3: %v", err)
+	}
+	evts3 := events(t, out3)
+	if len(evts3) == 0 || evts3[0]["type"] != "content_block_delta" {
+		t.Fatalf("expected input_json_delta after the start, got %v", evts3)
+	}
+
+	// 4. finish closes the stream with a stop for the started block.
+	out4, err := tr.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`))
+	if err != nil {
+		t.Fatalf("chunk 4: %v", err)
+	}
+	evts4 := events(t, out4)
+	if len(evts4) == 0 || evts4[len(evts4)-1]["type"] != "content_block_stop" {
+		t.Fatalf("expected trailing content_block_stop, got %v", evts4)
+	}
+}
+
+// TestOpenAIToAnthropicTransformer_UnnamedToolCallFlush pins NENYA-501's
+// flush triggers: an args delta on a still-unnamed call flushes the start
+// first (deltas may never precede their block's start); an id-bearing call
+// whose name never arrives gets its start flushed before the stop at finish;
+// an index that never materialized (no id) emits neither start nor stop.
+func TestOpenAIToAnthropicTransformer_UnnamedToolCallFlush(t *testing.T) {
+	tr := NewOpenAIToAnthropicTransformer()
+	ctx := context.Background()
+	// index 0: id, then args before any name (start flushes at the args
+	// delta with the name known so far); index 1: id-only (start+stop flush
+	// at finish); index 2: an empty delta (never materializes).
+	feed := []string{
+		`{"index":0,"id":"call_a"}`,
+		`{"index":0,"function":{"arguments":"{\"x\":1}"}}`,
+		`{"index":1,"id":"call_b"}`,
+		`{"index":2}`,
+	}
+	for _, inner := range feed {
+		data := []byte(`{"choices":[{"delta":{"tool_calls":[` + inner + `]}}]}`)
+		if _, err := tr.TransformSSEChunk(ctx, data); err != nil {
+			t.Fatalf("chunk %s: %v", inner, err)
+		}
+	}
+	out, err := tr.TransformSSEChunk(ctx, []byte(`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`))
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+
+	var types []string
+	for _, line := range splitSSEEvents(out) {
+		var evt map[string]interface{}
+		if err := json.Unmarshal(line, &evt); err != nil {
+			t.Fatalf("bad event %q: %v", line, err)
+		}
+		types = append(types, evt["type"].(string))
+	}
+	starts, stops := 0, 0
+	for _, ty := range types {
+		switch ty {
+		case "content_block_start":
+			starts++
+		case "content_block_stop":
+			stops++
+		}
+	}
+	// Block 1 (index 0) started at its args delta; finish flushes block 2's
+	// (index 1) start before its stop; index 2 never emits anything.
+	if starts != 1 || stops != 2 {
+		t.Fatalf("finish events %v: want 1 deferred start + 2 stops, got %d starts/%d stops", types, starts, stops)
+	}
+}

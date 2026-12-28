@@ -1122,7 +1122,20 @@ func (a *AnthropicAdapter) convertTools(tools []interface{}, cacheTools bool, tt
 			continue
 		}
 
+		// NENYA-501 (the residual class behind NENYA-499): an empty-name
+		// declaration is a guaranteed upstream 400 on every wire — omit it
+		// (with a Warn, the forward direction has no DropReport) instead of
+		// forwarding {"name": ""}. Names outside the provider grammar are
+		// deliberately NOT validated here: converters do not
+		// grammar-validate; an unknown name stays an upstream-rejected
+		// request by design (documented boundary).
 		name, _ := fn["name"].(string)
+		if name == "" {
+			slog.Warn("dropping empty-name tool declaration",
+				"converter", "openai_to_anthropic_request",
+			)
+			continue
+		}
 		desc, _ := fn["description"].(string)
 
 		anthTool := map[string]interface{}{
