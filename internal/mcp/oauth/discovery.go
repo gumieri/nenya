@@ -169,18 +169,32 @@ func FetchServerMetadataForResource(ctx context.Context, client *http.Client, se
 	if len(issuers) > resourceMetadataIssuers {
 		issuers = issuers[:resourceMetadataIssuers]
 	}
-	// Widen BEFORE the first cross-origin fetch: without this the pinned
-	// client refuses every issuer probe and the fallback is dead in
-	// production (review r2 [H]).
-	if aerr := AllowIssuers(client, issuers); aerr != nil {
-		return nil, fmt.Errorf("issuer allowlist widening refused for %q: %v (colocated discovery error: %w)", serverURL, aerr, err)
-	}
-	var issuerErrs []string
-	attempted := 0
+	// Filter to FETCHABLE anchors first so the widening and the fetch loop
+	// agree on the attempted set (review r3 [C]: an entry that fails
+	// pre-network — unparseable, host-less, non-http(s) — is not an
+	// attempt and must not inflate "none of %d").
+	fetchable := make([]string, 0, len(issuers))
 	for _, issuer := range issuers {
 		if issuer == "" {
 			continue
 		}
+		if u, perr := url.Parse(issuer); perr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		fetchable = append(fetchable, issuer)
+	}
+	if len(fetchable) == 0 {
+		return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, err)
+	}
+	// Widen BEFORE the first cross-origin fetch: without this the pinned
+	// client refuses every issuer probe and the fallback is dead in
+	// production (review r2 [H]).
+	if aerr := AllowIssuers(client, fetchable); aerr != nil {
+		return nil, fmt.Errorf("issuer allowlist widening refused for %q: %v (colocated discovery error: %w)", serverURL, aerr, err)
+	}
+	var issuerErrs []string
+	attempted := 0
+	for _, issuer := range fetchable {
 		attempted++
 		im, aerr := FetchServerMetadata(ctx, client, issuer)
 		if aerr == nil {
@@ -201,17 +215,44 @@ func FetchServerMetadataForResource(ctx context.Context, client *http.Client, se
 	return nil, fmt.Errorf("protected-resource metadata for %q listed no usable authorization servers: %w", serverURL, err)
 }
 
-// issuerFromWellKnownURL derives the RFC 8414 issuer identifier for a
-// well-known metadata URL: everything before the well-known path suffix
-// (the path-inserted, root, and OIDC-fallback forms share the rule;
-// trailing-slash normalized).
+// issuerFromWellKnownURL derives the RFC 8414 §3.1 issuer identifier for a
+// well-known metadata URL: the URL with the well-known suffix REMOVED —
+// prefix plus any tail AFTER it, trailing slash normalized. The
+// path-inserted form's issuer carries that path segment
+// (`host/.well-known/oauth-authorization-server/tenant1` ⇒ `host/tenant1`,
+// review r3: the prefix-only derivation rejected compliant tenant-only
+// issuers); the root and OIDC-fallback forms have no tail, so the rule
+// collapses to the prefix there.
 func issuerFromWellKnownURL(u string) string {
 	for _, suffix := range []string{wellKnownRoot, oidcWellKnown} {
 		if idx := strings.Index(u, suffix); idx >= 0 {
-			return strings.TrimSuffix(u[:idx], "/")
+			return strings.TrimSuffix(u[:idx]+u[idx+len(suffix):], "/")
 		}
 	}
 	return u
+}
+
+// normalizeIssuer applies RFC 3986 §6.2.2 comparison preparation: scheme
+// and host are case-insensitive (the path is NOT — it keeps its case), and
+// repeated trailing slashes collapse, so legal-but-odd documents compare
+// equal (review r3).
+func normalizeIssuer(u string) string {
+	s := u
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		rest := s[idx+3:]
+		hostEnd := len(rest)
+		for i := 0; i < len(rest); i++ {
+			if c := rest[i]; c == '/' || c == '?' || c == '#' {
+				hostEnd = i
+				break
+			}
+		}
+		s = strings.ToLower(s[:idx]) + "://" + strings.ToLower(rest[:hostEnd]) + rest[hostEnd:]
+	}
+	for strings.HasSuffix(s, "//") {
+		s = strings.TrimSuffix(s, "/")
+	}
+	return strings.TrimSuffix(s, "/")
 }
 
 // probeCandidates runs one pass over the well-known candidates.
@@ -257,7 +298,7 @@ func probeCandidates(ctx context.Context, client *http.Client, urls []string) (*
 		// fallback fetches from a listed issuer), so a mismatching document
 		// is rejected, not trusted (review r2). Trailing-slash normalized.
 		expected := issuerFromWellKnownURL(u)
-		if strings.TrimSuffix(m.Issuer, "/") != strings.TrimSuffix(expected, "/") {
+		if normalizeIssuer(m.Issuer) != normalizeIssuer(expected) {
 			mismatchErr = fmt.Errorf("metadata issuer %q does not match the discovery anchor %q", netutil.SafeURL(m.Issuer), netutil.SafeURL(expected))
 			continue
 		}

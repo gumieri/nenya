@@ -293,3 +293,147 @@ func TestAllowIssuersRejectsPlainClients(t *testing.T) {
 		t.Fatal("widening a nil client must be refused")
 	}
 }
+
+// TestAllowIssuersIsIdempotent pins the review r3 [H] fix: repeated
+// fallback discoveries widen the SAME anchors — dedup by scheme://host
+// makes widening idempotent, so the session's per-refresh-cycle discovery
+// on a gateway-lifetime client can never exhaust the budget with
+// duplicates.
+func TestAllowIssuersIsIdempotent(t *testing.T) {
+	as := httptest.NewServer(http.NotFoundHandler())
+	defer as.Close()
+	mcp := httptest.NewServer(http.NotFoundHandler())
+	defer mcp.Close()
+
+	client := policyClientFor(t, mcp.URL)
+	for round := 0; round < 10; round++ {
+		if err := AllowIssuers(client, []string{as.URL}); err != nil {
+			t.Fatalf("round %d: re-widening the same issuer must be a no-op, got: %v", round, err)
+		}
+	}
+}
+
+// TestAllowIssuersDistinctBudget pins the budget's DISTINCT-anchor
+// semantics: eight distinct issuer origins fit; a ninth is refused.
+func TestAllowIssuersDistinctBudget(t *testing.T) {
+	mcp := httptest.NewServer(http.NotFoundHandler())
+	defer mcp.Close()
+	client := policyClientFor(t, mcp.URL)
+
+	for i := 0; i < maxIssuerAllowlist; i++ {
+		origin := fmt.Sprintf("http://127.0.0.1:%d", 20000+i)
+		if err := AllowIssuers(client, []string{origin}); err != nil {
+			t.Fatalf("distinct anchor %d must fit the budget: %v", i+1, err)
+		}
+	}
+	if err := AllowIssuers(client, []string{"http://127.0.0.1:29999"}); err == nil {
+		t.Fatal("a ninth DISTINCT anchor must be refused")
+	}
+	if err := AllowIssuers(client, []string{"http://127.0.0.1:20000"}); err != nil {
+		t.Fatalf("re-widening a held anchor must stay legal after the budget is full: %v", err)
+	}
+}
+
+// TestFetchServerMetadataForResource_PathScopedIssuer pins the RFC 8414
+// §3.1 path-scoped issuer (review r3 [M]): an AS whose document lives at
+// the path-inserted well-known with issuer `host/tenant1` — the anchor
+// derivation must carry the post-suffix path, where the round-2
+// prefix-only derivation rejected the compliant document.
+func TestFetchServerMetadataForResource_PathScopedIssuer(t *testing.T) {
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "http://" + r.Host
+		anchor := base + "/tenant1"
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server/tenant1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`,
+				anchor, anchor+"/authorize", anchor+"/token")
+		case "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration":
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-protected-resource":
+			w.WriteHeader(http.StatusNotFound) // colocated-tenant case: no resource metadata needed
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mcp.Close()
+
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL+"/tenant1")
+	if err != nil {
+		t.Fatalf("path-scoped (tenant) issuer must resolve: %v", err)
+	}
+	if meta.TokenEndpoint != mcp.URL+"/tenant1/token" {
+		t.Fatalf("tenant endpoints must come from the path-scoped issuer, got %+v", meta)
+	}
+}
+
+// TestFetchServerMetadata_IssuerCaseAndSlashNormalized pins the RFC 3986
+// §6.2.2 normalization (review r3 [L]): uppercase scheme/host and
+// trailing-slash variants in the document's issuer compare equal to the
+// anchor.
+func TestFetchServerMetadata_IssuerCaseAndSlashNormalized(t *testing.T) {
+	as := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"issuer":"HTTP://%s/", "authorization_endpoint":"http://%s/authorize","token_endpoint":"http://%s/token"}`,
+				strings.ToUpper(r.Host), r.Host, r.Host)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer as.Close()
+
+	meta, err := FetchServerMetadata(context.Background(), &http.Client{Timeout: 5 * time.Second}, as.URL)
+	if err != nil {
+		t.Fatalf("case/slash-normalized issuer must be accepted: %v", err)
+	}
+	if meta.TokenEndpoint != as.URL+"/token" {
+		t.Fatalf("metadata: %+v", meta)
+	}
+}
+
+// TestFetchServerMetadataForResource_IssuerRedirectFollowed pins the
+// redirect lockstep (review r3 [L]): an issuer whose well-known URL 307s
+// to a same-anchor path is FOLLOWED through the policy client — the
+// base-origin redirect policy alone refused it, and the issuer loop's
+// PermanentError break would have aborted the remaining issuers.
+func TestFetchServerMetadataForResource_IssuerRedirectFollowed(t *testing.T) {
+	as := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			http.Redirect(w, r, asMetaURL(r), http.StatusTemporaryRedirect)
+		case "/meta":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, strings.ReplaceAll(asMetadataBody, "ISSUER", "http://"+r.Host))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer as.Close()
+	_ = as
+
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-protected-resource":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["%s"]}`, resourceIdentifier(r), as.URL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mcp.Close()
+
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
+	if err != nil {
+		t.Fatalf("a same-anchor issuer redirect must be followed: %v", err)
+	}
+	if meta.TokenEndpoint != as.URL+"/token" {
+		t.Fatalf("endpoints must come from the redirected issuer document, got %+v", meta)
+	}
+}
+
+func asMetaURL(r *http.Request) string {
+	return "http://" + r.Host + "/meta"
+}
