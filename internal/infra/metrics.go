@@ -389,15 +389,16 @@ type RateLimitSnapshot struct {
 // seconds) used by all duration histograms in this package.
 var HTTPDurationBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120}
 
-// TTFTDurationBuckets resolves the first-token range (NENYA-178): a first token// arrives in tens to hundreds of milliseconds, well below the 50ms floor of
+// TTFTDurationBuckets resolves the first-token range (NENYA-178): a first token
+// arrives in tens to hundreds of milliseconds, well below the 50ms floor of
 // HTTPDurationBuckets, so the shared set cannot show a fast target's improvement.
 var TTFTDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 
 // TPOTDurationBuckets resolves the decode-time-per-output-token range
 // (NENYA-492): per-token decode is typically well under a second on healthy
-// models; slow tails still need headroom. Sub-millisecond resolution matters
-// at the fast end.
-var TPOTDurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+// models; slow tails still need headroom. Quarter-millisecond buckets keep
+// sub-millisecond TPOT distinguishable at the fast end (local/fast engines).
+var TPOTDurationBuckets = []float64{0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
 type labeledEntry struct {
 	labels map[string]string

@@ -77,9 +77,9 @@ func (c *streamDecodeClock) take() (time.Duration, bool) {
 
 // flushStreamTPOT records the decode-time-per-output-token observation
 // (NENYA-492) for a COMPLETED attempt — continuation re-dispatches (the
-// isStreamCut paths) and buffered requests are not measured, mirroring the
-// TTFT rules. A stream that reported no usage observes nothing: no estimates
-// are fabricated.
+// isStreamCut paths), transport-error/client-disconnect aborts, and
+// buffered requests are not measured, mirroring the TTFT rules. A stream
+// that reported no usage observes nothing: no estimates are fabricated.
 func flushStreamTPOT(gw *gateway.NenyaGateway, clock *streamDecodeClock, target routing.UpstreamTarget, agentName string) {
 	if gw == nil {
 		return
@@ -99,10 +99,12 @@ func flushStreamTPOT(gw *gateway.NenyaGateway, clock *streamDecodeClock, target 
 }
 
 // flushTPOTIfCompleted flushes the TPOT observation only when this attempt
-// completed WITHOUT a continuation cut (NENYA-492) — extracted so the
-// attempt loop stays under the complexity gate.
+// completed cleanly — no continuation cut AND no transport error
+// (copyErr == nil; a client-disconnect or upstream-error abort does not
+// measure, review r1) — extracted so the attempt loop stays under the
+// complexity gate.
 func (p *Proxy) flushTPOTIfCompleted(gw *gateway.NenyaGateway, cont *streamContinuation, r *stream.SSETransformingReader, copyErr error, clock *streamDecodeClock, target routing.UpstreamTarget, agentName string) {
-	if isStreamCut(cont, r, copyErr) {
+	if copyErr != nil || isStreamCut(cont, r, copyErr) {
 		return
 	}
 	flushStreamTPOT(gw, clock, target, agentName)

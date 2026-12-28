@@ -31,7 +31,8 @@ func TestStreamingRequestRecordsTPOT(t *testing.T) {
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n")
 		// The terminal usage frame closes the decode window: 4 completion
-		// tokens over a window that includes the handshake→content delay.
+		// tokens over the post-delay residual (the window opened at the
+		// first content frame above, NOT at the handshake).
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":4}}\n\n")
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		if f, ok := w.(http.Flusher); ok {
@@ -56,11 +57,19 @@ func TestStreamingRequestRecordsTPOT(t *testing.T) {
 	if ml.TPOTSampleSize != 1 {
 		t.Fatalf("TPOT samples = %d, want 1", ml.TPOTSampleSize)
 	}
-	// The decode window opens at the first CONTENT frame (after the delay)
-	// and closes at the usage frame, so a correct observation is small but
-	// strictly positive; a window opened at a handshake would read ~0.
+	// The decode window opens at the FIRST CONTENT frame — AFTER the
+	// handshake→content delay — and closes at the usage frame, so a correct
+	// observation divides only the small post-delay residual by three
+	// tokens. A window that (wrongly) opened at a HANDSHAKE frame would
+	// include the sleep and read ≈ delay/3 ≈ 20ms: the upper bound
+	// discriminates the two (review r1 — the old "> 0" check passed for
+	// both). The positive lower bound guards a degenerate zero window.
 	if ml.MedianTPOT <= 0 {
 		t.Fatalf("MedianTPOT = %v, want > 0", ml.MedianTPOT)
+	}
+	if ml.MedianTPOT >= handshakeToContentDelay/3 {
+		t.Fatalf("MedianTPOT = %v, want < %v (a handshake-opened window would include the sleep)",
+			ml.MedianTPOT, handshakeToContentDelay/3)
 	}
 	if ml.MedianTPOT > handshakeToContentDelay+2*time.Second {
 		t.Fatalf("MedianTPOT = %v, implausibly large", ml.MedianTPOT)

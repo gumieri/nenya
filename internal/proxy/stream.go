@@ -520,11 +520,9 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 	// One slow-call signal per logical request (NENYA-153): only the first
 	// attempt measures the first token, and the terminal outcome is recorded
 	// once, after the last attempt. The upstream-error verdict is shared the
-	// same way. The decode clock shares the per-logical-request scope
-	// (NENYA-492): a continuation re-dispatch never re-arms it.
+	// same way.
 	slowCall := newSlowCallSignal(slowCallThresholdFor(gw, opts.agentName))
 	upstreamErr := &upstreamErrorState{}
-	decodeClock := newStreamDecodeClock()
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if cont != nil {
@@ -545,6 +543,14 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// stall-reader construction) so the drain reads past the client
 		// cancel.
 		readerCtx := upstreamReadCtx
+		// NENYA-492 review r1: the decode clock is PER ATTEMPT — a cut-then-
+		// continued stream must never measure a span that spans the cut and
+		// re-dispatch gap (attempt 1's fresh accumulator would divide the
+		// old attempt's latency by continuation-only tokens), and a
+		// continuation attempt (zero dispatch instant) never marks at all.
+		// Cross-target continuations therefore attribute decode time to the
+		// target that actually decoded, never the swapped-out one.
+		decodeClock := newStreamDecodeClock()
 		transformingReader, contentBuilder, stallR := p.setupTransformingReader(gw, transformReaderOpts{
 			target:          target,
 			agentName:       opts.agentName,
@@ -976,19 +982,9 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 	includeReasoning := gw != nil && gw.Config.Governance.TTFTIncludeReasoningFrames()
 	if gw == nil || (gw.LatencyTracker == nil && o.slowCall == nil) {
 		// Nothing to observe: no tracker to record into and no slow-call
-		// threshold to judge against. The keepalive disable still installs
-		// — emission policy never depends on latency observability
-		// (review round 1, finding 2). The decode clock still marks: TPOT
-		// needs only the metrics histogram (NENYA-492).
-		clock := o.decodeClock
-		if keepaliveStop != nil || clock != nil {
-			r.SetOnFirstEffectiveOutput(func() {
-				clock.mark()
-				if keepaliveStop != nil {
-					keepaliveStop()
-				}
-			}, includeReasoning)
-		}
+		// threshold to judge against — the observability-skip path keeps
+		// the keepalive + decode-clock hooks.
+		setupTTFTRecorderSkipPath(o, r, keepaliveStop, includeReasoning)
 		return
 	}
 	if o.dispatchAt.IsZero() {
@@ -1033,6 +1029,32 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 				"model", target.Model, "provider", target.Provider, "ttft_ms", elapsed.Milliseconds())
 		}
 	}, includeReasoning)
+}
+
+// setupTTFTRecorderSkipPath installs the first-effective-output hook when
+// NOTHING is measured — no latency tracker and no slow-call threshold
+// (NENYA-178's observability-skip path, extracted for complexity). The
+// keepalive disable still installs: emission policy never depends on
+// latency observability (review round 1, finding 2). The decode clock still
+// marks: TPOT needs only the metrics histogram (NENYA-492). A continuation
+// attempt (zero dispatch instant) never marks, aligned with the main path
+// (review r1).
+func setupTTFTRecorderSkipPath(o transformReaderOpts, r *stream.SSETransformingReader, keepaliveStop func(), includeReasoning bool) {
+	if o.dispatchAt.IsZero() {
+		if keepaliveStop != nil {
+			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, includeReasoning)
+		}
+		return
+	}
+	clock := o.decodeClock
+	if keepaliveStop != nil || clock != nil {
+		r.SetOnFirstEffectiveOutput(func() {
+			clock.mark()
+			if keepaliveStop != nil {
+				keepaliveStop()
+			}
+		}, includeReasoning)
+	}
 }
 
 // upstreamErrorState records that a stream carried an upstream error event
