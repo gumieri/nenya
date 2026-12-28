@@ -254,7 +254,7 @@ func (s *Session) Refresh(ctx context.Context) error {
 	if clientID == "" {
 		clientID = s.cfg.ClientID
 	}
-	meta, err := FetchServerMetadata(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
+	meta, err := FetchServerMetadataForResource(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
 	if err != nil {
 		err = fmt.Errorf("refresh discovery: %w", err)
 		s.lastRefresh, s.lastRefreshErr = time.Now(), err
@@ -442,7 +442,7 @@ func (s *Session) Authorize(ctx context.Context) error {
 	}
 	defer endGrant(s.cfg.ServerURL)
 
-	meta, err := FetchServerMetadata(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
+	meta, err := FetchServerMetadataForResource(ctx, s.cfg.HTTPClient, s.cfg.ServerURL)
 	if err != nil {
 		return fmt.Errorf("oauth discovery for %s: %w", s.cfg.ServerURL, err)
 	}
