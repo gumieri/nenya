@@ -28,7 +28,7 @@ func TestUsageCallbackCalibratesActual(t *testing.T) {
 	target := routing.UpstreamTarget{Model: "calibrated-model", Provider: "prov", CoolKey: "agent:prov:calibrated-model"}
 
 	p := &Proxy{}
-	cb := p.makeUsageCallback(context.Background(), gw, target, "agent")
+	cb := p.makeUsageCallback(context.Background(), gw, target, "agent", nil)
 
 	// UsageData.PromptTokens is the per-event DELTA (the stream reader
 	// clamps against its own last-value tracker): deltas 100 + 150.

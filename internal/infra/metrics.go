@@ -263,6 +263,7 @@ type Metrics struct {
 
 	upstreamLatency    sync.Map
 	ttft               sync.Map
+	tpot               sync.Map
 	slowCalls          sync.Map
 	gatewayProcess     sync.Map
 	ollamaBytes        atomic.Uint64
@@ -388,10 +389,15 @@ type RateLimitSnapshot struct {
 // seconds) used by all duration histograms in this package.
 var HTTPDurationBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120}
 
-// TTFTDurationBuckets resolves the first-token range (NENYA-178): a first token
-// arrives in tens to hundreds of milliseconds, well below the 50ms floor of
+// TTFTDurationBuckets resolves the first-token range (NENYA-178): a first token// arrives in tens to hundreds of milliseconds, well below the 50ms floor of
 // HTTPDurationBuckets, so the shared set cannot show a fast target's improvement.
 var TTFTDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
+
+// TPOTDurationBuckets resolves the decode-time-per-output-token range
+// (NENYA-492): per-token decode is typically well under a second on healthy
+// models; slow tails still need headroom. Sub-millisecond resolution matters
+// at the fast end.
+var TPOTDurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
 type labeledEntry struct {
 	labels map[string]string
@@ -2446,6 +2452,19 @@ func (m *Metrics) RecordTTFT(model, agent, provider string, duration time.Durati
 	h.Observe(duration.Seconds())
 }
 
+// RecordTPOT records one decode-time-per-output-token observation
+// (NENYA-492): (stream end − first effective output) / (completion − 1),
+// recorded once per COMPLETED streaming attempt that reported usage.
+func (m *Metrics) RecordTPOT(model, agent, provider string, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	h := getOrCreateHist(&m.tpot, map[string]string{
+		"model": model, "agent": agent, "provider": provider,
+	}, TPOTDurationBuckets)
+	h.Observe(duration.Seconds())
+}
+
 func (m *Metrics) RecordUpstreamLatency(model, agent, provider string, duration time.Duration) {
 	if m == nil {
 		return
@@ -2719,6 +2738,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		"Total calls counted as circuit-breaker failures for exceeding the slow-call threshold (NENYA-153).", &m.slowCalls)
 	m.writeHistogramMap(w, "nenya_ttft_seconds",
 		"Time to the first effective output frame on streaming requests (NENYA-178).", &m.ttft)
+	m.writeHistogramMap(w, "nenya_tpot_seconds",
+		"Decode time per output token on completed streaming attempts (NENYA-492).", &m.tpot)
 	m.writeHistogramMap(w, "nenya_concurrency_wait_seconds",
 		"Time requests spent waiting for a per-model concurrency slot.", &m.concurrencyWait)
 	m.writeGaugeMap(w, "nenya_concurrency_inflight",

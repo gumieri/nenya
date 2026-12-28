@@ -47,7 +47,7 @@ func claimFixtureGW() *gateway.NenyaGateway {
 // counters equal to the request's cumulative values — not one per chunk.
 func TestStreamingUsageClaimsOneBillingRequest(t *testing.T) {
 	gw := claimFixtureGW()
-	cb := (&Proxy{}).makeUsageCallback(context.Background(), gw, routing.UpstreamTarget{Provider: "fixture", Model: "fixture-model"}, "agent")
+	cb := (&Proxy{}).makeUsageCallback(context.Background(), gw, routing.UpstreamTarget{Provider: "fixture", Model: "fixture-model"}, "agent", nil)
 
 	// The wire values are cumulative (10/5, then 20/12, then 20/20); the
 	// callback receives the deltas (10/5, 10/7, 0/8).
@@ -79,7 +79,7 @@ func TestStreamingUsageClaimsOneBillingRequest(t *testing.T) {
 
 	// A fresh per-attempt callback (a retry/failover attempt) claims its own
 	// request: the claim is per dispatch, not per client request.
-	cb2 := (&Proxy{}).makeUsageCallback(context.Background(), gw, routing.UpstreamTarget{Provider: "fixture", Model: "fixture-model"}, "agent")
+	cb2 := (&Proxy{}).makeUsageCallback(context.Background(), gw, routing.UpstreamTarget{Provider: "fixture", Model: "fixture-model"}, "agent", nil)
 	cb2(stream.UsageData{PromptTokens: 5, CompletionTokens: 5})
 	if got := gw.BillingTracker.TotalRequests.Load(); got != 2 {
 		t.Errorf("billing requests after a second dispatch = %d, want 2", got)

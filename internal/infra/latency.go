@@ -48,6 +48,16 @@ type ModelLatency struct {
 	// eventually succeeds.
 	MedianTTFT     time.Duration
 	TTFTSampleSize int
+
+	// MedianTPOT (NENYA-492) is the exact median decode-time-per-output-token
+	// and TPOTSampleSize its sample count, recorded once per COMPLETED
+	// streaming attempt that reported usage — (stream end − first effective
+	// output) / (completion − 1). Continuation re-dispatches and streams
+	// without usage are not measured (mirroring the TTFT rules). Zero when
+	// the pair has no TPOT sample yet; the /statsz rendering converts to
+	// milliseconds.
+	MedianTPOT     time.Duration
+	TPOTSampleSize int
 }
 
 // LatencyTracker maintains two per-(model, provider) sample buffers with
@@ -71,6 +81,11 @@ type LatencyTracker struct {
 	latency   map[string]*ModelLatency
 	sorted    map[string][]time.Duration
 	ttft      map[string][]time.Duration
+	// tpot mirrors the ttft dimension for decode-time-per-output-token
+	// observations (NENYA-492): (stream end − first effective output) divided
+	// by the accumulated completion count, recorded once per completed
+	// streaming attempt that reported usage.
+	tpot map[string][]time.Duration
 	lastEvict time.Time
 }
 
@@ -85,6 +100,7 @@ func NewLatencyTracker() *LatencyTracker {
 		latency: make(map[string]*ModelLatency),
 		sorted:  make(map[string][]time.Duration),
 		ttft:    make(map[string][]time.Duration),
+		tpot:    make(map[string][]time.Duration),
 	}
 }
 
@@ -178,6 +194,32 @@ func (l *LatencyTracker) TTFT(model, provider string) (time.Duration, bool) {
 	return ml.MedianTTFT, true
 }
 
+// RecordTPOT adds a decode-time-per-output-token observation (NENYA-492)
+// for the pair, mirroring RecordTTFT's buffering. Called once per COMPLETED
+// streaming attempt that reported usage — continuation re-dispatches and
+// usage-less streams are not measured upstream of this.
+func (l *LatencyTracker) RecordTPOT(model, provider string, duration time.Duration) {
+	if l == nil || duration <= 0 {
+		return
+	}
+	key := model + ":" + provider
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.admitLocked(key) {
+		return
+	}
+
+	buf := sampleLocked(l.tpot, key, duration)
+	l.tpot[key] = buf
+
+	ml := l.publishLocked(key, model, provider)
+	ml.MedianTPOT = buf[len(buf)/2]
+	ml.TPOTSampleSize = len(buf)
+	l.latency[key] = ml
+}
+
 // admitLocked runs the throttled stale-key sweep and enforces the key cap,
 // reporting whether the key may be recorded.
 func (l *LatencyTracker) admitLocked(key string) bool {
@@ -261,6 +303,7 @@ func (l *LatencyTracker) evictStaleLocked() {
 			delete(l.latency, key)
 			delete(l.sorted, key)
 			delete(l.ttft, key)
+			delete(l.tpot, key)
 		}
 	}
 }

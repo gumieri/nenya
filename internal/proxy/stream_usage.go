@@ -22,7 +22,7 @@ import (
 // split can lag across chunks). Cost is therefore computed on the per-request
 // CUMULATIVE totals and only the cost delta is recorded, keeping the recorded
 // series exact regardless of chunk boundaries.
-func (p *Proxy) makeUsageCallback(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, agentName string) func(stream.UsageData) {
+func (p *Proxy) makeUsageCallback(ctx context.Context, gw *gateway.NenyaGateway, target routing.UpstreamTarget, agentName string, decodeClock *streamDecodeClock) func(stream.UsageData) {
 	acc := &streamCostAccumulator{}
 	// Silent-substitution detection (NENYA-173): usage Data carries the
 	// served model (the reader remembers the last one any chunk reported);
@@ -84,6 +84,10 @@ func (p *Proxy) makeUsageCallback(ctx context.Context, gw *gateway.NenyaGateway,
 		acc.advanceCacheWrite1h(u.CacheCreation1hTokens)
 		acc.Completion += int64(completion)
 		acc.Reasoning += int64(u.ReasoningTokens)
+		// NENYA-492: refresh the decode-time-per-output-token estimate with
+		// the accumulated completion count — the LAST observation before the
+		// stream-end flush wins.
+		decodeClock.observe(clampInt64ToInt(acc.Completion))
 		// GenAI-semconv usage attributes on the request trace (NENYA-182/187):
 		// the accumulator holds the request's cumulative usage, so the trace
 		// carries one normalized attribute set regardless of provider

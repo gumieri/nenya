@@ -972,7 +972,7 @@ func TestMakeUsageCallback_RecordsCacheTokens(t *testing.T) {
 	cb := p.makeUsageCallback(context.Background(), gw, routing.UpstreamTarget{
 		Model:    "claude-3",
 		Provider: "anthropic",
-	}, "agent-a")
+	}, "agent-a", nil)
 
 	cb(stream.UsageData{
 		CacheHitTokens:      5000,
