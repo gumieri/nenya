@@ -1370,6 +1370,52 @@ model is an upstream-rejected request that surfaces as the client's own
 input error — model-ID heuristics are not evidence about a target executor
 (NENYA-179 precedent).
 
+## Plan/Account-Level Cooldown (NENYA-490)
+
+Target-level cooldown (`agent:provider:model` circuits,
+`AgentState.ActivateCooldown`) treats every fault as if it belonged to one
+target. A shared-quota 429 from a plan-level pool is the credential's
+problem (NENYA-42's account-scoped class) — sibling targets serving the
+SAME credential would 429 identically, and (when the operator declares a
+plan group) siblings on OTHER credentials of the same billing plan.
+
+**Account identity derivation.** Default: the resolved credential is the
+identity — `account:<provider>:<sha256(credential)[0:16]>`. Same key ⇒
+same account, zero config, no guessing (a model-ID or name prefix is not
+executor evidence — NENYA-179 precedent). Override: operators mapping a
+multi-key plan pool declare `providers.<name>.plan_groups`
+(`{<accountName>: <groupId>}`, group ids `[A-Za-z0-9_.-]{1,64}`,
+validated fail-closed) — mapped accounts additionally cool
+`plan:<provider>:<groupId>` so every member of the plan stands down
+together. Unmapped accounts cool at account granularity only; nothing is
+inferred from key names.
+
+**Key space and charge.** The account/plan keys live in the SAME circuit
+registry as target circuits (one state machine, one recovery ladder). A
+shared-quota fault — HTTP 429 on the dispatch path (the same trigger the
+round-scoped NENYA-41 attempted-set already benches with, now across
+requests) — calls `ForceOpen` on the account key and, when mapped, the
+plan key, with the target's cooldown duration. Stand-downs: BYOK targets
+never charge shared state (NENYA-195), and a target without a resolved
+account/credential charges nothing (a provider-level fault stays
+target-level). The dispatch-fence (NENYA-483) governs target-circuit
+failure/success evidence; a plan-level charge is a NEW event on a separate
+axis keyed at the charge instant and needs no fencing. Peak-routing
+demotion (NENYA-466) is ordering-only and orthogonal: a demoted target
+that is also account-cooled is skipped by the health gate before ordering
+ever sees it, and sticky pin migration semantics are unchanged.
+
+**Consultation.** `breakerGate` extends with non-consuming sibling checks
+(`CB.State`, never `Allow` — sibling circuits must not spend half-open
+probe slots on a target that was not their evidence): an open account key
+skips the target (`account_cooldown`), an open plan key skips it
+(`plan_cooldown`) — both join the never-dispatched guard-skip set, so no
+cooldown/breaker charge is taken for a target that never ran.
+
+**Observability.** `nenya_account_cooldowns_total{provider, axis}` counts
+charges (axis `account` | `plan`); skips surface through the existing
+failover telemetry via their skip reasons.
+
 ## Provider Adapter Pattern
 
 The `internal/adapter` package implements the Adapter Pattern to manage provider-specific wire format differences. See [`ADAPTERS.md`](ADAPTERS.md) for full details.

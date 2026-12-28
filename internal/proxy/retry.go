@@ -24,6 +24,7 @@ import (
 	"github.com/nenya/internal/gateway"
 	"github.com/nenya/internal/infra"
 	"github.com/nenya/internal/pipeline"
+	"github.com/nenya/internal/resilience"
 	"github.com/nenya/internal/routing"
 	"github.com/nenya/internal/tracing"
 	"github.com/nenya/internal/util"
@@ -2074,7 +2075,25 @@ func (p *Proxy) recordNetworkError(ctxLogger *slog.Logger, gw *gateway.NenyaGate
 // caller's credential, and calling Allow would consume a half-open probe slot
 // the BYOK path never releases (NENYA-195).
 func breakerGate(gw *gateway.NenyaGateway, ctxLogger *slog.Logger, target routing.UpstreamTarget) *upstreamAction {
-	if target.CoolKey == "" || target.BYOK || gw.AgentState.CB.Allow(target.CoolKey) {
+	if target.CoolKey == "" || target.BYOK {
+		return nil
+	}
+	// NENYA-490: sibling stand-down BEFORE the consuming Allow below — the
+	// non-consuming State checks must not race a half-open probe slot into
+	// being spent on a target that cannot dispatch anyway. An open account
+	// key (or declared plan-group key) means a shared-quota sibling was
+	// charged; this target would 429 identically.
+	if key := routing.AccountCoolKeyFor(target); key != "" && gw.AgentState.CB.State(key) == resilience.StateOpen {
+		ctxLogger.Warn("target skipped: account cooldown open (shared-quota sibling)",
+			"provider", target.Provider, "account", target.AccountName)
+		return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "account_cooldown"})
+	}
+	if key := routing.PlanCoolKeyFor(target, gw.Providers); key != "" && gw.AgentState.CB.State(key) == resilience.StateOpen {
+		ctxLogger.Warn("target skipped: plan cooldown open (shared-quota sibling)",
+			"provider", target.Provider, "account", target.AccountName)
+		return ptrAction(upstreamAction{Kind: actionContinue, SkipReason: "plan_cooldown"})
+	}
+	if gw.AgentState.CB.Allow(target.CoolKey) {
 		return nil
 	}
 	ctxLogger.Warn("target skipped: circuit breaker open")

@@ -815,6 +815,13 @@ type ProviderConfig struct {
 	// peak_windows — a policy without effective windows (declared or
 	// inherited from the built-in) is rejected at load and reload.
 	PeakRouting string `json:"peak_routing,omitempty"`
+	// PlanGroups maps account names (provider_keys entries) to a billing
+	// plan group id for NENYA-490: a shared-quota fault charged to one
+	// member cools every member of the group. Account names not present
+	// here cool at account granularity only (identity = credential hash).
+	// Group ids are validated at load: [A-Za-z0-9_.-]{1,64}, at most 64
+	// entries.
+	PlanGroups map[string]string `json:"plan_groups,omitempty"`
 	// TimeoutSeconds is the total request deadline for this provider.
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// ResponseHeaderTimeoutSeconds is the transport-level time-to-first-byte
@@ -1085,7 +1092,9 @@ type Provider struct {
 	// agent target builder demotes on it (NENYA-466) and the pre-dispatch
 	// guards skip on it (NENYA-467).
 	PeakRouting string
-	// MaxConcurrentRequests caps in-flight requests dispatched to this
+	// PlanGroups is the resolved plan-group mapping for NENYA-490
+	// (account name → group id). Copied from ProviderConfig.PlanGroups.
+	PlanGroups map[string]string // MaxConcurrentRequests caps in-flight requests dispatched to this
 	// provider (0 = unlimited). See ProviderConfig.MaxConcurrentRequests.
 	MaxConcurrentRequests int
 	// ModelConcurrency overrides MaxConcurrentRequests per model ID.
