@@ -520,9 +520,11 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 	// One slow-call signal per logical request (NENYA-153): only the first
 	// attempt measures the first token, and the terminal outcome is recorded
 	// once, after the last attempt. The upstream-error verdict is shared the
-	// same way.
+	// same way. The decode clock shares the per-logical-request scope
+	// (NENYA-492): a continuation re-dispatch never re-arms it.
 	slowCall := newSlowCallSignal(slowCallThresholdFor(gw, opts.agentName))
 	upstreamErr := &upstreamErrorState{}
+	decodeClock := newStreamDecodeClock()
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if cont != nil {
@@ -556,6 +558,7 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 			sigCache:        sigCache,
 			stemMap:         opts.stemMap,
 			dispatchAt:      ttftDispatchAtFor(attempt, opts.dispatchAt),
+			decodeClock:     decodeClock,
 			slowCall:        slowCall,
 			upstreamErr:     upstreamErr,
 		})
@@ -583,6 +586,15 @@ func (p *Proxy) streamResponse(opts streamResponseOpts, action upstreamAction) s
 		// feeding OnUsage only) so aborted streams still bill their real
 		// tokens. Never writes the client.
 		p.maybeDrainForUsage(gw, r, copyErr, transformingReader, target, action.Cancel)
+
+		// NENYA-492: flush the decode-time-per-output-token observation for
+		// a COMPLETED attempt — continuation re-dispatches (the isStreamCut
+		// paths below) are not measured, mirroring the TTFT rules. The
+		// post-drain instant is the stream end: the terminal usage frame has
+		// arrived by now (NENYA-484).
+		if !isStreamCut(cont, transformingReader, copyErr) {
+			flushStreamTPOT(gw, decodeClock, target, opts.agentName)
+		}
 
 		if isStreamCut(cont, transformingReader, copyErr) && attempt+1 < maxAttempts {
 			status, newAction, newTarget := p.tryContinueStream(gw, w, r, opts, target, payload, cooldownDuration, action, cont, stallR, buf)
@@ -774,6 +786,9 @@ type transformReaderOpts struct {
 	stemMap map[string]string
 	// dispatchAt starts the TTFT clock (NENYA-178).
 	dispatchAt time.Time
+	// decodeClock carries the first-effective-output instant to the
+	// stream-end TPOT flush (NENYA-492); nil-safe everywhere.
+	decodeClock *streamDecodeClock
 	// slowCall receives the measured first-token latency of the logical request
 	// so an over-threshold one can be charged to the breaker (NENYA-153). Nil
 	// when the threshold is off.
@@ -823,7 +838,7 @@ func (p *Proxy) setupTransformingReader(gw *gateway.NenyaGateway, o transformRea
 	})
 	transformingReader.SetDropPrivateEvents(gw.Config.Governance.FilterPrivateSSEEvents)
 	transformingReader.SetMaxTransformedBytes(gw.Config.Governance.EffectiveMaxTransformedSSEBytes())
-	transformingReader.SetOnUsage(p.makeUsageCallback(o.ctx, gw, o.target, o.agentName))
+	transformingReader.SetOnUsage(p.makeUsageCallback(o.ctx, gw, o.target, o.agentName, o.decodeClock))
 	observer := newUpstreamErrorObserver(gw, o.target)
 	observer.state = o.upstreamErr
 	transformingReader.SetObserver(observer)
@@ -965,9 +980,16 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 		// Nothing to observe: no tracker to record into and no slow-call
 		// threshold to judge against. The keepalive disable still installs
 		// — emission policy never depends on latency observability
-		// (review round 1, finding 2).
-		if keepaliveStop != nil {
-			r.SetOnFirstEffectiveOutput(func() { keepaliveStop() }, includeReasoning)
+		// (review round 1, finding 2). The decode clock still marks: TPOT
+		// needs only the metrics histogram (NENYA-492).
+		clock := o.decodeClock
+		if keepaliveStop != nil || clock != nil {
+			r.SetOnFirstEffectiveOutput(func() {
+				clock.mark()
+				if keepaliveStop != nil {
+					keepaliveStop()
+				}
+			}, includeReasoning)
 		}
 		return
 	}
@@ -990,7 +1012,11 @@ func setupTTFTRecorder(gw *gateway.NenyaGateway, o transformReaderOpts, r *strea
 	target, start := o.target, o.dispatchAt
 	signal := o.slowCall
 	tracker := gw.LatencyTracker
+	clock := o.decodeClock
 	r.SetOnFirstEffectiveOutput(func() {
+		// NENYA-492: the decode window opens at the same instant the TTFT
+		// clock stops — one shared first-effective-output signal.
+		clock.mark()
 		if keepaliveStop != nil {
 			// The first effective output passed: the client-facing SSE
 			// keepalive's "before first token" scope is over — stop

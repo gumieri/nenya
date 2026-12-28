@@ -108,7 +108,7 @@ func TestModelSubstitutionStreaming(t *testing.T) {
 	gw.Stats = infra.NewUsageTracker()
 	target := routing.UpstreamTarget{Provider: "agg", Model: "requested-model"}
 
-	cb := (&Proxy{}).makeUsageCallback(context.Background(), gw, target, "agent")
+	cb := (&Proxy{}).makeUsageCallback(context.Background(), gw, target, "agent", nil)
 	cb(stream.UsageData{PromptTokens: 1_000_000, TotalTokens: 1_000_000, Model: "served-model"})
 	// A second chunk must not double-report the substitution.
 	cb(stream.UsageData{PromptTokens: 0, CompletionTokens: 1_000_000, TotalTokens: 1_000_000, Model: "served-model"})
@@ -175,7 +175,7 @@ func TestModelSubstitutionStreamingLateModelReattributes(t *testing.T) {
 	gw.Stats = infra.NewUsageTracker()
 	target := routing.UpstreamTarget{Provider: "agg", Model: "requested-model"}
 
-	cb := (&Proxy{}).makeUsageCallback(context.Background(), gw, target, "agent")
+	cb := (&Proxy{}).makeUsageCallback(context.Background(), gw, target, "agent", nil)
 	// First usage chunk: no model reported yet.
 	cb(stream.UsageData{PromptTokens: 1_000_000, TotalTokens: 1_000_000})
 	if got := gw.CostTracker.GetCostMicroUSD("requested-model"); got != 1_000_000 {
@@ -207,7 +207,7 @@ func TestModelSubstitutionStreamingLateModelReattributes(t *testing.T) {
 	}
 	// The counter label is catalog-bounded: an unknown served model folds
 	// into "unknown" instead of creating unbounded series.
-	cb2 := (&Proxy{}).makeUsageCallback(context.Background(), gw, target, "agent")
+	cb2 := (&Proxy{}).makeUsageCallback(context.Background(), gw, target, "agent", nil)
 	cb2(stream.UsageData{PromptTokens: 1, TotalTokens: 1, Model: "free-form-upstream-string"})
 	wantSeries(t, gw.Metrics,
 		`nenya_model_substitutions_total{requested="requested-model", served="unknown"} 1`)

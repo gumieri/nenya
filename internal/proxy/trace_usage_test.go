@@ -29,7 +29,7 @@ func TestUsageCallbackRecordsCumulativeTraceAttributes(t *testing.T) {
 
 	ctx, rt := tracing.StartRequest(context.Background(), logger, "", "chat_completions")
 	p := &Proxy{}
-	cb := p.makeUsageCallback(ctx, gw, target, "agent")
+	cb := p.makeUsageCallback(ctx, gw, target, "agent", nil)
 
 	// Chunk 1 carries the reasoning delta; chunk 2 carries none (the exact
 	// ordering that used to erase the attribute).

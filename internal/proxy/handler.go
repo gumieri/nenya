@@ -1133,6 +1133,12 @@ func (p *Proxy) buildStatsSnapshot(gw *gateway.NenyaGateway, redactKeys bool) ma
 				entry["median_ttft_ms"] = ml.MedianTTFT.Seconds() * 1000
 				entry["ttft_sample_size"] = ml.TTFTSampleSize
 			}
+			if ml.TPOTSampleSize > 0 {
+				// NENYA-492: decode-time-per-output-token, same
+				// seconds*1000 rendering as the TTFT dimension.
+				entry["median_tpot_ms"] = ml.MedianTPOT.Seconds() * 1000
+				entry["tpot_sample_size"] = ml.TPOTSampleSize
+			}
 			out[key] = entry
 		}
 		stats["latency"] = out
