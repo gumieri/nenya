@@ -1820,10 +1820,13 @@ func warnUnmappedPlanGroups(logger *slog.Logger, cfg *Config, secrets *SecretsCo
 			}
 		}
 		// The implicit "default" pseudo-account exists when the provider
-		// has a provider-level key and declares no accounts[] entries
-		// (review r3: ToProviderAccounts fabricates the pool entry).
+		// has a NON-EMPTY provider-level key and declares no accounts[]
+		// entries (review r4: ToProviderAccounts fabricates the pool entry
+		// only when p.APIKey != "" — an empty provider key is a legal
+		// keyless upstream, where "default" never resolves and the WARN
+		// must stay on).
 		if len(p.Accounts) == 0 && secrets != nil {
-			if _, ok := secrets.ProviderKeys[name]; ok {
+			if v, ok := secrets.ProviderKeys[name]; ok && v != "" {
 				known["default"] = true
 			}
 		}
