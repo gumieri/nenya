@@ -123,7 +123,7 @@ jobs:
           check internal/proxy "$(pkg_avg internal/proxy)" "$proxy_floor"
           exit "$fail"
 
-      - uses: golangci/golangci-lint-action@v9.3.0
+      - uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Pin: v2 schema required by .golangci.yml; "latest" lets an
           # unrelated release break CI.
