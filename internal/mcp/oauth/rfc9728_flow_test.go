@@ -332,6 +332,12 @@ func TestAllowIssuersDistinctBudget(t *testing.T) {
 	if err := AllowIssuers(client, []string{"http://127.0.0.1:20000"}); err != nil {
 		t.Fatalf("re-widening a held anchor must stay legal after the budget is full: %v", err)
 	}
+	// Case-folded dedup (review r4): a case spelling of a HELD origin is
+	// the same anchor — it neither errors nor consumes a slot, and after
+	// the budget is full it must still widen cleanly.
+	if err := AllowIssuers(client, []string{"HTTP://127.0.0.1:20000"}); err != nil {
+		t.Fatalf("a case variant of a held anchor must dedup (host folds): %v", err)
+	}
 }
 
 // TestFetchServerMetadataForResource_PathScopedIssuer pins the RFC 8414
@@ -436,4 +442,42 @@ func TestFetchServerMetadataForResource_IssuerRedirectFollowed(t *testing.T) {
 
 func asMetaURL(r *http.Request) string {
 	return "http://" + r.Host + "/meta"
+}
+
+// TestFetchServerMetadataForResource_HostileRedirectDoesNotAbort pins the
+// review r4 [L]: an issuer whose well-known URL 307s to a FOREIGN origin
+// is refused (deterministic, recorded per-issuer), and the remaining
+// fetchable issuers are still consulted — one hostile issuer must not
+// abort the discovery (the removed PermanentError break did exactly that,
+// because post-widening the only PermanentError class left is per-issuer
+// redirect behavior, not something every sibling would hit).
+func TestFetchServerMetadataForResource_HostileRedirectDoesNotAbort(t *testing.T) {
+	hostile := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://foreign.example/steal", http.StatusTemporaryRedirect)
+	}))
+	defer hostile.Close()
+	good := asOriginWithMetadata(t)
+	defer good.Close()
+
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-protected-resource":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":"%s","authorization_servers":["%s","%s"]}`,
+				resourceIdentifier(r), hostile.URL, good.URL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mcp.Close()
+
+	meta, err := FetchServerMetadataForResource(context.Background(), policyClientFor(t, mcp.URL), mcp.URL)
+	if err != nil {
+		t.Fatalf("a hostile issuer's redirect refusal must not abort fetchable siblings: %v", err)
+	}
+	if meta.TokenEndpoint != good.URL+"/token" {
+		t.Fatalf("discovery must resolve via the good issuer, got %+v", meta)
+	}
 }

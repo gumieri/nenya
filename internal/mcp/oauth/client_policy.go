@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/nenya/internal/netutil"
@@ -135,7 +136,7 @@ func AllowIssuers(c *http.Client, issuers []string) error {
 	defer pt.mu.Unlock()
 	held := make(map[string]bool, len(pt.extra)+1)
 	for _, a := range pt.extra {
-		held[a.Scheme+"://"+a.Host] = true
+		held[originKeyOf(a)] = true
 	}
 	if key := originKey(pt.origin); key != "" {
 		held[key] = true // the pinned origin is never a distinct anchor
@@ -148,7 +149,7 @@ func AllowIssuers(c *http.Client, issuers []string) error {
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			continue
 		}
-		key := u.Scheme + "://" + u.Host
+		key := originKeyOf(u)
 		if held[key] {
 			continue
 		}
@@ -161,13 +162,24 @@ func AllowIssuers(c *http.Client, issuers []string) error {
 	return nil
 }
 
+// originKeyOf derives the scheme://host comparison key with the host
+// CASE-FOLDED (review r4: SameOriginSecure compares host case-insensitively
+// via EqualFold, so two case spellings of one origin are ONE anchor —
+// without folding they would burn two budget slots and miss the dedup).
+func originKeyOf(u *url.URL) string {
+	if u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host)
+}
+
 // originKey derives the scheme://host comparison key for a server URL.
 func originKey(serverURL string) string {
 	u, err := url.Parse(serverURL)
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	return u.Scheme + "://" + u.Host
+	return originKeyOf(u)
 }
 
 // redirectAllows consults the widened anchors' redirect policies in

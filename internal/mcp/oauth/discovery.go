@@ -211,12 +211,12 @@ func resolveViaIssuers(ctx context.Context, client *http.Client, serverURL strin
 			return im, nil
 		}
 		issuerErrs = append(issuerErrs, fmt.Sprintf("%s: %v", netutil.SafeURL(issuer), aerr))
-		var pe *util.PermanentError
-		if errors.As(aerr, &pe) {
-			// Deterministic refusal (origin policy): the remaining listed
-			// issuers would be refused identically.
-			break
-		}
+		// No break on PermanentError (review r4): post-widening a direct
+		// issuer fetch cannot hit a transport-level policy refusal
+		// (allowExtra admits every looped anchor) — the remaining class is
+		// CheckRedirect refusing a redirect to an origin OUTSIDE the
+		// anchors, which is PER-ISSUER behavior. One hostile issuer that
+		// 307s to a foreign origin must not abort fetchable siblings.
 	}
 	if len(issuerErrs) > 0 {
 		return nil, fmt.Errorf("none of %d RFC 9728-listed authorization servers serves usable metadata for %q (colocated error: %v; per-issuer: %s)",
@@ -257,7 +257,17 @@ func normalizeIssuer(u string) string {
 				break
 			}
 		}
-		s = strings.ToLower(s[:idx]) + "://" + strings.ToLower(rest[:hostEnd]) + rest[hostEnd:]
+		authority := rest[:hostEnd]
+		// RFC 3986 §6.2.2: the host folds, userinfo does NOT — split the
+		// authority at its last '@' before folding (review r4; OAuth
+		// issuers must not carry userinfo, so this is strictness, not
+		// exploit-prevention).
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			authority = authority[:at+1] + strings.ToLower(authority[at+1:])
+		} else {
+			authority = strings.ToLower(authority)
+		}
+		s = strings.ToLower(s[:idx]) + "://" + authority + rest[hostEnd:]
 	}
 	for strings.HasSuffix(s, "//") {
 		s = strings.TrimSuffix(s, "/")
